@@ -61,6 +61,7 @@ cc_library(
         "//absl/base:nullability",
         "//absl/base:raw_logging_internal",
         "//absl/base:strerror",
+        "//absl/container:flat_hash_set",
         "//absl/container:inlined_vector",
         "//absl/debugging:leak_check",
         "//absl/debugging:stacktrace",
