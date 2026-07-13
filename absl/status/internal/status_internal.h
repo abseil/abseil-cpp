@@ -17,6 +17,7 @@
 // IWYU pragma: private, include "absl/status/status.h"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -69,7 +70,43 @@ struct Payload {
   absl::Cord payload;
 };
 
-using Payloads = absl::InlinedVector<Payload, 1>;
+struct PayloadsIndex;
+
+struct PayloadsIndexDeleter {
+  void operator()(PayloadsIndex* absl_nullable index) const;
+};
+
+class Payloads {
+ public:
+  Payloads() = default;
+  Payloads(absl::string_view type_url, absl::Cord payload) {
+    payloads_.push_back({std::string(type_url), std::move(payload)});
+  }
+  Payloads(const Payloads& other);
+  Payloads& operator=(const Payloads&) = delete;
+  Payloads(Payloads&&) = delete;
+  Payloads& operator=(Payloads&&) = delete;
+  ~Payloads() = default;
+
+  bool empty() const { return payloads_.empty(); }
+  size_t size() const { return payloads_.size(); }
+  absl::Span<const Payload> span() const { return payloads_; }
+
+  const Payload* absl_nullable Find(absl::string_view type_url) const;
+  void Set(absl::string_view type_url, absl::Cord payload);
+  bool Erase(absl::string_view type_url);
+
+ private:
+  ABSL_ATTRIBUTE_NOINLINE void BuildIndex();
+  ABSL_ATTRIBUTE_NOINLINE const Payload* absl_nullable FindIndexed(
+      absl::string_view type_url) const;
+  ABSL_ATTRIBUTE_NOINLINE void SetIndexed(absl::string_view type_url,
+                                          absl::Cord payload);
+  ABSL_ATTRIBUTE_NOINLINE bool EraseIndexed(absl::string_view type_url);
+
+  absl::InlinedVector<Payload, 1> payloads_;
+  std::unique_ptr<PayloadsIndex, PayloadsIndexDeleter> index_;
+};
 
 template <typename T>
 using EnableIfString = std::enable_if_t<std::is_same_v<T, std::string>>;

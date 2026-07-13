@@ -30,6 +30,9 @@
 #include "absl/base/config.h"
 #include "absl/base/macros.h"
 #include "absl/base/nullability.h"
+#include "absl/base/optimization.h"
+#include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/debugging/leak_check.h"
 #include "absl/debugging/stacktrace.h"
 #include "absl/debugging/symbolize.h"
@@ -61,46 +64,163 @@ void StatusRep::Unref() const {
   }
 }
 
-static std::optional<size_t> FindPayloadIndexByUrl(const Payloads* payloads,
-                                                   absl::string_view type_url) {
-  if (payloads == nullptr) return std::nullopt;
+constexpr size_t kPayloadIndexThreshold = 8;
 
-  for (size_t i = 0; i < payloads->size(); ++i) {
-    if ((*payloads)[i].type_url == type_url) return i;
+struct PayloadsIndex {
+  struct Hash {
+    using is_transparent = void;
+    const absl::InlinedVector<Payload, 1>* payloads;
+
+    size_t operator()(size_t index) const {
+      return absl::HashOf(absl::string_view((*payloads)[index].type_url));
+    }
+    size_t operator()(absl::string_view type_url) const {
+      return absl::HashOf(type_url);
+    }
+  };
+
+  struct Eq {
+    using is_transparent = void;
+    const absl::InlinedVector<Payload, 1>* payloads;
+
+    bool operator()(size_t a, size_t b) const {
+      return a == b || (*payloads)[a].type_url == (*payloads)[b].type_url;
+    }
+    bool operator()(size_t a, absl::string_view b) const {
+      return (*payloads)[a].type_url == b;
+    }
+    bool operator()(absl::string_view a, size_t b) const {
+      return a == (*payloads)[b].type_url;
+    }
+  };
+
+  explicit PayloadsIndex(const absl::InlinedVector<Payload, 1>* payloads)
+      : by_url(0, Hash{payloads}, Eq{payloads}) {}
+
+  absl::flat_hash_set<size_t, Hash, Eq> by_url;
+};
+
+void PayloadsIndexDeleter::operator()(
+    PayloadsIndex* absl_nullable index) const {
+  delete index;
+}
+
+Payloads::Payloads(const Payloads& other) : payloads_(other.payloads_) {
+  if (ABSL_PREDICT_FALSE(other.index_ != nullptr)) {
+    BuildIndex();
   }
+}
 
-  return std::nullopt;
+void Payloads::BuildIndex() {
+  index_.reset(new PayloadsIndex(&payloads_));
+  index_->by_url.reserve(payloads_.size());
+  for (size_t i = 0; i < payloads_.size(); ++i) {
+    index_->by_url.insert(i);
+  }
+}
+
+const Payload* absl_nullable Payloads::FindIndexed(
+    absl::string_view type_url) const {
+  auto it = index_->by_url.find(type_url);
+  return it != index_->by_url.end() ? &payloads_[*it] : nullptr;
+}
+
+const Payload* absl_nullable Payloads::Find(absl::string_view type_url) const {
+  if (ABSL_PREDICT_FALSE(index_ != nullptr)) {
+    return FindIndexed(type_url);
+  }
+  for (const Payload& payload : payloads_) {
+    if (payload.type_url == type_url) return &payload;
+  }
+  return nullptr;
+}
+
+void Payloads::SetIndexed(absl::string_view type_url, absl::Cord payload) {
+  bool inserted = false;
+  auto it = index_->by_url.lazy_emplace(type_url, [&](const auto& ctor) {
+    inserted = true;
+    const size_t new_index = payloads_.size();
+    payloads_.push_back({std::string(type_url), std::move(payload)});
+    ctor(new_index);
+  });
+  if (!inserted) {
+    payloads_[*it].payload = std::move(payload);
+  }
+}
+
+void Payloads::Set(absl::string_view type_url, absl::Cord payload) {
+  if (ABSL_PREDICT_FALSE(index_ != nullptr)) {
+    SetIndexed(type_url, std::move(payload));
+    return;
+  }
+  for (Payload& existing : payloads_) {
+    if (existing.type_url == type_url) {
+      existing.payload = std::move(payload);
+      return;
+    }
+  }
+  payloads_.push_back({std::string(type_url), std::move(payload)});
+  if (ABSL_PREDICT_FALSE(payloads_.size() > kPayloadIndexThreshold)) {
+    BuildIndex();
+  }
+}
+
+bool Payloads::EraseIndexed(absl::string_view type_url) {
+  auto it = index_->by_url.find(type_url);
+  if (it == index_->by_url.end()) return false;
+  const size_t idx = *it;
+  index_->by_url.erase(it);
+  const size_t last = payloads_.size() - 1;
+  if (idx != last) {
+    index_->by_url.erase(last);
+    payloads_[idx] = std::move(payloads_[last]);
+    index_->by_url.insert(idx);
+  }
+  payloads_.pop_back();
+  if (payloads_.empty()) {
+    index_.reset();
+  }
+  return true;
+}
+
+bool Payloads::Erase(absl::string_view type_url) {
+  if (ABSL_PREDICT_FALSE(index_ != nullptr)) {
+    return EraseIndexed(type_url);
+  }
+  for (size_t i = 0; i < payloads_.size(); ++i) {
+    if (payloads_[i].type_url == type_url) {
+      if (i + 1 != payloads_.size()) {
+        payloads_[i] = std::move(payloads_.back());
+      }
+      payloads_.pop_back();
+      return true;
+    }
+  }
+  return false;
 }
 
 std::optional<absl::Cord> StatusRep::GetPayload(
     absl::string_view type_url) const {
-  std::optional<size_t> index =
-      status_internal::FindPayloadIndexByUrl(payloads_.get(), type_url);
-  if (index.has_value()) return (*payloads_)[index.value()].payload;
-
+  if (payloads_ == nullptr) return std::nullopt;
+  if (const Payload* payload = payloads_->Find(type_url)) {
+    return payload->payload;
+  }
   return std::nullopt;
 }
 
 void StatusRep::SetPayload(absl::string_view type_url, absl::Cord payload) {
   if (payloads_ == nullptr) {
-    payloads_ = std::make_unique<status_internal::Payloads>();
-  }
-
-  std::optional<size_t> index =
-      status_internal::FindPayloadIndexByUrl(payloads_.get(), type_url);
-  if (index.has_value()) {
-    (*payloads_)[index.value()].payload = std::move(payload);
+    payloads_ = std::make_unique<status_internal::Payloads>(type_url,
+                                                            std::move(payload));
     return;
   }
-
-  payloads_->push_back({std::string(type_url), std::move(payload)});
+  payloads_->Set(type_url, std::move(payload));
 }
 
 StatusRep::EraseResult StatusRep::ErasePayload(absl::string_view type_url) {
-  std::optional<size_t> index =
-      status_internal::FindPayloadIndexByUrl(payloads_.get(), type_url);
-  if (!index.has_value()) return {false, Status::PointerToRep(this)};
-  payloads_->erase(payloads_->begin() + index.value());
+  if (payloads_ == nullptr || !payloads_->Erase(type_url)) {
+    return {false, Status::PointerToRep(this)};
+  }
   if (payloads_->empty() && message_.empty() &&
       code_ != absl::StatusCode::kOk) {
     // Special case: If this can be represented inlined, it MUST be inlined
@@ -118,12 +238,12 @@ void StatusRep::ForEachPayload(
     absl::FunctionRef<void(absl::string_view, const absl::Cord&)> visitor)
     const {
   if (auto* payloads = payloads_.get()) {
+    absl::Span<const Payload> span = payloads->span();
     bool in_reverse =
-        payloads->size() > 1 && reinterpret_cast<uintptr_t>(payloads) % 13 > 6;
+        span.size() > 1 && reinterpret_cast<uintptr_t>(payloads) % 13 > 6;
 
-    for (size_t index = 0; index < payloads->size(); ++index) {
-      const auto& elem =
-          (*payloads)[in_reverse ? payloads->size() - 1 - index : index];
+    for (size_t index = 0; index < span.size(); ++index) {
+      const auto& elem = span[in_reverse ? span.size() - 1 - index : index];
 
 #ifdef NDEBUG
       visitor(elem.type_url, elem.payload);
@@ -181,39 +301,38 @@ std::string StatusRep::ToString(StatusToStringMode mode) const {
   return text;
 }
 
+static bool PayloadsEqual(const Payloads& lhs, const Payloads& rhs) {
+  const Payloads* larger = &lhs;
+  const Payloads* smaller = &rhs;
+  if (larger->size() < smaller->size()) {
+    std::swap(larger, smaller);
+  }
+  if ((larger->size() - smaller->size()) > 1) return false;
+  for (const auto& payload : larger->span()) {
+
+    const Payload* other_payload = smaller->Find(payload.type_url);
+    if (other_payload == nullptr) return false;
+    if (payload.payload != other_payload->payload) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool StatusRep::operator==(const StatusRep& other) const {
   assert(this != &other);
   if (code_ != other.code_) return false;
   if (message_ != other.message_) return false;
   const status_internal::Payloads* this_payloads = payloads_.get();
   const status_internal::Payloads* other_payloads = other.payloads_.get();
+  if (this_payloads == nullptr && other_payloads == nullptr) return true;
+  if (this_payloads != nullptr && other_payloads != nullptr) {
+    return PayloadsEqual(*this_payloads, *other_payloads);
+  }
 
   const status_internal::Payloads no_payloads;
-  const status_internal::Payloads* larger_payloads =
-      this_payloads ? this_payloads : &no_payloads;
-  const status_internal::Payloads* smaller_payloads =
-      other_payloads ? other_payloads : &no_payloads;
-  if (larger_payloads->size() < smaller_payloads->size()) {
-    std::swap(larger_payloads, smaller_payloads);
-  }
-  if ((larger_payloads->size() - smaller_payloads->size()) > 1) return false;
-  // Payloads can be ordered differently, so we can't just compare payload
-  // vectors.
-  for (const auto& payload : *larger_payloads) {
-
-    bool found = false;
-    for (const auto& other_payload : *smaller_payloads) {
-      if (payload.type_url == other_payload.type_url) {
-        if (payload.payload != other_payload.payload) {
-          return false;
-        }
-        found = true;
-        break;
-      }
-    }
-    if (!found) return false;
-  }
-  return true;
+  return PayloadsEqual(this_payloads ? *this_payloads : no_payloads,
+                       other_payloads ? *other_payloads : no_payloads);
 }
 
 StatusRep* absl_nonnull StatusRep::Clone(
