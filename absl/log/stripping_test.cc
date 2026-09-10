@@ -172,6 +172,11 @@ class StrippingTest : public ::testing::Test {
     // strings; there's no portable way to do that.
     GTEST_SKIP()
         << "StrippingTests skipped since this platform is not optimized";
+#elif defined(__OpenBSD__)
+    // OpenBSD has neither /proc/self/exe nor a sysctl that returns the path
+    // of the running executable, so there is nothing to search.
+    GTEST_SKIP() << "StrippingTests skipped: cannot open the running "
+                    "executable on OpenBSD";
 #endif
   }
 
