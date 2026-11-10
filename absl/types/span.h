@@ -310,8 +310,7 @@ class ABSL_ATTRIBUTE_VIEW Span {
   template <typename LazyT = T, typename = EnableIfValueIsConst<LazyT>>
   Span(std::initializer_list<value_type> v
            ABSL_ATTRIBUTE_LIFETIME_BOUND) noexcept
-      // SAFETY: `v.begin()` and `v.size()` describe the backing array of `v`.
-      : ABSL_UNSAFE_BUFFERS(Span(v.begin(), v.size())) {}
+      : ptr_(v.begin()), len_(v.size()) {}
 
   // Accessors
 
