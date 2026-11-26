@@ -16,15 +16,16 @@
 #ifndef ABSL_STRINGS_INTERNAL_STR_FORMAT_EXTENSION_H_
 #define ABSL_STRINGS_INTERNAL_STR_FORMAT_EXTENSION_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <ostream>
 #include <string>
+#include <string_view>
 
 #include "absl/base/config.h"
 #include "absl/strings/internal/str_format/output.h"
-#include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 
 namespace absl {
 ABSL_NAMESPACE_BEGIN
@@ -69,15 +70,23 @@ class FormatSinkImpl {
   ~FormatSinkImpl() { Flush(); }
 
   void Flush() {
-    raw_.Write(std::string_view(buf_, static_cast<size_t>(pos_ - buf_)));
-    pos_ = buf_;
+    std::string_view view(buf_, sizeof(buf_));
+    view.remove_suffix(Avail());
+    raw_.Write(view);
+    pos_ = 0;
   }
 
   void Append(size_t n, char c) {
     if (n == 0) return;
     size_ += n;
     auto raw_append = [&](size_t count) {
-      memset(pos_, c, count);
+      absl::Span<char> dest = absl::MakeSpan(buf_);
+      dest.remove_prefix(pos_);
+      dest.remove_suffix(dest.size() - count);
+      // Avoid pulling absl/algorithm/container.h into this widely included
+      // header.
+      // NOLINTNEXTLINE(google3-readability-absl-container-algorithms)
+      std::fill(dest.begin(), dest.end(), c);
       pos_ += count;
     };
     while (n > Avail()) {
@@ -99,7 +108,13 @@ class FormatSinkImpl {
       raw_.Write(v);
       return;
     }
-    memcpy(pos_, v.data(), n);
+    absl::Span<char> dest = absl::MakeSpan(buf_);
+    dest.remove_prefix(pos_);
+    dest.remove_suffix(dest.size() - n);
+    // Avoid pulling absl/algorithm/container.h into this widely included
+    // header.
+    // NOLINTNEXTLINE(google3-readability-absl-container-algorithms)
+    std::copy(v.begin(), v.end(), dest.begin());
     pos_ += n;
   }
 
@@ -119,13 +134,11 @@ class FormatSinkImpl {
   }
 
  private:
-  size_t Avail() const {
-    return static_cast<size_t>(buf_ + sizeof(buf_) - pos_);
-  }
+  size_t Avail() const { return sizeof(buf_) - pos_; }
 
   FormatRawSinkImpl raw_;
   size_t size_ = 0;
-  char* pos_ = buf_;
+  size_t pos_ = 0;
   char buf_[1024];
 };
 
