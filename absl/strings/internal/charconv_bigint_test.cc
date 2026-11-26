@@ -229,6 +229,17 @@ TEST(BigUnsigned, FiveToTheNth) {
       EXPECT_EQ(value_1, value_2);
     }
   }
+  {
+    // Verify overflow truncation when table entries exceed max_words
+    // (for BigUnsigned<4>, entries for n >= 81 exceed 4 words).
+    for (int i = 0; i < 1160; ++i) {
+      SCOPED_TRACE(i);
+      BigUnsigned<4> value_1(1u);
+      value_1.MultiplyByFiveToTheNth(i);
+      BigUnsigned<4> value_2 = BigUnsigned<4>::FiveToTheNth(i);
+      EXPECT_EQ(value_1, value_2);
+    }
+  }
 }
 
 TEST(BigUnsigned, TenToTheNth) {
