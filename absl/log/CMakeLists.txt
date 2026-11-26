@@ -589,6 +589,7 @@ absl_cc_library(
   DEPS
     absl::config
     absl::log_entry
+    absl::log_severity
   PUBLIC
 )
 
@@ -604,6 +605,7 @@ absl_cc_library(
   DEPS
     absl::config
     absl::log_internal_log_sink_set
+    absl::log_severity
     absl::log_sink
     absl::nullability
   PUBLIC

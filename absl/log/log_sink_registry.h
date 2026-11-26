@@ -22,6 +22,7 @@
 #define ABSL_LOG_LOG_SINK_REGISTRY_H_
 
 #include "absl/base/config.h"
+#include "absl/base/log_severity.h"
 #include "absl/base/nullability.h"
 #include "absl/log/internal/log_sink_set.h"
 #include "absl/log/log_sink.h"
@@ -57,6 +58,18 @@ inline void RemoveLogSink(absl::LogSink* absl_nonnull sink) {
 //
 // Do not call this inside `absl::LogSink::Send`.
 inline void FlushLogSinks() { log_internal::FlushLogSinks(); }
+
+// LogSinksWantStacktrace()
+//
+// Returns true if any globally-registered `absl::LogSink` returns true from
+// `WantsStacktrace(severity)`.
+//
+// This function is thread-safe.  It is safe to call inside `absl::LogSink::Send`
+// or `absl::LogSink::WantsStacktrace`, where it returns `false` because
+// reentrant log entries bypass globally-registered sinks.
+inline bool LogSinksWantStacktrace(absl::LogSeverity severity) {
+  return log_internal::WantsStacktrace(severity);
+}
 
 ABSL_NAMESPACE_END
 }  // namespace absl
