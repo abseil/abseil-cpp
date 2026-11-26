@@ -78,6 +78,7 @@ absl_cc_library(
     absl::config
     absl::core_headers
     absl::endian
+    absl::hardening
     absl::int128
     absl::iterator_traits_internal
     absl::nullability
@@ -819,6 +820,7 @@ absl_cc_library(
     absl::inlined_vector
     absl::layout
     absl::raw_logging_internal
+    absl::span
     absl::string_view
     absl::strings
     absl::throw_delegate

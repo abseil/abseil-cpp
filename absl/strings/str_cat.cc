@@ -20,11 +20,14 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <string_view>
 
+#include "absl/base/attributes.h"
 #include "absl/base/config.h"
+#include "absl/base/internal/hardening.h"
 #include "absl/base/internal/raw_logging.h"
 #include "absl/base/macros.h"
 #include "absl/base/nullability.h"
@@ -45,16 +48,20 @@ ABSL_NAMESPACE_BEGIN
 // ----------------------------------------------------------------------
 
 namespace {
-// Append is merely a version of memcpy that returns the address of the byte
-// after the area just overwritten.
-inline char* absl_nonnull Append(char* absl_nonnull out, const AlphaNum& x) {
-  // memcpy is allowed to overwrite arbitrary memory, so doing this after the
-  // call would force an extra fetch of x.size().
-  char* after = out + x.size();
-  if (x.size() != 0) {
-    memcpy(out, x.data(), x.size());
+// Append copies `piece` to `out`, decrements `remaining`, and returns the
+// address of the byte after the area just overwritten.
+inline char* absl_nonnull Append(char* absl_nonnull out, size_t& remaining,
+                                 std::string_view piece) {
+  const size_t size = piece.size();
+  absl::base_internal::HardeningAssertLE(size, remaining);
+  remaining -= size;
+  if (size != 0) {
+    // SAFETY: `size <= remaining` is verified by `HardeningAssertLE` above,
+    // and `piece` is a valid `std::string_view` of length `size`.
+    ABSL_UNSAFE_BUFFERS(std::memcpy(out, piece.data(), size));
+    return std::next(out, static_cast<ptrdiff_t>(size));
   }
-  return after;
+  return out;
 }
 
 // Safely adds size_t values, throwing std::length_error if overflow occurs.
@@ -112,55 +119,64 @@ std::string FloatToString(Float f) {
 strings_internal::AlphaNumBuffer<numbers_internal::kFastToBufferSize>
 HighPrecision(float f) {
   strings_internal::AlphaNumBuffer<numbers_internal::kFastToBufferSize> result;
+  numbers_internal::RoundTripFloatToBuffer(f, result.data.data());
   result.size =
-      strlen(numbers_internal::RoundTripFloatToBuffer(f, &result.data[0]));
+      std::string_view(result.data.data(), result.data.size()).find('\0');
   return result;
 }
 
 strings_internal::AlphaNumBuffer<numbers_internal::kFastToBufferSize>
 HighPrecision(double d) {
   strings_internal::AlphaNumBuffer<numbers_internal::kFastToBufferSize> result;
+  numbers_internal::RoundTripDoubleToBuffer(d, result.data.data());
   result.size =
-      strlen(numbers_internal::RoundTripDoubleToBuffer(d, &result.data[0]));
+      std::string_view(result.data.data(), result.data.size()).find('\0');
   return result;
 }
 
 std::string StrCat(const AlphaNum& a, const AlphaNum& b) {
   std::string result;
+  const std::string_view a_piece = a.Piece();
+  const std::string_view b_piece = b.Piece();
   // Use uint64_t to prevent size_t overflow. We assume it is not possible for
   // in memory strings to overflow a uint64_t.
   constexpr uint64_t kMaxSize = uint64_t{std::numeric_limits<size_t>::max()};
   const uint64_t result_size =
-      static_cast<uint64_t>(a.size()) + static_cast<uint64_t>(b.size());
+      static_cast<uint64_t>(a_piece.size()) +
+      static_cast<uint64_t>(b_piece.size());
   ABSL_INTERNAL_CHECK(result_size <= kMaxSize, "size_t overflow");
-  absl::StringResizeAndOverwrite(result, static_cast<size_t>(result_size),
-                                 [&a, &b](char* const begin, size_t buf_size) {
-                                   char* out = begin;
-                                   out = Append(out, a);
-                                   out = Append(out, b);
-                                   assert(out == begin + buf_size);
-                                   return buf_size;
-                                 });
+  absl::StringResizeAndOverwrite(
+      result, static_cast<size_t>(result_size),
+      [a_piece, b_piece](char* const begin, size_t buf_size) {
+        size_t remaining = buf_size;
+        char* out = Append(begin, remaining, a_piece);
+        Append(out, remaining, b_piece);
+        assert(remaining == 0);
+        return buf_size;
+      });
   return result;
 }
 
 std::string StrCat(const AlphaNum& a, const AlphaNum& b, const AlphaNum& c) {
   std::string result;
+  const std::string_view a_piece = a.Piece();
+  const std::string_view b_piece = b.Piece();
+  const std::string_view c_piece = c.Piece();
   // Use uint64_t to prevent size_t overflow. We assume it is not possible for
   // in memory strings to overflow a uint64_t.
   constexpr uint64_t kMaxSize = uint64_t{std::numeric_limits<size_t>::max()};
-  const uint64_t result_size = static_cast<uint64_t>(a.size()) +
-                               static_cast<uint64_t>(b.size()) +
-                               static_cast<uint64_t>(c.size());
+  const uint64_t result_size = static_cast<uint64_t>(a_piece.size()) +
+                               static_cast<uint64_t>(b_piece.size()) +
+                               static_cast<uint64_t>(c_piece.size());
   ABSL_INTERNAL_CHECK(result_size <= kMaxSize, "size_t overflow");
   absl::StringResizeAndOverwrite(
       result, static_cast<size_t>(result_size),
-      [&a, &b, &c](char* const begin, size_t buf_size) {
-        char* out = begin;
-        out = Append(out, a);
-        out = Append(out, b);
-        out = Append(out, c);
-        assert(out == begin + buf_size);
+      [a_piece, b_piece, c_piece](char* const begin, size_t buf_size) {
+        size_t remaining = buf_size;
+        char* out = Append(begin, remaining, a_piece);
+        out = Append(out, remaining, b_piece);
+        Append(out, remaining, c_piece);
+        assert(remaining == 0);
         return buf_size;
       });
   return result;
@@ -169,22 +185,27 @@ std::string StrCat(const AlphaNum& a, const AlphaNum& b, const AlphaNum& c) {
 std::string StrCat(const AlphaNum& a, const AlphaNum& b, const AlphaNum& c,
                    const AlphaNum& d) {
   std::string result;
+  const std::string_view a_piece = a.Piece();
+  const std::string_view b_piece = b.Piece();
+  const std::string_view c_piece = c.Piece();
+  const std::string_view d_piece = d.Piece();
   // Use uint64_t to prevent size_t overflow. We assume it is not possible for
   // in memory strings to overflow a uint64_t.
   constexpr uint64_t kMaxSize = uint64_t{std::numeric_limits<size_t>::max()};
-  const uint64_t result_size =
-      static_cast<uint64_t>(a.size()) + static_cast<uint64_t>(b.size()) +
-      static_cast<uint64_t>(c.size()) + static_cast<uint64_t>(d.size());
+  const uint64_t result_size = static_cast<uint64_t>(a_piece.size()) +
+                               static_cast<uint64_t>(b_piece.size()) +
+                               static_cast<uint64_t>(c_piece.size()) +
+                               static_cast<uint64_t>(d_piece.size());
   ABSL_INTERNAL_CHECK(result_size <= kMaxSize, "size_t overflow");
   absl::StringResizeAndOverwrite(
       result, static_cast<size_t>(result_size),
-      [&a, &b, &c, &d](char* const begin, size_t buf_size) {
-        char* out = begin;
-        out = Append(out, a);
-        out = Append(out, b);
-        out = Append(out, c);
-        out = Append(out, d);
-        assert(out == begin + buf_size);
+      [a_piece, b_piece, c_piece, d_piece](char* const begin, size_t buf_size) {
+        size_t remaining = buf_size;
+        char* out = Append(begin, remaining, a_piece);
+        out = Append(out, remaining, b_piece);
+        out = Append(out, remaining, c_piece);
+        Append(out, remaining, d_piece);
+        assert(remaining == 0);
         return buf_size;
       });
   return result;
@@ -204,16 +225,12 @@ std::string CatPieces(std::initializer_list<std::string_view> pieces) {
   }
   ABSL_INTERNAL_CHECK(total_size <= kMaxSize, "size_t overflow");
   absl::StringResizeAndOverwrite(result, static_cast<size_t>(total_size),
-                                 [&pieces](char* const begin, size_t buf_size) {
-                                   char* out = begin;
+                                 [&pieces](char* out, size_t buf_size) {
+                                   size_t remaining = buf_size;
                                    for (std::string_view piece : pieces) {
-                                     const size_t this_size = piece.size();
-                                     if (this_size != 0) {
-                                       memcpy(out, piece.data(), this_size);
-                                       out += this_size;
-                                     }
+                                     out = Append(out, remaining, piece);
                                    }
-                                   assert(out == begin + buf_size);
+                                   assert(remaining == 0);
                                    return buf_size;
                                  });
   return result;
@@ -225,7 +242,7 @@ std::string CatPieces(std::initializer_list<std::string_view> pieces) {
 // only have to do one comparison. Note, there's an exception case: appending an
 // empty string is always allowed.
 #define ASSERT_NO_OVERLAP(dest, src) \
-  assert(((src).size() == 0) ||      \
+  assert((src).empty() ||            \
          (uintptr_t((src).data() - (dest).data()) > uintptr_t((dest).size())))
 
 void AppendPieces(std::string* absl_nonnull dest,
@@ -236,16 +253,12 @@ void AppendPieces(std::string* absl_nonnull dest,
     to_append = SafeAdd(to_append, piece.size());
   }
   StringAppendAndOverwrite(*dest, to_append,
-                           [&pieces](char* const buf, size_t buf_size) {
-                             char* out = buf;
+                           [&pieces](char* out, size_t buf_size) {
+                             size_t remaining = buf_size;
                              for (std::string_view piece : pieces) {
-                               const size_t this_size = piece.size();
-                               if (this_size != 0) {
-                                 memcpy(out, piece.data(), this_size);
-                                 out += this_size;
-                               }
+                               out = Append(out, remaining, piece);
                              }
-                             assert(out == buf + buf_size);
+                             assert(remaining == 0);
                              return buf_size;
                            });
 }
@@ -266,63 +279,74 @@ std::string SingleArgStrCat(double x) { return FloatToString(x); }
 }  // namespace strings_internal
 
 void StrAppend(std::string* absl_nonnull dest, const AlphaNum& a) {
-  ASSERT_NO_OVERLAP(*dest, a);
+  const std::string_view a_piece = a.Piece();
+  ASSERT_NO_OVERLAP(*dest, a_piece);
   strings_internal::StringAppendAndOverwrite(
-      *dest, a.size(), [&a](char* const buf, size_t buf_size) {
-        char* out = buf;
-        out = Append(out, a);
-        assert(out == buf + buf_size);
+      *dest, a_piece.size(), [a_piece](char* const buf, size_t buf_size) {
+        size_t remaining = buf_size;
+        Append(buf, remaining, a_piece);
+        assert(remaining == 0);
         return buf_size;
       });
 }
 
 void StrAppend(std::string* absl_nonnull dest, const AlphaNum& a,
                const AlphaNum& b) {
-  ASSERT_NO_OVERLAP(*dest, a);
-  ASSERT_NO_OVERLAP(*dest, b);
+  const std::string_view a_piece = a.Piece();
+  const std::string_view b_piece = b.Piece();
+  ASSERT_NO_OVERLAP(*dest, a_piece);
+  ASSERT_NO_OVERLAP(*dest, b_piece);
   strings_internal::StringAppendAndOverwrite(
-      *dest, SafeAdd(a.size(), b.size()),
-      [&a, &b](char* const buf, size_t buf_size) {
-        char* out = buf;
-        out = Append(out, a);
-        out = Append(out, b);
-        assert(out == buf + buf_size);
+      *dest, SafeAdd(a_piece.size(), b_piece.size()),
+      [a_piece, b_piece](char* const buf, size_t buf_size) {
+        size_t remaining = buf_size;
+        char* out = Append(buf, remaining, a_piece);
+        Append(out, remaining, b_piece);
+        assert(remaining == 0);
         return buf_size;
       });
 }
 
 void StrAppend(std::string* absl_nonnull dest, const AlphaNum& a,
                const AlphaNum& b, const AlphaNum& c) {
-  ASSERT_NO_OVERLAP(*dest, a);
-  ASSERT_NO_OVERLAP(*dest, b);
-  ASSERT_NO_OVERLAP(*dest, c);
+  const std::string_view a_piece = a.Piece();
+  const std::string_view b_piece = b.Piece();
+  const std::string_view c_piece = c.Piece();
+  ASSERT_NO_OVERLAP(*dest, a_piece);
+  ASSERT_NO_OVERLAP(*dest, b_piece);
+  ASSERT_NO_OVERLAP(*dest, c_piece);
   strings_internal::StringAppendAndOverwrite(
-      *dest, SafeAdd({a.size(), b.size(), c.size()}),
-      [&a, &b, &c](char* const buf, size_t buf_size) {
-        char* out = buf;
-        out = Append(out, a);
-        out = Append(out, b);
-        out = Append(out, c);
-        assert(out == buf + buf_size);
+      *dest, SafeAdd({a_piece.size(), b_piece.size(), c_piece.size()}),
+      [a_piece, b_piece, c_piece](char* const buf, size_t buf_size) {
+        size_t remaining = buf_size;
+        char* out = Append(buf, remaining, a_piece);
+        out = Append(out, remaining, b_piece);
+        Append(out, remaining, c_piece);
+        assert(remaining == 0);
         return buf_size;
       });
 }
 
 void StrAppend(std::string* absl_nonnull dest, const AlphaNum& a,
                const AlphaNum& b, const AlphaNum& c, const AlphaNum& d) {
-  ASSERT_NO_OVERLAP(*dest, a);
-  ASSERT_NO_OVERLAP(*dest, b);
-  ASSERT_NO_OVERLAP(*dest, c);
-  ASSERT_NO_OVERLAP(*dest, d);
+  const std::string_view a_piece = a.Piece();
+  const std::string_view b_piece = b.Piece();
+  const std::string_view c_piece = c.Piece();
+  const std::string_view d_piece = d.Piece();
+  ASSERT_NO_OVERLAP(*dest, a_piece);
+  ASSERT_NO_OVERLAP(*dest, b_piece);
+  ASSERT_NO_OVERLAP(*dest, c_piece);
+  ASSERT_NO_OVERLAP(*dest, d_piece);
   strings_internal::StringAppendAndOverwrite(
-      *dest, SafeAdd({a.size(), b.size(), c.size(), d.size()}),
-      [&a, &b, &c, &d](char* const buf, size_t buf_size) {
-        char* out = buf;
-        out = Append(out, a);
-        out = Append(out, b);
-        out = Append(out, c);
-        out = Append(out, d);
-        assert(out == buf + buf_size);
+      *dest,
+      SafeAdd({a_piece.size(), b_piece.size(), c_piece.size(), d_piece.size()}),
+      [a_piece, b_piece, c_piece, d_piece](char* const buf, size_t buf_size) {
+        size_t remaining = buf_size;
+        char* out = Append(buf, remaining, a_piece);
+        out = Append(out, remaining, b_piece);
+        out = Append(out, remaining, c_piece);
+        Append(out, remaining, d_piece);
+        assert(remaining == 0);
         return buf_size;
       });
 }

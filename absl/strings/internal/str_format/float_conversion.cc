@@ -14,20 +14,18 @@
 
 #include "absl/strings/internal/str_format/float_conversion.h"
 
-#include <string.h>
-
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
 #include "absl/base/config.h"
 #include "absl/base/optimization.h"
@@ -157,13 +155,15 @@ class BinaryToDecimal {
   }
 
   size_t TotalDigits() const {
-    return (decimal_end_ - decimal_start_) * kDigitsPerChunk +
-           CurrentDigits().size();
+    return (decimal_end_ - decimal_start_) * kDigitsPerChunk + size_;
   }
 
   // See the current block of digits.
   std::string_view CurrentDigits() const {
-    return std::string_view(&digits_[kDigitsPerChunk - size_], size_);
+    // SAFETY: `digits_` is a fixed-size `std::array<char, kDigitsPerChunk>`,
+    // and `size_ <= kDigitsPerChunk`.
+    return ABSL_UNSAFE_BUFFERS(std::string_view(digits_.data(), digits_.size()))
+        .substr(kDigitsPerChunk - size_, size_);
   }
 
   // Advance the current view of digits.
@@ -343,58 +343,60 @@ int LeadingZeros(uint128 v) {
   return high != 0 ? countl_zero(high) : 64 + countl_zero(low);
 }
 
-// Round up the text digits starting at `p`.
+// Round up the text digits starting at `pos` in `buf`.
 // The buffer must have an extra digit that is known to not need rounding.
 // This is done below by having an extra '0' digit on the left.
-void RoundUp(char* p) {
-  while (*p == '9' || *p == '.') {
-    if (*p == '9') *p = '0';
-    --p;
+void RoundUp(absl::Span<char> buf, size_t pos) {
+  while (buf[pos] == '9' || buf[pos] == '.') {
+    if (buf[pos] == '9') buf[pos] = '0';
+    --pos;
   }
-  ++*p;
+  ++buf[pos];
 }
 
 // Check the previous digit and round up or down to follow the round-to-even
 // policy.
-void RoundToEven(char* p) {
-  if (*p == '.') --p;
-  if (*p % 2 == 1) RoundUp(p);
+void RoundToEven(absl::Span<char> buf, size_t pos) {
+  if (buf[pos] == '.') --pos;
+  if (buf[pos] % 2 == 1) RoundUp(buf, pos);
 }
 
 // Simple integral decimal digit printing for values that fit in 64-bits.
-// Returns the pointer to the last written digit.
-char* PrintIntegralDigitsFromRightFast(uint64_t v, char* p) {
+// Returns the index of the last written digit.
+size_t PrintIntegralDigitsFromRightFast(uint64_t v, absl::Span<char> buf,
+                                        size_t pos) {
   do {
-    *--p = DivideBy10WithCarry(&v, 0) + '0';
+    buf[--pos] = DivideBy10WithCarry(&v, 0) + '0';
   } while (v != 0);
-  return p;
+  return pos;
 }
 
 // Simple integral decimal digit printing for values that fit in 128-bits.
-// Returns the pointer to the last written digit.
-char* PrintIntegralDigitsFromRightFast(uint128 v, char* p) {
+// Returns the index of the last written digit.
+size_t PrintIntegralDigitsFromRightFast(uint128 v, absl::Span<char> buf,
+                                        size_t pos) {
   auto high = static_cast<uint64_t>(v >> 64);
   auto low = static_cast<uint64_t>(v);
 
   while (high != 0) {
     char carry = DivideBy10WithCarry(&high, 0);
     carry = DivideBy10WithCarry(&low, carry);
-    *--p = carry + '0';
+    buf[--pos] = carry + '0';
   }
-  return PrintIntegralDigitsFromRightFast(low, p);
+  return PrintIntegralDigitsFromRightFast(low, buf, pos);
 }
 
 // Simple fractional decimal digit printing for values that fir in 64-bits after
 // shifting.
 // Performs rounding if necessary to fit within `precision`.
-// Returns the pointer to one after the last character written.
-char* PrintFractionalDigitsFast(uint64_t v, char* start, int exp,
-                                size_t precision) {
-  char* p = start;
+// Returns the index one after the last character written.
+size_t PrintFractionalDigitsFast(uint64_t v, absl::Span<char> buf, size_t start,
+                                 int exp, size_t precision) {
+  size_t pos = start;
   v <<= (64 - exp);
   while (precision > 0) {
-    if (!v) return p;
-    *p++ = MultiplyBy10WithCarry(&v, 0) + '0';
+    if (!v) return pos;
+    buf[pos++] = MultiplyBy10WithCarry(&v, 0) + '0';
     --precision;
   }
 
@@ -403,21 +405,21 @@ char* PrintFractionalDigitsFast(uint64_t v, char* start, int exp,
     // We round down, so nothing to do.
   } else if (v > 0x8000000000000000) {
     // We round up.
-    RoundUp(p - 1);
+    RoundUp(buf, pos - 1);
   } else {
-    RoundToEven(p - 1);
+    RoundToEven(buf, pos - 1);
   }
 
-  return p;
+  return pos;
 }
 
 // Simple fractional decimal digit printing for values that fir in 128-bits
 // after shifting.
 // Performs rounding if necessary to fit within `precision`.
-// Returns the pointer to one after the last character written.
-char* PrintFractionalDigitsFast(uint128 v, char* start, int exp,
-                                size_t precision) {
-  char* p = start;
+// Returns the index one after the last character written.
+size_t PrintFractionalDigitsFast(uint128 v, absl::Span<char> buf, size_t start,
+                                 int exp, size_t precision) {
+  size_t pos = start;
   v <<= (128 - exp);
   auto high = static_cast<uint64_t>(v >> 64);
   auto low = static_cast<uint64_t>(v);
@@ -428,7 +430,7 @@ char* PrintFractionalDigitsFast(uint128 v, char* start, int exp,
     char carry = MultiplyBy10WithCarry(&low, 0);
     carry = MultiplyBy10WithCarry(&high, carry);
 
-    *p++ = carry + '0';
+    buf[pos++] = carry + '0';
     --precision;
   }
 
@@ -436,8 +438,8 @@ char* PrintFractionalDigitsFast(uint128 v, char* start, int exp,
   // This block is pretty much the same as the main loop for the 64-bit case
   // above.
   while (precision > 0) {
-    if (!high) return p;
-    *p++ = MultiplyBy10WithCarry(&high, 0) + '0';
+    if (!high) return pos;
+    buf[pos++] = MultiplyBy10WithCarry(&high, 0) + '0';
     --precision;
   }
 
@@ -446,23 +448,24 @@ char* PrintFractionalDigitsFast(uint128 v, char* start, int exp,
     // We round down, so nothing to do.
   } else if (high > 0x8000000000000000 || low != 0) {
     // We round up.
-    RoundUp(p - 1);
+    RoundUp(buf, pos - 1);
   } else {
-    RoundToEven(p - 1);
+    RoundToEven(buf, pos - 1);
   }
 
-  return p;
+  return pos;
 }
 
 struct FractionalDigitPrinterResult {
-  char* end;
+  size_t end;
   size_t skipped_zeros;
   bool nonzero_remainder;
 };
 
 FractionalDigitPrinterResult PrintFractionalDigitsScientific(
-    uint64_t v, char* start, int exp, size_t precision, bool skip_zeros) {
-  char* p = start;
+    uint64_t v, absl::Span<char> buf, size_t start, int exp, size_t precision,
+    bool skip_zeros) {
+  size_t pos = start;
   v <<= (64 - exp);
 
   size_t skipped_zeros = 0;
@@ -475,15 +478,16 @@ FractionalDigitPrinterResult PrintFractionalDigitsScientific(
       }
       skip_zeros = false;
     }
-    *p++ = carry + '0';
+    buf[pos++] = carry + '0';
     --precision;
   }
-  return {p, skipped_zeros, v != 0};
+  return {pos, skipped_zeros, v != 0};
 }
 
 FractionalDigitPrinterResult PrintFractionalDigitsScientific(
-    uint128 v, char* start, int exp, size_t precision, bool skip_zeros) {
-  char* p = start;
+    uint128 v, absl::Span<char> buf, size_t start, int exp, size_t precision,
+    bool skip_zeros) {
+  size_t pos = start;
   v <<= (128 - exp);
   auto high = static_cast<uint64_t>(v >> 64);
   auto low = static_cast<uint64_t>(v);
@@ -499,7 +503,7 @@ FractionalDigitPrinterResult PrintFractionalDigitsScientific(
       }
       skip_zeros = false;
     }
-    *p++ = carry + '0';
+    buf[pos++] = carry + '0';
     --precision;
   }
 
@@ -512,11 +516,11 @@ FractionalDigitPrinterResult PrintFractionalDigitsScientific(
       }
       skip_zeros = false;
     }
-    *p++ = carry + '0';
+    buf[pos++] = carry + '0';
     --precision;
   }
 
-  return {p, skipped_zeros, high != 0 || low != 0};
+  return {pos, skipped_zeros, high != 0 || low != 0};
 }
 
 struct FormatState {
@@ -591,49 +595,54 @@ void FormatFFast(Int v, int exp, const FormatState& state) {
       /* decimal digits for uint128 */ 40 + 1;
   char buffer[integral_size + /* . */ 1 + /* max digits uint128 */ 128];
   buffer[integral_size] = '.';
-  char* const integral_digits_end = buffer + integral_size;
-  char* integral_digits_start;
-  char* const fractional_digits_start = buffer + integral_size + 1;
-  char* fractional_digits_end = fractional_digits_start;
+  constexpr size_t integral_digits_end = integral_size;
+  size_t integral_digits_start;
+  constexpr size_t fractional_digits_start = integral_size + 1;
+  size_t fractional_digits_end = fractional_digits_start;
 
   if (exp >= 0) {
     const int total_bits = input_bits - LeadingZeros(v) + exp;
     integral_digits_start =
         total_bits <= 64
             ? PrintIntegralDigitsFromRightFast(static_cast<uint64_t>(v) << exp,
+                                               absl::MakeSpan(buffer),
                                                integral_digits_end)
             : PrintIntegralDigitsFromRightFast(static_cast<uint128>(v) << exp,
+                                               absl::MakeSpan(buffer),
                                                integral_digits_end);
   } else {
     exp = -exp;
 
     integral_digits_start = PrintIntegralDigitsFromRightFast(
-        exp < input_bits ? v >> exp : 0, integral_digits_end);
+        exp < input_bits ? v >> exp : 0, absl::MakeSpan(buffer),
+        integral_digits_end);
     // PrintFractionalDigits may pull a carried 1 all the way up through the
     // integral portion.
-    integral_digits_start[-1] = '0';
+    buffer[integral_digits_start - 1] = '0';
 
     fractional_digits_end =
-        exp <= 64 ? PrintFractionalDigitsFast(v, fractional_digits_start, exp,
-                                              state.precision)
-                  : PrintFractionalDigitsFast(static_cast<uint128>(v),
+        exp <= 64 ? PrintFractionalDigitsFast(v, absl::MakeSpan(buffer),
                                               fractional_digits_start, exp,
-                                              state.precision);
+                                              state.precision)
+                  : PrintFractionalDigitsFast(
+                        static_cast<uint128>(v), absl::MakeSpan(buffer),
+                        fractional_digits_start, exp, state.precision);
     // There was a carry, so include the first digit too.
-    if (integral_digits_start[-1] != '0') --integral_digits_start;
+    if (buffer[integral_digits_start - 1] != '0') --integral_digits_start;
   }
 
-  size_t size =
-      static_cast<size_t>(fractional_digits_end - integral_digits_start);
+  size_t size = fractional_digits_end - integral_digits_start;
 
   // In `alt` mode (flag #) we keep the `.` even if there are no fractional
   // digits. In non-alt mode, we strip it.
   if (!state.ShouldPrintDot()) --size;
-  FinalPrint(state, std::string_view(integral_digits_start, size),
-             /*padding_offset=*/0,
-             state.precision - static_cast<size_t>(fractional_digits_end -
-                                                   fractional_digits_start),
-             /*data_postfix=*/"");
+  FinalPrint(
+      state,
+      std::string_view(buffer, sizeof(buffer))
+          .substr(integral_digits_start, size),
+      /*padding_offset=*/0,
+      state.precision - (fractional_digits_end - fractional_digits_start),
+      /*data_postfix=*/"");
 }
 
 // Slow %f formatter for when the shifted value does not fit in a uint128, and
@@ -970,30 +979,30 @@ void FormatA(const HexFloatTypeParams float_traits, Int mantissa, int exp,
       + 1                                              // round up
       + 1;                                             // "." (dot)
   char digits_buffer[kBufSizeForHexFloatRepr];
-  char* digits_iter = digits_buffer;
-  const char* const digits =
-      static_cast<const char*>("0123456789ABCDEF0123456789abcdef") +
-      (uppercase ? 0 : 16);
+  size_t digits_len = 0;
+  const std::string_view digits =
+      uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
 
   // =============== Hex Prefix ================
-  *digits_iter++ = '0';
-  *digits_iter++ = uppercase ? 'X' : 'x';
+  digits_buffer[digits_len++] = '0';
+  digits_buffer[digits_len++] = uppercase ? 'X' : 'x';
 
   // ========== Non-Fractional Digit ===========
-  *digits_iter++ = digits[leading];
+  digits_buffer[digits_len++] = digits[leading];
 
   // ================== Dot ====================
   // There are three reasons we might need a dot. Keep in mind that, at this
   // point, the mantissa holds only the fractional part.
   if ((precision_specified && state.precision > 0) ||
       (!precision_specified && mantissa > 0) || state.conv.has_alt_flag()) {
-    *digits_iter++ = '.';
+    digits_buffer[digits_len++] = '.';
   }
 
   // ============ Fractional Digits ============
   size_t digits_emitted = 0;
   while (mantissa > 0) {
-    *digits_iter++ = digits[GetNibble(mantissa, kTotalNibbles - 1)];
+    digits_buffer[digits_len++] =
+        digits[GetNibble(mantissa, kTotalNibbles - 1)];
     mantissa <<= 4;
     ++digits_emitted;
   }
@@ -1002,8 +1011,9 @@ void FormatA(const HexFloatTypeParams float_traits, Int mantissa, int exp,
     assert(state.precision >= digits_emitted);
     trailing_zeros = state.precision - digits_emitted;
   }
-  auto digits_result = std::string_view(
-      digits_buffer, static_cast<size_t>(digits_iter - digits_buffer));
+  std::string_view digits_result =
+      std::string_view(digits_buffer, sizeof(digits_buffer))
+          .substr(0, digits_len);
 
   // =============== Exponent ==================
   constexpr size_t kBufSizeForExpDecRepr =
@@ -1013,7 +1023,7 @@ void FormatA(const HexFloatTypeParams float_traits, Int mantissa, int exp,
   char exp_buffer[kBufSizeForExpDecRepr];
   exp_buffer[0] = uppercase ? 'P' : 'p';
   exp_buffer[1] = exp >= 0 ? '+' : '-';
-  numbers_internal::FastIntToBuffer(exp < 0 ? -exp : exp, exp_buffer + 2);
+  numbers_internal::FastIntToBuffer(exp < 0 ? -exp : exp, &exp_buffer[2]);
 
   // ============ Assemble Result ==============
   FinalPrint(state,
@@ -1023,9 +1033,10 @@ void FormatA(const HexFloatTypeParams float_traits, Int mantissa, int exp,
              exp_buffer);                          // exponent
 }
 
-char* CopyStringTo(std::string_view v, char* out) {
-  std::memcpy(out, v.data(), v.size());
-  return out + v.size();
+absl::Span<char> CopyStringTo(std::string_view v, absl::Span<char> out) {
+  absl::c_copy(v, out);
+  out.remove_prefix(v.size());
+  return out;
 }
 
 template <typename Float>
@@ -1035,16 +1046,18 @@ bool FallbackToSnprintf(const Float v, const FormatConversionSpecImpl& conv,
   int p = conv.precision() >= 0 ? conv.precision() : -1;
   char fmt[32];
   {
-    char* fp = fmt;
-    *fp++ = '%';
+    absl::Span<char> fp = absl::MakeSpan(fmt);
+    fp[0] = '%';
+    fp.remove_prefix(1);
     fp = CopyStringTo(FormatConversionSpecImplFriend::FlagsToString(conv), fp);
     fp = CopyStringTo("*.*", fp);
     if (std::is_same<long double, Float>()) {
-      *fp++ = 'L';
+      fp[0] = 'L';
+      fp.remove_prefix(1);
     }
-    *fp++ = FormatConversionCharToChar(conv.conversion_char());
-    *fp = 0;
-    assert(fp < fmt + sizeof(fmt));
+    fp[0] = FormatConversionCharToChar(conv.conversion_char());
+    fp.remove_prefix(1);
+    fp[0] = '\0';
   }
   std::string space(512, '\0');
   std::string_view result;
@@ -1052,7 +1065,7 @@ bool FallbackToSnprintf(const Float v, const FormatConversionSpecImpl& conv,
     int n = snprintf(&space[0], space.size(), fmt, w, p, v);
     if (n < 0) return false;
     if (static_cast<size_t>(n) < space.size()) {
-      result = std::string_view(space.data(), static_cast<size_t>(n));
+      result = std::string_view(space).substr(0, static_cast<size_t>(n));
       break;
     }
     space.resize(static_cast<size_t>(n) + 1);
@@ -1065,100 +1078,29 @@ bool FallbackToSnprintf(const Float v, const FormatConversionSpecImpl& conv,
 //   or std::numeric_limits<__uint128_t>::digits10
 constexpr size_t kMaxFixedPrecision = 39;
 
-constexpr size_t kBufferLength = /*sign*/ 1 +
-                                 /*integer*/ kMaxFixedPrecision +
-                                 /*point*/ 1 +
-                                 /*fraction*/ kMaxFixedPrecision +
-                                 /*exponent e+123*/ 5;
-
-struct Buffer {
-  void push_front(char c) {
-    assert(begin > data);
-    *--begin = c;
-  }
-  void push_back(char c) {
-    assert(end < data + sizeof(data));
-    *end++ = c;
-  }
-  void pop_back() {
-    assert(begin < end);
-    --end;
-  }
-
-  char& back() const {
-    assert(begin < end);
-    return end[-1];
-  }
-
-  char last_digit() const { return end[-1] == '.' ? end[-2] : end[-1]; }
-
-  size_t size() const { return static_cast<size_t>(end - begin); }
-
-  char data[kBufferLength];
-  char* begin;
-  char* end;
-};
-
-enum class FormatStyle { Fixed, Precision };
-
 // If the value is Inf or Nan, print it and return true.
 // Otherwise, return false.
 template <typename Float>
 bool ConvertNonNumericFloats(char sign_char, Float v,
                              const FormatConversionSpecImpl& conv,
                              FormatSinkImpl* sink) {
-  char text[4], *ptr = text;
-  if (sign_char != '\0') *ptr++ = sign_char;
+  char text[4];
+  size_t len = 0;
+  if (sign_char != '\0') text[len++] = sign_char;
+  std::string_view label;
   if (std::isnan(v)) {
-    ptr = std::copy_n(
-        FormatConversionCharIsUpper(conv.conversion_char()) ? "NAN" : "nan", 3,
-        ptr);
+    label = FormatConversionCharIsUpper(conv.conversion_char()) ? "NAN" : "nan";
   } else if (std::isinf(v)) {
-    ptr = std::copy_n(
-        FormatConversionCharIsUpper(conv.conversion_char()) ? "INF" : "inf", 3,
-        ptr);
+    label = FormatConversionCharIsUpper(conv.conversion_char()) ? "INF" : "inf";
   } else {
     return false;
   }
+  absl::c_copy(label, absl::MakeSpan(text).subspan(len));
+  len += label.size();
 
   return sink->PutPaddedString(
-      std::string_view(text, static_cast<size_t>(ptr - text)), conv.width(), -1,
+      std::string_view(text, sizeof(text)).substr(0, len), conv.width(), -1,
       conv.has_left_flag());
-}
-
-// Round up the last digit of the value.
-// It will carry over and potentially overflow. 'exp' will be adjusted in that
-// case.
-template <FormatStyle mode>
-void RoundUp(Buffer* buffer, int* exp) {
-  char* p = &buffer->back();
-  while (p >= buffer->begin && (*p == '9' || *p == '.')) {
-    if (*p == '9') *p = '0';
-    --p;
-  }
-
-  if (p < buffer->begin) {
-    *p = '1';
-    buffer->begin = p;
-    if (mode == FormatStyle::Precision) {
-      std::swap(p[1], p[2]);  // move the .
-      ++*exp;
-      buffer->pop_back();
-    }
-  } else {
-    ++*p;
-  }
-}
-
-template <typename Float, typename Int>
-constexpr bool CanFitMantissa() {
-  return
-#if defined(__clang__) && (__clang_major__ < 9) && !defined(__SSE3__)
-      // Workaround for clang bug: https://bugs.llvm.org/show_bug.cgi?id=38289
-      // Casting from long double to uint64_t is miscompiled and drops bits.
-      (!std::is_same_v<Float, long double> || !std::is_same_v<Int, uint64_t>) &&
-#endif
-      std::numeric_limits<Float>::digits <= std::numeric_limits<Int>::digits;
 }
 
 template <typename Float>
@@ -1179,29 +1121,6 @@ Decomposed<Float> Decompose(Float v) {
   exp -= std::numeric_limits<Float>::digits;
 
   return {static_cast<typename Decomposed<Float>::MantissaType>(m), exp};
-}
-
-// Print 'digits' as decimal.
-// In Fixed mode, we add a '.' at the end.
-// In Precision mode, we add a '.' after the first digit.
-template <FormatStyle mode, typename Int>
-size_t PrintIntegralDigits(Int digits, Buffer* out) {
-  size_t printed = 0;
-  if (digits) {
-    for (; digits; digits /= 10) out->push_front(digits % 10 + '0');
-    printed = out->size();
-    if (mode == FormatStyle::Precision) {
-      out->push_front(*out->begin);
-      out->begin[1] = '.';
-    } else {
-      out->push_back('.');
-    }
-  } else if (mode == FormatStyle::Fixed) {
-    out->push_front('0');
-    out->push_back('.');
-    printed = 1;
-  }
-  return printed;
 }
 
 std::optional<int> GetOneDigit(BinaryToDecimal& btd,
@@ -1277,62 +1196,65 @@ void FormatEFast(Int v, int exp, bool uppercase, const FormatState& state) {
                               kMaxFractionalDigits;  // Fractional
   const int total_bits = kInputBits - LeadingZeros(v) + exp;
   char buffer[kBufferSize];
-  char* integral_start = buffer + 2;
-  char* integral_end = buffer + 2 + kMaxFixedPrecision;
-  char* final_start;
-  char* final_end;
+  constexpr size_t integral_start = 2;
+  size_t integral_end = 2 + kMaxFixedPrecision;
+  size_t final_start;
+  size_t final_end;
   bool zero_integral = false;
   int scientific_exp = 0;
   size_t digits_printed = 0;
   size_t trailing_zeros = 0;
   bool has_more_non_zero = false;
 
-  auto check_integral_zeros = [](char* const begin, char* const end,
-                                 const size_t precision,
-                                 size_t digits_processed) -> bool {
+  auto check_integral_zeros = [](std::string_view digits,
+                                 const size_t precision) -> bool {
     // When considering rounding to even, we care about the digits after the
     // round digit which means the total digits to move from the start is
     // precision + 2 since the first digit we print before the decimal point
     // is not a part of precision.
     size_t digit_upper_bound = precision + 2;
-    if (digits_processed > digit_upper_bound) {
-      return std::any_of(begin + digit_upper_bound, end,
-                         [](char c) { return c != '0'; });
-    }
-    return false;
+    return digits.find_first_not_of('0', digit_upper_bound) !=
+           std::string_view::npos;
   };
 
   if (exp >= 0) {
-    integral_end = total_bits <= 64
-                       ? numbers_internal::FastIntToBuffer(
-                             static_cast<uint64_t>(v) << exp, integral_start)
-                       : numbers_internal::FastIntToBuffer(
-                             static_cast<uint128>(v) << exp, integral_start);
-    *integral_end = '0';
+    char* integral_end_ptr =
+        total_bits <= 64
+            ? numbers_internal::FastIntToBuffer(static_cast<uint64_t>(v) << exp,
+                                                &buffer[integral_start])
+            : numbers_internal::FastIntToBuffer(static_cast<uint128>(v) << exp,
+                                                &buffer[integral_start]);
+    integral_end = static_cast<size_t>(integral_end_ptr - buffer);
+    buffer[integral_end] = '0';
     final_start = integral_start;
     // Integral is guaranteed to be non-zero at this point.
     scientific_exp = static_cast<int>(integral_end - integral_start) - 1;
-    digits_printed = static_cast<size_t>(integral_end - integral_start);
+    digits_printed = integral_end - integral_start;
     final_end = integral_end;
-    has_more_non_zero = check_integral_zeros(integral_start, integral_end,
-                                             state.precision, digits_printed);
+    has_more_non_zero =
+        check_integral_zeros(std::string_view(buffer, sizeof(buffer))
+                                 .substr(integral_start, digits_printed),
+                             state.precision);
   } else {
     exp = -exp;
     if (exp < kInputBits) {
-      integral_end =
-          numbers_internal::FastIntToBuffer(v >> exp, integral_start);
+      integral_end = static_cast<size_t>(
+          numbers_internal::FastIntToBuffer(v >> exp, &buffer[integral_start]) -
+          buffer);
     }
-    *integral_end = '0';
+    buffer[integral_end] = '0';
     // We didn't move integral_start and it gets set to 0 in
     zero_integral = exp >= kInputBits || v >> exp == 0;
     if (!zero_integral) {
-      digits_printed = static_cast<size_t>(integral_end - integral_start);
-      has_more_non_zero = check_integral_zeros(integral_start, integral_end,
-                                               state.precision, digits_printed);
+      digits_printed = integral_end - integral_start;
+      has_more_non_zero =
+          check_integral_zeros(std::string_view(buffer, sizeof(buffer))
+                                   .substr(integral_start, digits_printed),
+                               state.precision);
       final_end = integral_end;
     }
     // Print fractional digits
-    char* fractional_start = integral_end;
+    size_t fractional_start = integral_end;
 
     size_t digits_to_print = (state.precision + 1) >= digits_printed
                                  ? state.precision + 1 - digits_printed
@@ -1340,15 +1262,16 @@ void FormatEFast(Int v, int exp, bool uppercase, const FormatState& state) {
     bool print_extra = digits_printed <= state.precision + 1;
     auto [fractional_end, skipped_zeros, has_nonzero_rem] =
         exp <= 64 ? PrintFractionalDigitsScientific(
-                        v, fractional_start, exp, digits_to_print + print_extra,
-                        zero_integral)
+                        v, absl::MakeSpan(buffer), fractional_start, exp,
+                        digits_to_print + print_extra, zero_integral)
                   : PrintFractionalDigitsScientific(
-                        static_cast<uint128>(v), fractional_start, exp,
-                        digits_to_print + print_extra, zero_integral);
+                        static_cast<uint128>(v), absl::MakeSpan(buffer),
+                        fractional_start, exp, digits_to_print + print_extra,
+                        zero_integral);
     final_end = fractional_end;
-    *fractional_end = '0';
+    buffer[fractional_end] = '0';
     has_more_non_zero |= has_nonzero_rem;
-    digits_printed += static_cast<size_t>(fractional_end - fractional_start);
+    digits_printed += fractional_end - fractional_start;
     if (zero_integral) {
       scientific_exp = -1 * static_cast<int>(skipped_zeros + 1);
     } else {
@@ -1360,19 +1283,19 @@ void FormatEFast(Int v, int exp, bool uppercase, const FormatState& state) {
 
   // For rounding
   if (digits_printed >= state.precision + 1) {
-    final_start[-1] = '0';
-    char* round_digit_ptr = final_start + 1 + state.precision;
-    if (*round_digit_ptr > '5') {
-      RoundUp(round_digit_ptr - 1);
-    } else if (*round_digit_ptr == '5') {
+    buffer[final_start - 1] = '0';
+    size_t round_digit_idx = final_start + 1 + state.precision;
+    if (buffer[round_digit_idx] > '5') {
+      RoundUp(absl::MakeSpan(buffer), round_digit_idx - 1);
+    } else if (buffer[round_digit_idx] == '5') {
       if (has_more_non_zero) {
-        RoundUp(round_digit_ptr - 1);
+        RoundUp(absl::MakeSpan(buffer), round_digit_idx - 1);
       } else {
-        RoundToEven(round_digit_ptr - 1);
+        RoundToEven(absl::MakeSpan(buffer), round_digit_idx - 1);
       }
     }
-    final_end = round_digit_ptr;
-    if (final_start[-1] == '1') {
+    final_end = round_digit_idx;
+    if (buffer[final_start - 1] == '1') {
       --final_start;
       ++scientific_exp;
       --final_end;
@@ -1383,34 +1306,35 @@ void FormatEFast(Int v, int exp, bool uppercase, const FormatState& state) {
   }
 
   if (state.precision > 0 || state.ShouldPrintDot()) {
-    final_start[-1] = *final_start;
-    *final_start = '.';
+    buffer[final_start - 1] = buffer[final_start];
+    buffer[final_start] = '.';
     --final_start;
   }
 
   // We need to add 2 to the buffer size for the +/- sign and the e
   constexpr size_t kExpBufferSize = numbers_internal::kFastToBufferSize + 2;
   char exp_buffer[kExpBufferSize];
-  char* exp_ptr_start = exp_buffer;
-  char* exp_ptr = exp_ptr_start;
-  *exp_ptr++ = uppercase ? 'E' : 'e';
+  size_t exp_len = 0;
+  exp_buffer[exp_len++] = uppercase ? 'E' : 'e';
   if (scientific_exp >= 0) {
-    *exp_ptr++ = '+';
+    exp_buffer[exp_len++] = '+';
   } else {
-    *exp_ptr++ = '-';
+    exp_buffer[exp_len++] = '-';
     scientific_exp = -scientific_exp;
   }
 
   if (scientific_exp < 10) {
-    *exp_ptr++ = '0';
+    exp_buffer[exp_len++] = '0';
   }
-  exp_ptr = numbers_internal::FastIntToBuffer(scientific_exp, exp_ptr);
-  FinalPrint(state,
-             std::string_view(final_start,
-                              static_cast<size_t>(final_end - final_start)),
-             0, trailing_zeros,
-             std::string_view(exp_ptr_start,
-                              static_cast<size_t>(exp_ptr - exp_ptr_start)));
+  exp_len = static_cast<size_t>(
+      numbers_internal::FastIntToBuffer(scientific_exp, &exp_buffer[exp_len]) -
+      exp_buffer);
+  FinalPrint(
+      state,
+      std::string_view(buffer, sizeof(buffer))
+          .substr(final_start, final_end - final_start),
+      0, trailing_zeros,
+      std::string_view(exp_buffer, sizeof(exp_buffer)).substr(0, exp_len));
 }
 
 void FormatENegativeExpSlow(uint128 mantissa, int exp, bool uppercase,
@@ -1461,14 +1385,16 @@ void FormatENegativeExpSlow(uint128 mantissa, int exp, bool uppercase,
         int scientific_exp = -(num_leading_zeros + 1);
         assert(scientific_exp < 0);
         char exp_buffer[numbers_internal::kFastToBufferSize];
-        char* exp_start = exp_buffer;
-        *exp_start++ = '-';
+        size_t exp_len = 0;
+        exp_buffer[exp_len++] = '-';
         if (scientific_exp > -10) {
-          *exp_start++ = '0';
+          exp_buffer[exp_len++] = '0';
         }
         scientific_exp *= -1;
-        char* exp_end =
-            numbers_internal::FastIntToBuffer(scientific_exp, exp_start);
+        exp_len =
+            static_cast<size_t>(numbers_internal::FastIntToBuffer(
+                                    scientific_exp, &exp_buffer[exp_len]) -
+                                exp_buffer);
         const size_t total_digits =
             1  // First digit
             +
@@ -1476,7 +1402,7 @@ void FormatENegativeExpSlow(uint128 mantissa, int exp, bool uppercase,
                                                           : 0)  // Decimal point
             + precision  // Digits after decimal
             + 1          // 'e' or 'E'
-            + static_cast<size_t>(exp_end - exp_buffer);  // Exponent digits
+            + exp_len;   // Exponent digits
 
         const auto padding = ExtraWidthToPadding(
             total_digits + (state.sign_char != '\0' ? 1 : 0), state);
@@ -1525,8 +1451,8 @@ void FormatENegativeExpSlow(uint128 mantissa, int exp, bool uppercase,
         }
         state.sink->Append(digits_to_go, '0');
         state.sink->Append(1, uppercase ? 'E' : 'e');
-        state.sink->Append(std::string_view(
-            exp_buffer, static_cast<size_t>(exp_end - exp_buffer)));
+        state.sink->Append(std::string_view(exp_buffer, sizeof(exp_buffer))
+                               .substr(0, exp_len));
         state.sink->Append(padding.right_spaces, ' ');
       });
 }
@@ -1570,12 +1496,12 @@ void FormatEPositiveExpSlow(uint128 mantissa, int exp, bool uppercase,
     }
 
     char exp_buffer[numbers_internal::kFastToBufferSize];
-    char* exp_buffer_end =
-        numbers_internal::FastIntToBuffer(scientific_exp, exp_buffer);
+    const size_t exp_digits_len = static_cast<size_t>(
+        numbers_internal::FastIntToBuffer(scientific_exp, exp_buffer) -
+        exp_buffer);
     const bool print_dot =
         (state.precision > digits_to_trim) || state.conv.has_alt_flag();
-    const size_t exp_size = static_cast<size_t>(exp_buffer_end - exp_buffer) +
-                            2 + (scientific_exp < 10 ? 1 : 0);
+    const size_t exp_size = exp_digits_len + 2 + (scientific_exp < 10 ? 1 : 0);
     const size_t total_digits_out =
         1 + (print_dot ? 1 : 0) + (state.precision - digits_to_trim) + exp_size;
 
@@ -1641,8 +1567,8 @@ void FormatEPositiveExpSlow(uint128 mantissa, int exp, bool uppercase,
     if (scientific_exp < 10) {
       state.sink->Append(1, '0');
     }
-    state.sink->Append(std::string_view(
-        exp_buffer, static_cast<size_t>(exp_buffer_end - exp_buffer)));
+    state.sink->Append(std::string_view(exp_buffer, sizeof(exp_buffer))
+                           .substr(0, exp_digits_len));
     state.sink->Append(padding.right_spaces, ' ');
   });
 }
@@ -1668,62 +1594,65 @@ void FormatGFast(Int v, int exp, bool uppercase, const FormatState& state) {
                               kMaxFractionalDigits;  // Fractional
   const int total_bits = kInputBits - LeadingZeros(v) + exp;
   char buffer[kBufferSize];
-  char* integral_start = buffer + kHeadroom;
-  char* integral_end = buffer + kHeadroom + kMaxFixedPrecision;
-  char* final_start;
-  char* final_end;
+  constexpr size_t integral_start = kHeadroom;
+  size_t integral_end = kHeadroom + kMaxFixedPrecision;
+  size_t final_start;
+  size_t final_end;
   bool zero_integral = false;
   int scientific_exp = 0;
   size_t digits_printed = 0;
   size_t trailing_zeros = 0;
   bool has_more_non_zero = false;
 
-  auto check_integral_zeros = [](char* const begin, char* const end,
-                                 const size_t precision,
-                                 size_t digits_processed) -> bool {
+  auto check_integral_zeros = [](std::string_view digits,
+                                 const size_t precision) -> bool {
     // When considering rounding to even, we care about the digits after the
     // round digit which means the total digits to move from the start is
     // precision + 2 since the first digit we print before the decimal point
     // is not a part of precision.
     size_t digit_upper_bound = precision + 2;
-    if (digits_processed > digit_upper_bound) {
-      return std::any_of(begin + digit_upper_bound, end,
-                         [](char c) { return c != '0'; });
-    }
-    return false;
+    return digits.find_first_not_of('0', digit_upper_bound) !=
+           std::string_view::npos;
   };
 
   if (exp >= 0) {
-    integral_end = total_bits <= 64
-                       ? numbers_internal::FastIntToBuffer(
-                             static_cast<uint64_t>(v) << exp, integral_start)
-                       : numbers_internal::FastIntToBuffer(
-                             static_cast<uint128>(v) << exp, integral_start);
-    *integral_end = '0';
+    char* integral_end_ptr =
+        total_bits <= 64
+            ? numbers_internal::FastIntToBuffer(static_cast<uint64_t>(v) << exp,
+                                                &buffer[integral_start])
+            : numbers_internal::FastIntToBuffer(static_cast<uint128>(v) << exp,
+                                                &buffer[integral_start]);
+    integral_end = static_cast<size_t>(integral_end_ptr - buffer);
+    buffer[integral_end] = '0';
     final_start = integral_start;
     // Integral is guaranteed to be non-zero at this point.
     scientific_exp = static_cast<int>(integral_end - integral_start) - 1;
-    digits_printed = static_cast<size_t>(integral_end - integral_start);
+    digits_printed = integral_end - integral_start;
     final_end = integral_end;
-    has_more_non_zero = check_integral_zeros(integral_start, integral_end,
-                                             state.precision, digits_printed);
+    has_more_non_zero =
+        check_integral_zeros(std::string_view(buffer, sizeof(buffer))
+                                 .substr(integral_start, digits_printed),
+                             state.precision);
   } else {
     exp = -exp;
     if (exp < kInputBits) {
-      integral_end =
-          numbers_internal::FastIntToBuffer(v >> exp, integral_start);
+      integral_end = static_cast<size_t>(
+          numbers_internal::FastIntToBuffer(v >> exp, &buffer[integral_start]) -
+          buffer);
     }
-    *integral_end = '0';
+    buffer[integral_end] = '0';
     // We didn't move integral_start and it gets set to 0 in
     zero_integral = exp >= kInputBits || v >> exp == 0;
     if (!zero_integral) {
-      digits_printed = static_cast<size_t>(integral_end - integral_start);
-      has_more_non_zero = check_integral_zeros(integral_start, integral_end,
-                                               state.precision, digits_printed);
+      digits_printed = integral_end - integral_start;
+      has_more_non_zero =
+          check_integral_zeros(std::string_view(buffer, sizeof(buffer))
+                                   .substr(integral_start, digits_printed),
+                               state.precision);
       final_end = integral_end;
     }
     // Print fractional digits
-    char* fractional_start = integral_end;
+    size_t fractional_start = integral_end;
 
     size_t digits_to_print = (state.precision + 1) >= digits_printed
                                  ? state.precision + 1 - digits_printed
@@ -1731,15 +1660,16 @@ void FormatGFast(Int v, int exp, bool uppercase, const FormatState& state) {
     bool print_extra = digits_printed <= state.precision + 1;
     auto [fractional_end, skipped_zeros, has_nonzero_rem] =
         exp <= 64 ? PrintFractionalDigitsScientific(
-                        v, fractional_start, exp, digits_to_print + print_extra,
-                        zero_integral)
+                        v, absl::MakeSpan(buffer), fractional_start, exp,
+                        digits_to_print + print_extra, zero_integral)
                   : PrintFractionalDigitsScientific(
-                        static_cast<uint128>(v), fractional_start, exp,
-                        digits_to_print + print_extra, zero_integral);
+                        static_cast<uint128>(v), absl::MakeSpan(buffer),
+                        fractional_start, exp, digits_to_print + print_extra,
+                        zero_integral);
     final_end = fractional_end;
-    *fractional_end = '0';
+    buffer[fractional_end] = '0';
     has_more_non_zero |= has_nonzero_rem;
-    digits_printed += static_cast<size_t>(fractional_end - fractional_start);
+    digits_printed += fractional_end - fractional_start;
     if (zero_integral) {
       scientific_exp = -1 * static_cast<int>(skipped_zeros + 1);
     } else {
@@ -1751,19 +1681,19 @@ void FormatGFast(Int v, int exp, bool uppercase, const FormatState& state) {
 
   // For rounding
   if (digits_printed >= state.precision + 1) {
-    final_start[-1] = '0';
-    char* round_digit_ptr = final_start + 1 + state.precision;
-    if (*round_digit_ptr > '5') {
-      RoundUp(round_digit_ptr - 1);
-    } else if (*round_digit_ptr == '5') {
+    buffer[final_start - 1] = '0';
+    size_t round_digit_idx = final_start + 1 + state.precision;
+    if (buffer[round_digit_idx] > '5') {
+      RoundUp(absl::MakeSpan(buffer), round_digit_idx - 1);
+    } else if (buffer[round_digit_idx] == '5') {
       if (has_more_non_zero) {
-        RoundUp(round_digit_ptr - 1);
+        RoundUp(absl::MakeSpan(buffer), round_digit_idx - 1);
       } else {
-        RoundToEven(round_digit_ptr - 1);
+        RoundToEven(absl::MakeSpan(buffer), round_digit_idx - 1);
       }
     }
-    final_end = round_digit_ptr;
-    if (final_start[-1] == '1') {
+    final_end = round_digit_idx;
+    if (buffer[final_start - 1] == '1') {
       --final_start;
       ++scientific_exp;
       --final_end;
@@ -1774,8 +1704,8 @@ void FormatGFast(Int v, int exp, bool uppercase, const FormatState& state) {
   }
 
   if (state.precision > 0 || state.ShouldPrintDot()) {
-    final_start[-1] = *final_start;
-    *final_start = '.';
+    buffer[final_start - 1] = buffer[final_start];
+    buffer[final_start] = '.';
     --final_start;
   }
   // We have scientific exp at this point
@@ -1785,61 +1715,64 @@ void FormatGFast(Int v, int exp, bool uppercase, const FormatState& state) {
     if (scientific_exp < 0) {
       // Have 1.23456, needs 0.00123456
       // Move the first digit
-      final_start[1] = *final_start;
+      buffer[final_start + 1] = buffer[final_start];
       if (!state.ShouldPrintDot()) {
         ++final_end;
       }
       // Add some zeros
       for (; scientific_exp < -1; ++scientific_exp) {
-        *final_start = '0';
+        buffer[final_start] = '0';
         --final_start;
       }
-      *final_start-- = '.';
-      *final_start = '0';
+      buffer[final_start--] = '.';
+      buffer[final_start] = '0';
     } else if (scientific_exp > 0) {
       // Have 1.23456, needs 1234.56
       // Move the '.' scientific_exp positions to the right.
-      std::rotate(final_start + 1, final_start + 2,
-                  final_start + scientific_exp + 2);
+      absl::Span<char> rotate_span = absl::MakeSpan(buffer).subspan(
+          final_start + 1, static_cast<size_t>(scientific_exp) + 1);
+      std::rotate(rotate_span.begin(), rotate_span.subspan(1).begin(),
+                  rotate_span.end());
     }
     scientific_exp = 0;
   }
   auto const& conv = state.conv;
   if (!conv.has_alt_flag()) {
     trailing_zeros = 0;
-    while (final_end[-1] == '0') {
+    while (buffer[final_end - 1] == '0') {
       --final_end;
     }
-    if (final_end[-1] == '.') --final_end;
+    if (buffer[final_end - 1] == '.') --final_end;
   }
   if (scientific_exp) {
     // We need to add 2 to the buffer size for the +/- sign and the e
     constexpr size_t kExpBufferSize = numbers_internal::kFastToBufferSize + 2;
     char exp_buffer[kExpBufferSize];
-    char* exp_ptr_start = exp_buffer;
-    char* exp_ptr = exp_ptr_start;
-    *exp_ptr++ = uppercase ? 'E' : 'e';
+    size_t exp_len = 0;
+    exp_buffer[exp_len++] = uppercase ? 'E' : 'e';
     if (scientific_exp >= 0) {
-      *exp_ptr++ = '+';
+      exp_buffer[exp_len++] = '+';
     } else {
-      *exp_ptr++ = '-';
+      exp_buffer[exp_len++] = '-';
       scientific_exp = -scientific_exp;
     }
 
     if (scientific_exp < 10) {
-      *exp_ptr++ = '0';
+      exp_buffer[exp_len++] = '0';
     }
-    exp_ptr = numbers_internal::FastIntToBuffer(scientific_exp, exp_ptr);
-    FinalPrint(state,
-               std::string_view(final_start,
-                                static_cast<size_t>((final_end - final_start))),
-               0, trailing_zeros,
-               std::string_view(exp_ptr_start,
-                                static_cast<size_t>(exp_ptr - exp_ptr_start)));
+    exp_len = static_cast<size_t>(numbers_internal::FastIntToBuffer(
+                                      scientific_exp, &exp_buffer[exp_len]) -
+                                  exp_buffer);
+    FinalPrint(
+        state,
+        std::string_view(buffer, sizeof(buffer))
+            .substr(final_start, final_end - final_start),
+        0, trailing_zeros,
+        std::string_view(exp_buffer, sizeof(exp_buffer)).substr(0, exp_len));
   } else {
     FinalPrint(state,
-               std::string_view(final_start,
-                                static_cast<size_t>((final_end - final_start))),
+               std::string_view(buffer, sizeof(buffer))
+                   .substr(final_start, final_end - final_start),
                0, trailing_zeros, "");
   }
 }
