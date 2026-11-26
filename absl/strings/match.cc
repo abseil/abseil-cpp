@@ -29,7 +29,6 @@
 #include "absl/base/optimization.h"
 #include "absl/numeric/bits.h"
 #include "absl/strings/ascii.h"
-#include "absl/strings/internal/memutil.h"
 #include "absl/strings/internal/string_search.h"
 
 namespace absl {
@@ -37,10 +36,20 @@ ABSL_NAMESPACE_BEGIN
 
 bool EqualsIgnoreCase(std::string_view piece1,
                       std::string_view piece2) noexcept {
-  return (piece1.size() == piece2.size() &&
-          0 == absl::strings_internal::memcasecmp(piece1.data(), piece2.data(),
-                                                  piece1.size()));
-  // memcasecmp uses absl::ascii_tolower().
+  return absl::c_equal(piece1, piece2, [](char a, char b) {
+    unsigned char c1 = static_cast<unsigned char>(a);
+    unsigned char c2 = static_cast<unsigned char>(b);
+    // If bytes are the same, they will be the same when converted to lower.
+    // So we only need to convert if bytes are not equal.
+    // NOTE(b/308193381): We do not use `absl::ascii_tolower` here in order
+    // to avoid its lookup table and improve performance.
+    if (c1 != c2) {
+      c1 = c1 >= 'A' && c1 <= 'Z' ? c1 - 'A' + 'a' : c1;
+      c2 = c2 >= 'A' && c2 <= 'Z' ? c2 - 'A' + 'a' : c2;
+      if (c1 != c2) return false;
+    }
+    return true;
+  });
 }
 
 namespace {
@@ -621,10 +630,14 @@ std::string_view FindLongestCommonPrefix(std::string_view a,
   const char* const pb = b.data();
   std::string_view::size_type count = (unsigned)0;
 
+  // SAFETY: `limit = min(a.size(), b.size())`. Every `Load16` executes with
+  // `count + 2 <= limit`, every `Load64` executes with `count + 8 <= limit`
+  // (after `limit >= 8`), and the tail byte read executes with `count < limit`.
   if (ABSL_PREDICT_FALSE(limit < 8)) {
     while (ABSL_PREDICT_TRUE(count + 2 <= limit)) {
-      uint16_t xor_bytes = absl::little_endian::Load16(pa + count) ^
-                           absl::little_endian::Load16(pb + count);
+      uint16_t xor_bytes =
+          absl::little_endian::Load16(ABSL_UNSAFE_BUFFERS(pa + count)) ^
+          absl::little_endian::Load16(ABSL_UNSAFE_BUFFERS(pb + count));
       if (ABSL_PREDICT_FALSE(xor_bytes != 0)) {
         if (ABSL_PREDICT_TRUE((xor_bytes & 0xff) == 0)) ++count;
         return std::string_view(pa, count);
@@ -632,14 +645,17 @@ std::string_view FindLongestCommonPrefix(std::string_view a,
       count += 2;
     }
     if (ABSL_PREDICT_TRUE(count != limit)) {
-      if (ABSL_PREDICT_TRUE(pa[count] == pb[count])) ++count;
+      if (ABSL_PREDICT_TRUE(ABSL_UNSAFE_BUFFERS(pa[count] == pb[count]))) {
+        ++count;
+      }
     }
     return std::string_view(pa, count);
   }
 
   do {
-    uint64_t xor_bytes = absl::little_endian::Load64(pa + count) ^
-                         absl::little_endian::Load64(pb + count);
+    uint64_t xor_bytes =
+        absl::little_endian::Load64(ABSL_UNSAFE_BUFFERS(pa + count)) ^
+        absl::little_endian::Load64(ABSL_UNSAFE_BUFFERS(pb + count));
     if (ABSL_PREDICT_FALSE(xor_bytes != 0)) {
       count += static_cast<uint64_t>(absl::countr_zero(xor_bytes) >> 3);
       return std::string_view(pa, count);
@@ -648,8 +664,9 @@ std::string_view FindLongestCommonPrefix(std::string_view a,
   } while (ABSL_PREDICT_TRUE(count + 8 < limit));
 
   count = limit - 8;
-  uint64_t xor_bytes = absl::little_endian::Load64(pa + count) ^
-                       absl::little_endian::Load64(pb + count);
+  uint64_t xor_bytes =
+      absl::little_endian::Load64(ABSL_UNSAFE_BUFFERS(pa + count)) ^
+      absl::little_endian::Load64(ABSL_UNSAFE_BUFFERS(pb + count));
   if (ABSL_PREDICT_TRUE(xor_bytes != 0)) {
     count += static_cast<uint64_t>(absl::countr_zero(xor_bytes) >> 3);
     return std::string_view(pa, count);
@@ -659,19 +676,13 @@ std::string_view FindLongestCommonPrefix(std::string_view a,
 
 std::string_view FindLongestCommonSuffix(std::string_view a,
                                          std::string_view b) {
-  const std::string_view::size_type limit = std::min(a.size(), b.size());
-  if (limit == 0) return std::string_view();
-
-  const char* pa = a.data() + a.size() - 1;
-  const char* pb = b.data() + b.size() - 1;
-  std::string_view::size_type count = (unsigned)0;
-  while (count < limit && *pa == *pb) {
-    --pa;
-    --pb;
-    ++count;
-  }
-
-  return std::string_view(++pa, count);
+  const size_t limit = std::min(a.size(), b.size());
+  a.remove_prefix(a.size() - limit);
+  b.remove_prefix(b.size() - limit);
+  auto [it_a, it_b] = std::mismatch(a.rbegin(), a.rend(), b.rbegin());
+  const size_t count = static_cast<size_t>(it_a - a.rbegin());
+  a.remove_prefix(a.size() - count);
+  return a;
 }
 
 ABSL_NAMESPACE_END
