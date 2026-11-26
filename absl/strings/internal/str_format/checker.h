@@ -46,27 +46,27 @@ namespace str_format_internal {
 template <FormatConversionCharSet... C>
 constexpr bool ValidFormatImpl(string_view format) {
   int next_arg = 0;
-  const char* p = format.data();
-  const char* const end = p + format.size();
   constexpr FormatConversionCharSet
       kAllowedConvs[(std::max)(sizeof...(C), size_t{1})] = {C...};
   bool used[(std::max)(sizeof...(C), size_t{1})]{};
   constexpr int kNumArgs = sizeof...(C);
-  while (p != end) {
-    while (p != end && *p != '%') ++p;
-    if (p == end) {
+  while (!format.empty()) {
+    while (!format.empty() && format.front() != '%') {
+      format.remove_prefix(1);
+    }
+    if (format.empty()) {
       break;
     }
-    if (p + 1 >= end) return false;
-    if (p[1] == '%') {
+    format.remove_prefix(1);
+    if (format.empty()) return false;
+    if (format.front() == '%') {
       // %%
-      p += 2;
+      format.remove_prefix(1);
       continue;
     }
 
     UnboundConversion conv(absl::kConstInit);
-    p = ConsumeUnboundConversion(p + 1, end, &conv, &next_arg);
-    if (p == nullptr) return false;
+    if (!ConsumeUnboundConversion(format, &conv, &next_arg)) return false;
     if (conv.arg_position <= 0 || conv.arg_position > kNumArgs) {
       return false;
     }
