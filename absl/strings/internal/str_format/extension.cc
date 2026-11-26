@@ -45,7 +45,7 @@ bool FormatSinkImpl::PutPaddedString(string_view value, int width,
     space_remaining = static_cast<size_t>(width);
   size_t n = value.size();
   if (precision >= 0) n = std::min(n, static_cast<size_t>(precision));
-  string_view shown(value.data(), n);
+  string_view shown = value.substr(0, n);
   space_remaining = Excess(shown.size(), space_remaining);
   if (!left) Append(space_remaining, ' ');
   Append(shown);
