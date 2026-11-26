@@ -16,12 +16,14 @@
 #define ABSL_STRINGS_INTERNAL_CORD_REP_BTREE_H_
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iosfwd>
 
+#include "absl/base/attributes.h"
 #include "absl/base/config.h"
 #include "absl/base/internal/raw_logging.h"
 #include "absl/base/optimization.h"
@@ -504,7 +506,8 @@ class CordRepBtree : public CordRep {
   // function will consume a reference on `tree`. `stack` is a null terminated
   // array containing the new tree's state, with the current leaf node at
   // stack[0], and parent nodes above that, or null for 'top of tree'.
-  static void Rebuild(CordRepBtree** stack, CordRepBtree* tree, bool consume);
+  static void Rebuild(std::array<CordRepBtree*, kMaxDepth + 1>& stack,
+                      CordRepBtree* tree, bool consume);
 
   // Aligns existing edges to start at index 0, to allow for a new edge to be
   // added to the back of the current edges.
@@ -626,7 +629,10 @@ inline CordRep* CordRepBtree::Edge(EdgeType edge_type) const {
 }
 
 inline absl::Span<CordRep* const> CordRepBtree::Edges() const {
-  return {edges_ + begin(), size()};
+  absl::Span<CordRep* const> span = absl::MakeConstSpan(edges_);
+  span.remove_suffix(kMaxCapacity - end());
+  span.remove_prefix(begin());
+  return span;
 }
 
 inline absl::Span<CordRep* const> CordRepBtree::Edges(size_t begin,
@@ -634,7 +640,10 @@ inline absl::Span<CordRep* const> CordRepBtree::Edges(size_t begin,
   assert(begin <= end);
   assert(begin >= this->begin());
   assert(end <= this->end());
-  return {edges_ + begin, static_cast<size_t>(end - begin)};
+  absl::Span<CordRep* const> span = absl::MakeConstSpan(edges_);
+  span.remove_suffix(kMaxCapacity - end);
+  span.remove_prefix(begin);
+  return span;
 }
 
 inline std::string_view CordRepBtree::Data(size_t index) const {
@@ -882,10 +891,13 @@ inline Span<char> CordRepBtree::GetAppendBuffer(size_t size) {
       CordRep* edge = tree->Edge(kBack);
       if (!edge->refcount.IsOne()) return {};
       if (edge->tag < FLAT) return {};
-      size_t avail = edge->flat()->Capacity() - edge->length;
-      if (avail == 0) return {};
-      size_t delta = (std::min)(size, avail);
-      Span<char> span = {edge->flat()->Data() + edge->length, delta};
+      const size_t capacity = edge->flat()->Capacity();
+      if (edge->length >= capacity) return {};
+      const size_t avail = capacity - edge->length;
+      const size_t delta = (std::min)(size, avail);
+      // SAFETY: `edge->length < capacity` and `edge->length + delta <= capacity`.
+      Span<char> span = ABSL_UNSAFE_BUFFERS(
+          Span<char>(edge->flat()->Data() + edge->length, delta));
       edge->length += delta;
       switch (height) {
         case 3:

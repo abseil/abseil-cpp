@@ -141,6 +141,38 @@ TEST(BigUnsigned, MultiplyByUint32) {
   EXPECT_EQ(a, BigUnsigned<84>(factorial_100));
 }
 
+TEST(BigUnsigned, MultiplyByUint64) {
+  {
+    // Multiply by 0.
+    BigUnsigned<4> a(uint64_t{0x123456789abcdef0ULL});
+    a.MultiplyBy(uint64_t{0});
+    EXPECT_EQ(a, BigUnsigned<4>(0u));
+  }
+  {
+    // Multiply with high == 0.
+    BigUnsigned<4> a(uint64_t{1000000007ULL});
+    a.MultiplyBy(uint64_t{42});
+    EXPECT_EQ(a, BigUnsigned<4>(uint64_t{42000000294ULL}));
+  }
+  {
+    // Multiply with high != 0.
+    BigUnsigned<4> a(uint64_t{0x100000001ULL});
+    a.MultiplyBy(uint64_t{0x200000003ULL});
+    BigUnsigned<4> expected(uint64_t{0x100000001ULL});
+    expected.MultiplyBy(BigUnsigned<4>(uint64_t{0x200000003ULL}));
+    EXPECT_EQ(a, expected);
+  }
+  {
+    // Overflow truncation modulo 2**(32 * 4).
+    BigUnsigned<4> a("1000000000000000000000000000000000");
+    BigUnsigned<4> expected = a;
+    constexpr uint64_t kFactor = 0xfedcba9876543211ULL;
+    a.MultiplyBy(kFactor);
+    expected.MultiplyBy(BigUnsigned<4>(kFactor));
+    EXPECT_EQ(a, expected);
+  }
+}
+
 TEST(BigUnsigned, MultiplyByBigUnsigned) {
   {
     // Put the terms of factorial_200 into two bigints, and multiply them
@@ -226,6 +258,17 @@ TEST(BigUnsigned, FiveToTheNth) {
       BigUnsigned<84> value_1(1u);
       value_1.MultiplyByFiveToTheNth(i);
       BigUnsigned<84> value_2 = BigUnsigned<84>::FiveToTheNth(i);
+      EXPECT_EQ(value_1, value_2);
+    }
+  }
+  {
+    // Verify overflow truncation when table entries exceed max_words
+    // (for BigUnsigned<4>, entries for n >= 81 exceed 4 words).
+    for (int i = 0; i < 1160; ++i) {
+      SCOPED_TRACE(i);
+      BigUnsigned<4> value_1(1u);
+      value_1.MultiplyByFiveToTheNth(i);
+      BigUnsigned<4> value_2 = BigUnsigned<4>::FiveToTheNth(i);
       EXPECT_EQ(value_1, value_2);
     }
   }
