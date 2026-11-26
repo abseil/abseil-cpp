@@ -14,8 +14,6 @@
 
 #include "absl/strings/internal/str_format/parser.h"
 
-#include <string.h>
-
 #include <algorithm>
 #include <initializer_list>
 #include <iterator>
@@ -85,18 +83,16 @@ class ConsumeUnboundConversionTest : public ::testing::Test {
   std::pair<std::string_view, std::string_view> Consume(std::string_view src) {
     int next = 0;
     o = UnboundConversion();  // refresh
-    const char* p = ConsumeUnboundConversion(
-        src.data(), src.data() + src.size(), &o, &next);
-    if (!p) return {{}, src};
-    return {std::string_view(src.data(), p - src.data()),
-            std::string_view(p, src.data() + src.size() - p)};
+    std::string_view remaining = src;
+    if (!ConsumeUnboundConversion(remaining, &o, &next)) return {{}, src};
+    return {src.substr(0, src.size() - remaining.size()), remaining};
   }
 
   bool Run(const char* fmt, bool force_positional = false) {
     int next = force_positional ? -1 : 0;
     o = UnboundConversion();  // refresh
-    return ConsumeUnboundConversion(fmt, fmt + strlen(fmt), &o, &next) ==
-           fmt + strlen(fmt);
+    std::string_view src = fmt;
+    return ConsumeUnboundConversion(src, &o, &next) && src.empty();
   }
   UnboundConversion o;
 };

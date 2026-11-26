@@ -941,6 +941,7 @@ class ABSL_ATTRIBUTE_TRIVIAL_ABI Cord {
     absl::cord_internal::CordRep* absl_nullable tree() const;
     absl::cord_internal::CordRep* absl_nonnull as_tree() const;
     const char* absl_nonnull as_chars() const;
+    std::string_view as_string_view() const ABSL_ATTRIBUTE_LIFETIME_BOUND;
     // Returns non-null iff was holding a pointer
     absl::cord_internal::CordRep* absl_nullable clear();
     // Converts to pointer if necessary.
@@ -1249,19 +1250,28 @@ inline void Cord::InlineRep::reduce_size(size_t n) {
   assert(tag <= kMaxInline);
   assert(tag >= n);
   tag -= n;
-  memset(data_.as_chars() + tag, 0, n);
+  // SAFETY: `!data_.is_tree()` guarantees `data_.as_chars()` points to
+  // `kMaxInline` bytes of inline storage, and `tag + n <= kMaxInline`.
+  ABSL_UNSAFE_BUFFERS(memset(data_.as_chars() + tag, 0, n));
   set_inline_size(tag);
 }
 
 inline void Cord::InlineRep::remove_prefix(size_t n) {
-  cord_internal::SmallMemmove(data_.as_chars(), data_.as_chars() + n,
-                              inline_size() - n);
+  // SAFETY: Callers verify `n <= inline_size() <= kMaxInline` before calling
+  // `remove_prefix`.
+  ABSL_UNSAFE_BUFFERS(cord_internal::SmallMemmove(
+      data_.as_chars(), data_.as_chars() + n, inline_size() - n));
   reduce_size(n);
 }
 
 inline const char* absl_nonnull Cord::InlineRep::as_chars() const {
   assert(!data_.is_tree());
   return data_.as_chars();
+}
+
+inline std::string_view Cord::InlineRep::as_string_view() const
+    ABSL_ATTRIBUTE_LIFETIME_BOUND {
+  return data_.as_string_view();
 }
 
 inline absl::cord_internal::CordRep* absl_nonnull Cord::InlineRep::as_tree()
@@ -1424,7 +1434,7 @@ inline std::optional<std::string_view> Cord::TryFlat() const
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
   absl::cord_internal::CordRep* rep = contents_.tree();
   if (rep == nullptr) {
-    return std::string_view(contents_.data(), contents_.size());
+    return contents_.as_string_view();
   }
   std::string_view fragment;
   if (GetFlatAux(rep, &fragment)) {
@@ -1436,7 +1446,7 @@ inline std::optional<std::string_view> Cord::TryFlat() const
 inline std::string_view Cord::Flatten() ABSL_ATTRIBUTE_LIFETIME_BOUND {
   absl::cord_internal::CordRep* rep = contents_.tree();
   if (rep == nullptr) {
-    return std::string_view(contents_.data(), contents_.size());
+    return contents_.as_string_view();
   } else {
     std::string_view already_flat_contents;
     if (GetFlatAux(rep, &already_flat_contents)) {
@@ -1550,8 +1560,8 @@ inline Cord::ChunkIterator::ChunkIterator(const Cord* absl_nonnull cord) {
       current_chunk_ = {};
     }
   } else {
-    bytes_remaining_ = cord->contents_.inline_size();
-    current_chunk_ = {cord->contents_.data(), bytes_remaining_};
+    current_chunk_ = cord->contents_.as_string_view();
+    bytes_remaining_ = current_chunk_.size();
   }
 }
 
@@ -1720,7 +1730,7 @@ inline void Cord::ForEachChunk(
     absl::FunctionRef<void(std::string_view)> callback) const {
   absl::cord_internal::CordRep* rep = contents_.tree();
   if (rep == nullptr) {
-    callback(std::string_view(contents_.data(), contents_.size()));
+    callback(contents_.as_string_view());
   } else {
     ForEachChunkAux(rep, callback);
   }
