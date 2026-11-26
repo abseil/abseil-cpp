@@ -19,10 +19,10 @@
 #include <stdlib.h>
 
 #include <cassert>
-#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -31,7 +31,6 @@
 #include "absl/strings/internal/str_format/checker.h"
 #include "absl/strings/internal/str_format/constexpr_parser.h"
 #include "absl/strings/internal/str_format/extension.h"
-#include "absl/strings/string_view.h"
 
 namespace absl {
 ABSL_NAMESPACE_BEGIN
@@ -39,9 +38,8 @@ namespace str_format_internal {
 
 std::string LengthModToString(LengthMod v);
 
-const char* ConsumeUnboundConversionNoInline(const char* p, const char* end,
-                                             UnboundConversion* conv,
-                                             int* next_arg);
+bool ConsumeUnboundConversionNoInline(std::string_view& src,
+                                      UnboundConversion* conv, int* next_arg);
 
 // Parse the format string provided in 'src' and pass the identified items into
 // 'consumer'.
@@ -56,23 +54,23 @@ const char* ConsumeUnboundConversionNoInline(const char* p, const char* end,
 template <typename Consumer>
 bool ParseFormatString(std::string_view src, Consumer consumer) {
   int next_arg = 0;
-  const char* p = src.data();
-  const char* const end = p + src.size();
-  while (p != end) {
-    const char* percent =
-        static_cast<const char*>(memchr(p, '%', static_cast<size_t>(end - p)));
-    if (!percent) {
+  size_t pos = 0;
+  while (pos < src.size()) {
+    size_t percent = src[pos] == '%' ? pos : src.find('%', pos);
+    if (percent == std::string_view::npos) {
       // We found the last substring.
-      return consumer.Append(std::string_view(p, static_cast<size_t>(end - p)));
+      return consumer.Append(src.substr(pos));
     }
     // We found a percent, so push the text run then process the percent.
-    if (ABSL_PREDICT_FALSE(!consumer.Append(
-            std::string_view(p, static_cast<size_t>(percent - p))))) {
+    if (percent != pos &&
+        ABSL_PREDICT_FALSE(!consumer.Append(src.substr(pos, percent - pos)))) {
       return false;
     }
-    if (ABSL_PREDICT_FALSE(percent + 1 >= end)) return false;
+    pos = percent + 1;
+    if (ABSL_PREDICT_FALSE(pos >= src.size())) return false;
 
-    auto tag = GetTagForChar(percent[1]);
+    const char c = src[pos];
+    auto tag = GetTagForChar(c);
     if (tag.is_conv()) {
       if (ABSL_PREDICT_FALSE(next_arg < 0)) {
         // This indicates an error in the format string.
@@ -81,7 +79,8 @@ bool ParseFormatString(std::string_view src, Consumer consumer) {
         // argument.
         return false;
       }
-      p = percent + 2;
+      std::string_view conv_text = src.substr(pos, 1);
+      ++pos;
 
       // Keep this case separate from the one below.
       // ConvertOne is more efficient when the compiler can see that the `basic`
@@ -89,22 +88,26 @@ bool ParseFormatString(std::string_view src, Consumer consumer) {
       UnboundConversion conv;
       conv.conv = tag.as_conv();
       conv.arg_position = ++next_arg;
-      if (ABSL_PREDICT_FALSE(
-              !consumer.ConvertOne(conv, std::string_view(percent + 1, 1)))) {
+      if (ABSL_PREDICT_FALSE(!consumer.ConvertOne(conv, conv_text))) {
         return false;
       }
-    } else if (percent[1] != '%') {
+    } else if (c != '%') {
       UnboundConversion conv;
-      p = ConsumeUnboundConversionNoInline(percent + 1, end, &conv, &next_arg);
-      if (ABSL_PREDICT_FALSE(p == nullptr)) return false;
-      if (ABSL_PREDICT_FALSE(!consumer.ConvertOne(
-              conv, std::string_view(percent + 1, static_cast<size_t>(
-                                                      p - (percent + 1)))))) {
+      std::string_view rest = src.substr(pos);
+      const size_t before = rest.size();
+      if (ABSL_PREDICT_FALSE(
+              !ConsumeUnboundConversionNoInline(rest, &conv, &next_arg))) {
         return false;
       }
+      const size_t consumed = before - rest.size();
+      if (ABSL_PREDICT_FALSE(
+              !consumer.ConvertOne(conv, src.substr(pos, consumed)))) {
+        return false;
+      }
+      pos += consumed;
     } else {
       if (ABSL_PREDICT_FALSE(!consumer.Append("%"))) return false;
-      p = percent + 2;
+      ++pos;
       continue;
     }
   }
@@ -133,12 +136,12 @@ class ParsedFormatBase {
 
   template <typename Consumer>
   bool ProcessFormat(Consumer consumer) const {
-    const char* const base = data_.get();
-    std::string_view text(base, 0);
+    std::string_view data(data_);
+    size_t text_start = 0;
     for (const auto& item : items_) {
-      const char* const end = text.data() + text.size();
-      text = std::string_view(
-          end, static_cast<size_t>((base + item.text_end) - end));
+      std::string_view text =
+          data.substr(text_start, item.text_end - text_start);
+      text_start = item.text_end;
       if (item.is_conversion) {
         if (!consumer.ConvertOne(item.conv, text)) return false;
       } else {
@@ -161,13 +164,13 @@ class ParsedFormatBase {
 
   struct ConversionItem {
     bool is_conversion;
-    // Points to the past-the-end location of this element in the data_ array.
+    // Points to the past-the-end location of this element in the data_ buffer.
     size_t text_end;
     UnboundConversion conv;
   };
 
   bool has_error_;
-  std::unique_ptr<char[]> data_;
+  std::string data_;
   std::vector<ConversionItem> items_;
 };
 

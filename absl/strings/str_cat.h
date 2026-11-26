@@ -356,35 +356,50 @@ class AlphaNum {
   AlphaNum(std::initializer_list<T>) = delete;
 
   AlphaNum(int x)  // NOLINT(google-explicit-constructor)
-      : piece_(digits_, static_cast<size_t>(
-                            numbers_internal::FastIntToBuffer(x, digits_) -
-                            &digits_[0])) {}
+      : piece_(std::string_view(digits_, sizeof(digits_))
+                   .substr(0, static_cast<size_t>(
+                                  numbers_internal::FastIntToBuffer(x,
+                                                                    digits_) -
+                                  &digits_[0]))) {}
   AlphaNum(unsigned int x)  // NOLINT(google-explicit-constructor)
-      : piece_(digits_, static_cast<size_t>(
-                            numbers_internal::FastIntToBuffer(x, digits_) -
-                            &digits_[0])) {}
+      : piece_(std::string_view(digits_, sizeof(digits_))
+                   .substr(0, static_cast<size_t>(
+                                  numbers_internal::FastIntToBuffer(x,
+                                                                    digits_) -
+                                  &digits_[0]))) {}
   AlphaNum(long x)  // NOLINT(*)
-      : piece_(digits_, static_cast<size_t>(
-                            numbers_internal::FastIntToBuffer(x, digits_) -
-                            &digits_[0])) {}
+      : piece_(std::string_view(digits_, sizeof(digits_))
+                   .substr(0, static_cast<size_t>(
+                                  numbers_internal::FastIntToBuffer(x,
+                                                                    digits_) -
+                                  &digits_[0]))) {}
   AlphaNum(unsigned long x)  // NOLINT(*)
-      : piece_(digits_, static_cast<size_t>(
-                            numbers_internal::FastIntToBuffer(x, digits_) -
-                            &digits_[0])) {}
+      : piece_(std::string_view(digits_, sizeof(digits_))
+                   .substr(0, static_cast<size_t>(
+                                  numbers_internal::FastIntToBuffer(x,
+                                                                    digits_) -
+                                  &digits_[0]))) {}
   AlphaNum(long long x)  // NOLINT(*)
-      : piece_(digits_, static_cast<size_t>(
-                            numbers_internal::FastIntToBuffer(x, digits_) -
-                            &digits_[0])) {}
+      : piece_(std::string_view(digits_, sizeof(digits_))
+                   .substr(0, static_cast<size_t>(
+                                  numbers_internal::FastIntToBuffer(x,
+                                                                    digits_) -
+                                  &digits_[0]))) {}
   AlphaNum(unsigned long long x)  // NOLINT(*)
-      : piece_(digits_, static_cast<size_t>(
-                            numbers_internal::FastIntToBuffer(x, digits_) -
-                            &digits_[0])) {}
+      : piece_(std::string_view(digits_, sizeof(digits_))
+                   .substr(0, static_cast<size_t>(
+                                  numbers_internal::FastIntToBuffer(x,
+                                                                    digits_) -
+                                  &digits_[0]))) {}
 
   AlphaNum(float f)  // NOLINT(google-explicit-constructor)
-      : piece_(digits_, numbers_internal::SixDigitsToBuffer(
-                            static_cast<double>(f), digits_)) {}
+      : piece_(std::string_view(digits_, sizeof(digits_))
+                   .substr(0, numbers_internal::SixDigitsToBuffer(
+                                  static_cast<double>(f), digits_))) {}
   AlphaNum(double f)  // NOLINT(google-explicit-constructor)
-      : piece_(digits_, numbers_internal::SixDigitsToBuffer(f, digits_)) {}
+      : piece_(std::string_view(digits_, sizeof(digits_))
+                   .substr(
+                       0, numbers_internal::SixDigitsToBuffer(f, digits_))) {}
 
   AlphaNum(Hex hex)  // NOLINT(google-explicit-constructor)
       : piece_(hex.FormatToBuffer(digits_)) {}
