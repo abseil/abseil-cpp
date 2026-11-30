@@ -1218,6 +1218,7 @@ CRCImpl* TryNewCRC32AcceleratedX86ARMCombined() {
     case CpuType::kIntelSapphirerapids:
     case CpuType::kIntelEmeraldrapids:
     case CpuType::kIntelGraniterapids:
+    case CpuType::kIntelDiamondrapids:
 #if defined(ABSL_CRC_INTERNAL_HAVE_VPCLMUL)
       return new CRC32AcceleratedX86ARMCombinedMultipleStreams<
           3, 3, PclmulStreamType::VPCLMUL>();

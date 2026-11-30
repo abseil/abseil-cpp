@@ -41,6 +41,7 @@ enum class CpuType {
   kIntelSapphirerapids,
   kIntelEmeraldrapids,
   kIntelGraniterapids,
+  kIntelDiamondrapids,
   kIntelSkylake,
   kIntelIvybridge,
   kIntelSandybridge,
