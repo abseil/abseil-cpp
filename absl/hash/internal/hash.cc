@@ -28,10 +28,10 @@
 
 #ifdef ABSL_AES_INTERNAL_HAVE_X86_SIMD
 #error ABSL_AES_INTERNAL_HAVE_X86_SIMD cannot be directly set
-#elif defined(__SSE4_2__) && defined(__AES__)
+#elif defined(ABSL_HAVE_INTRINSIC_INT128) && defined(__SSE4_2__) && \
+    defined(__AES__)
 #define ABSL_AES_INTERNAL_HAVE_X86_SIMD
 #endif
-
 
 #ifdef ABSL_AES_INTERNAL_HAVE_X86_SIMD
 #include <smmintrin.h>
@@ -41,7 +41,8 @@
 
 #ifdef ABSL_AES_INTERNAL_HAVE_ARM_SIMD
 #error ABSL_AES_INTERNAL_HAVE_ARM_SIMD cannot be directly set
-#elif defined(ABSL_INTERNAL_HAVE_ARM_NEON) && defined(__ARM_FEATURE_CRYPTO)
+#elif defined(ABSL_HAVE_INTRINSIC_INT128) && \
+    defined(ABSL_INTERNAL_HAVE_ARM_NEON) && defined(__ARM_FEATURE_CRYPTO)
 #include <arm_neon.h>
 #define ABSL_AES_INTERNAL_HAVE_ARM_SIMD
 #endif  // ABSL_INTERNAL_HAVE_ARM_NEON
@@ -51,6 +52,8 @@ ABSL_NAMESPACE_BEGIN
 namespace hash_internal {
 
 namespace {
+
+#ifdef ABSL_HAVE_INTRINSIC_INT128
 
 void PrefetchFutureDataToLocalCache(const uint8_t* ptr) {
   PrefetchToLocalCache(ptr + 5 * ABSL_CACHELINE_SIZE);
@@ -216,8 +219,8 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE void MixCD(const uint8_t* p, Vector128& state2,
   state3 = MixD(d, state3);
 }
 
-ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t LowLevelHash33To64(
-    uint64_t seed, const uint8_t* ptr, size_t len) {
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLen33To64(
+    uint64_t seed, const unsigned char* ptr, size_t len) {
   assert(len > 32);
   assert(len <= 64);
   Vector128 state0 = Set128(seed, len);
@@ -232,8 +235,8 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t LowLevelHash33To64(
   return Mix4x16Vectors(state0, state1, state2, state3);
 }
 
-[[maybe_unused]] ABSL_INTERNAL_PRESERVE_MOST ABSL_ATTRIBUTE_NOINLINE uint64_t
-LowLevelHashLenGt64(uint64_t seed, const unsigned char* ptr, size_t len) {
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64(
+    uint64_t seed, const unsigned char* ptr, size_t len) {
   assert(len > 64);
   const uint8_t* last_32_ptr = ptr + len - 32;
 
@@ -279,8 +282,8 @@ uint64_t Mix32Bytes(const uint8_t* ptr, uint64_t current_state) {
   return cs0 ^ cs1;
 }
 
-ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t LowLevelHash33To64(
-    uint64_t seed, const uint8_t* ptr, size_t len) {
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLen33To64(
+    uint64_t seed, const unsigned char* ptr, size_t len) {
   assert(len > 32);
   assert(len <= 64);
   uint64_t current_state = seed ^ kStaticRandomData[0] ^ len;
@@ -288,8 +291,8 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t LowLevelHash33To64(
   return Mix32Bytes(last_32_ptr, Mix32Bytes(ptr, current_state));
 }
 
-[[maybe_unused]] ABSL_INTERNAL_PRESERVE_MOST ABSL_ATTRIBUTE_NOINLINE uint64_t
-LowLevelHashLenGt64(uint64_t seed, const unsigned char* ptr, size_t len) {
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64(
+    uint64_t seed, const unsigned char* ptr, size_t len) {
   assert(len > 64);
   uint64_t current_state = seed ^ kStaticRandomData[0] ^ len;
   const uint8_t* last_32_ptr = ptr + len - 32;
@@ -340,20 +343,27 @@ LowLevelHashLenGt64(uint64_t seed, const unsigned char* ptr, size_t len) {
   // safely read from `ptr + len - 32`.
   return Mix32Bytes(last_32_ptr, current_state);
 }
-#endif  // ABSL_AES_INTERNAL_HAVE_X86_SIMD
+#endif  // ABSL_AES_INTERNAL_HAVE_X86_SIMD || ABSL_AES_INTERNAL_HAVE_ARM_SIMD
 
-[[maybe_unused]] ABSL_INTERNAL_PRESERVE_MOST uint64_t
-LowLevelHashLenGt32(uint64_t seed, const unsigned char* data, size_t len) {
-  assert(len > 32);
-  if (ABSL_PREDICT_FALSE(len > 64)) {
-    ABSL_INTERNAL_MUSTTAIL return LowLevelHashLenGt64(seed, data, len);
-  }
-  return LowLevelHash33To64(seed, data, len);
+#else  // !ABSL_HAVE_INTRINSIC_INT128
+
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLen33To64(
+    uint64_t seed, const unsigned char* ptr, size_t len) {
+  return hash_internal::CityHash64WithSeed(reinterpret_cast<const char*>(ptr),
+                                           len, seed);
 }
 
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64(
+    uint64_t seed, const unsigned char* ptr, size_t len) {
+  return hash_internal::CityHash64WithSeed(reinterpret_cast<const char*>(ptr),
+                                           len, seed);
+}
+
+#endif  // ABSL_HAVE_INTRINSIC_INT128
+
 template <int kSizeofSizeT>
-ABSL_INTERNAL_PRESERVE_MOST ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t
-HashBlock(uint64_t state, const unsigned char* data, size_t len) {
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t HashBlock(
+    uint64_t state, const unsigned char* data, size_t len) {
   if constexpr (kSizeofSizeT == 4) {
     // TODO(b/417141985): expose and use CityHash32WithSeed.
     // Note: we can't use PrecombineLengthMix here because len can be up to
@@ -363,12 +373,7 @@ HashBlock(uint64_t state, const unsigned char* data, size_t len) {
         hash_internal::CityHash32(reinterpret_cast<const char*>(data), len));
   } else {
     static_assert(kSizeofSizeT == 8);
-#ifdef ABSL_HAVE_INTRINSIC_INT128
-    ABSL_INTERNAL_MUSTTAIL return LowLevelHashLenGt32(state, data, len);
-#else
-    return hash_internal::CityHash64WithSeed(
-        reinterpret_cast<const char*>(data), len, state);
-#endif
+    return Hash64BitLenGt64(state, data, len);
   }
 }
 
@@ -385,6 +390,17 @@ SplitAndCombine(uint64_t state, const unsigned char* first, size_t len) {
     return state;
   }
   return CombineContiguousImpl<kSizeofSizeT>(state, first, len);
+}
+
+ABSL_INTERNAL_PRESERVE_MOST ABSL_ATTRIBUTE_NOINLINE uint64_t
+CombineLargeContiguousImplOn64BitLengthGt64(uint64_t state,
+                                            const unsigned char* first,
+                                            size_t len) {
+  assert(len > 64);
+  if (ABSL_PREDICT_FALSE(len > PiecewiseChunkSize())) {
+    ABSL_INTERNAL_MUSTTAIL return SplitAndCombine<8>(state, first, len);
+  }
+  return HashBlock<8>(state, first, len);
 }
 
 }  // namespace
@@ -406,10 +422,11 @@ CombineLargeContiguousImplOn64BitLengthGt32(uint64_t state,
                                             size_t len) {
   assert(len > 32);
   assert(sizeof(size_t) == 8);  // NOLINT(misc-static-assert)
-  if (ABSL_PREDICT_TRUE(len <= PiecewiseChunkSize())) {
-    ABSL_INTERNAL_MUSTTAIL return HashBlock<8>(state, first, len);
+  if (ABSL_PREDICT_FALSE(len > 64)) {
+    ABSL_INTERNAL_MUSTTAIL return CombineLargeContiguousImplOn64BitLengthGt64(
+        state, first, len);
   }
-  ABSL_INTERNAL_MUSTTAIL return SplitAndCombine<8>(state, first, len);
+  return Hash64BitLen33To64(state, first, len);
 }
 
 ABSL_CONST_INIT const void* const MixingHashState::kSeed = &kSeed;
