@@ -29,6 +29,7 @@
 #include "absl/numeric/bits.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/internal/memutil.h"
+#include "absl/strings/internal/string_search.h"
 #include "absl/strings/string_view.h"
 
 namespace absl {
@@ -51,20 +52,30 @@ namespace {
 // matches before failing near the end. At the same time, setting up tables or
 // analysis upfront would slow down ordinary searches. To stay fast in the
 // common case while guaranteeing O(N + M) worst-case time and O(1) extra space,
-// search proceeds in stages:
+// case-sensitive and case-insensitive search each start with a lightweight fast
+// path and converge onto a shared `FindBMH` -> `FindTwoWay` engine when needed:
 //
-//   * Short inputs (`n < 256` or `m == 2`): The substring search runs a
-//     simple loop checking the first and last characters before comparing the
-//     middle, avoiding any table setup cost.
-//   * Stage 1 (`FindBMH`): Builds a 256-byte Boyer-Moore-Horspool table on the
-//     stack. Looking at the last character of the current window lets us skip
-//     ahead by up to 255 characters in one step without scanning every byte.
-//   * Stage 2 (`FindTwoWay`): Repetitive patterns (e.g., "abab...cc...abab"
-//     inside "abab...") can still stall `FindBMH` with many partial matches.
-//     Once failed interior checks add up to 256 bytes, `FindBMH` hands the
-//     remaining text and its shift table to Two-Way search. Two-Way splits the
-//     needle into a left and right half and remembers overlapping prefix bytes
-//     already matched across shifts so no character needs unbounded re-reading.
+//   * Case-sensitive fast path (`FindSubstringImpl`): Uses `std::memchr` to
+//     jump to occurrences of the needle's first byte, checks the last byte, and
+//     only then compares the middle. Most searches finish here with zero setup.
+//     If too many false positives accumulate relative to forward progress, it
+//     probes once for the needle's last byte with `std::memchr` (immediately
+//     rejecting inputs where the end byte never appears) and hands the rest of
+//     the haystack to `FindBMH`.
+//   * Case-insensitive fast path (`StrContainsIgnoreCase`): For short haystacks
+//     (`n < 256`) or 2-byte needles, uses a simple first/last-byte scan with no
+//     table setup. Longer inputs skip straight to `FindBMH` (since
+//     `std::memchr` is case-sensitive).
+//   * Boyer-Moore-Horspool (`FindBMH`, shared): Builds a 256-byte shift table
+//     on the stack (shifts capped at 255). Checking the last byte of each
+//     window skips up to 255 bytes at a time.
+//   * Two-Way fallback (`FindTwoWay`, shared): Repetitive patterns (e.g.,
+//     "abab...cc...abab" inside "abab...") can still stall `FindBMH` with many
+//     partial matches. Once failed interior checks reach 256 bytes, `FindBMH`
+//     hands the remaining text and its shift table to Two-Way search
+//     (Crochemore & Perrin, 1991), which splits the needle into left and right
+//     halves and remembers overlapping prefix bytes across shifts so no text
+//     needs unbounded re-reading.
 
 // Normalizes a single byte for comparison: lowercases ASCII when `kIgnoreCase`
 // is true, or returns the raw unsigned byte otherwise.
@@ -91,6 +102,24 @@ inline bool SliceEquals(const char* a, const char* b, size_t len) noexcept {
   } else {
     return std::memcmp(a, b, len) == 0;
   }
+}
+
+// Compares interior bytes `[1, m - 1)` for `FindSubstringImpl` once bytes `0`
+// and `m - 1` already match and returns true if they match, avoiding dynamic
+// `std::memcmp` calls for short needles (`m <= 10`). Both `a` and `b` must have
+// at least `m` readable bytes.
+inline bool MatchInterior(const char* a, const char* b, size_t m) noexcept {
+  assert(m >= 2);
+  if (m == 2) return true;
+  if (m == 3) return a[1] == b[1];
+  if (m == 4) return std::memcmp(a + 1, b + 1, 2) == 0;
+  // For m == 5, intentionally re-checks the already-matched byte m - 1.
+  if (m <= 6) return std::memcmp(a + 1, b + 1, 4) == 0;
+  if (m <= 10) {
+    return std::memcmp(a + 1, b + 1, 4) == 0 &&
+           std::memcmp(a + m - 5, b + m - 5, 4) == 0;
+  }
+  return std::memcmp(a + 1, b + 1, m - 2) == 0;
 }
 
 struct MaximalSuffixResult {
@@ -166,9 +195,9 @@ inline CriticalSplit CriticalFactorization(absl::string_view needle) noexcept {
 }
 
 // Fallback from `FindBMH` when partial matches trigger adversarial quadratic
-// behavior. Uses Two-Way substring search (Crochemore & Perrin, 1991) to
-// guarantee O(N + M) worst-case time and O(1) space by splitting `needle` into
-// left and right halves, scanning the right half outward from the split,
+// behavior. Uses Two-Way substring search (Crochemore & Perrin, 1991)
+// to guarantee O(N + M) worst-case time and O(1) space by splitting `needle`
+// into left and right halves, scanning the right half outward from the split,
 // verifying the left half, and remembering matched prefix overlap across
 // shifts—while still reusing `FindBMH`'s `shift` table to skip windows.
 // Returns the starting index of the first match in `haystack`, or
@@ -296,12 +325,12 @@ ABSL_ATTRIBUTE_NOINLINE size_t FindTwoWay(absl::string_view haystack,
   return absl::string_view::npos;
 }
 
-// Primary search stage of the algorithm for longer inputs. Builds a
-// 256-byte Boyer-Moore-Horspool shift table with a 0-sentinel skip loop so
-// runs of non-matching end characters advance quickly, and escalates to
-// `FindTwoWay` if failed interior comparisons reach 256 bytes. Returns the
-// starting index of the first match in `haystack`, or
-// `absl::string_view::npos` if not found.
+// Boyer-Moore-Horspool search used directly by `StrContainsIgnoreCase` for
+// longer inputs and by `FindSubstringImpl` after `memchr` escalation. Builds a
+// 256-byte shift table with a 0-sentinel skip loop so non-matching end
+// characters advance quickly, and escalates to `FindTwoWay` if failed interior
+// comparisons reach 256 bytes. Returns the starting index of the first match in
+// `haystack`, or `absl::string_view::npos` if not found.
 //
 // Preconditions: `haystack.size() >= needle.size()` and `needle.size() >= 3`.
 //
@@ -433,6 +462,89 @@ ABSL_ATTRIBUTE_NOINLINE size_t FindBMH(absl::string_view haystack,
 }
 
 }  // namespace
+
+namespace strings_internal {
+
+// Fast-path case-sensitive substring search. Scans with `std::memchr` on
+// `needle[0]`, verifies `needle.back()` before comparing the middle, and
+// escalates through a one-shot `std::memchr` on `needle.back()` to `FindBMH`
+// when false-positive comparisons outpace forward progress. Returns the
+// starting index of the first match in `haystack`, or
+// `absl::string_view::npos` if not found.
+//
+// Preconditions: `needle.size() >= 2` and `haystack.size() > needle.size()`.
+size_t FindSubstringImpl(absl::string_view haystack,
+                         absl::string_view needle) noexcept {
+  assert(needle.size() >= 2);
+  assert(haystack.size() > needle.size());
+  const size_t n = haystack.size();
+  const size_t m = needle.size();
+  const char* const hay_ptr = haystack.data();
+  const char* const needle_ptr = needle.data();
+  const unsigned char first_needle = static_cast<unsigned char>(needle_ptr[0]);
+  const char last_needle = needle_ptr[m - 1];
+  const char* const hay_last = hay_ptr + m - 1;
+  const size_t limit = n - m;
+
+  // Charge `hit_cost` per `memchr` hit (higher for `m >= 32` so BMH's larger
+  // skips kick in sooner; 0 for `m == 2` since `m == 2` never escalates) plus
+  // `m` per failed `memcmp`, tracking wasted work against forward progress
+  // `match_pos`.
+  constexpr size_t kEscalateBudget = 256;
+  constexpr size_t kEscalateMinRemaining = 256;
+  constexpr size_t kEscalateLongNeedle = 64;
+  const size_t hit_cost = m >= 32 ? 64 : (m == 2 ? 0 : 8);
+  size_t wasted_work = 0;
+  size_t pos = 0;
+  while (pos <= limit) {
+    const char* match_first = static_cast<const char*>(
+        std::memchr(hay_ptr + pos, first_needle, limit - pos + 1));
+    if (match_first == nullptr) {
+      return absl::string_view::npos;
+    }
+    const size_t match_pos = static_cast<size_t>(match_first - hay_ptr);
+    if (hay_last[match_pos] == last_needle) {
+      if (MatchInterior(hay_ptr + match_pos, needle_ptr, m)) {
+        return match_pos;
+      }
+      wasted_work += m;
+    }
+    wasted_work += hit_cost;
+
+    pos = match_pos + 1;
+    // Escalate once `wasted_work` outpaces `match_pos + 256` with enough text
+    // left (or `m >= 64`) to amortize BMH setup: probe `last_needle` once with
+    // `std::memchr` to jump straight to the next window whose last byte can
+    // match, returning `npos` immediately if none remains.
+    if (ABSL_PREDICT_FALSE(wasted_work > match_pos + kEscalateBudget) &&
+        m >= 3 &&
+        (limit - match_pos >= kEscalateMinRemaining ||
+         m >= kEscalateLongNeedle)) {
+      if (pos > limit) {
+        return absl::string_view::npos;
+      }
+      const char* match_last = static_cast<const char*>(
+          std::memchr(hay_last + pos, static_cast<unsigned char>(last_needle),
+                      limit - match_pos));
+      if (match_last == nullptr) {
+        return absl::string_view::npos;
+      }
+      pos = static_cast<size_t>(match_last - hay_last);
+      // If the probe jumped close to the end, reset `wasted_work` and finish
+      // with the lightweight `memchr` loop instead of building a BMH table.
+      if (pos == limit ||
+          (limit - pos < kEscalateMinRemaining && m < kEscalateLongNeedle)) {
+        wasted_work = 0;
+        continue;
+      }
+      const size_t rel = FindBMH<false>(haystack.substr(pos), needle);
+      return rel == absl::string_view::npos ? rel : pos + rel;
+    }
+  }
+  return absl::string_view::npos;
+}
+
+}  // namespace strings_internal
 
 bool StrContainsIgnoreCase(absl::string_view haystack,
                            absl::string_view needle) noexcept {
