@@ -760,8 +760,8 @@ TEST(Util, GrowthAndCapacity) {
 }
 
 TEST(Util, probe_seq) {
-  size_t capacity = 127;
-  probe_seq<16> seq(ProbeCapacity{capacity}, /*hash=*/0);
+  const ProbeCapacity capacity(127);
+  probe_seq<16> seq(capacity, /*offset=*/0);
   auto gen = [&]() {
     seq.next();
     return seq.offset();
@@ -770,10 +770,27 @@ TEST(Util, probe_seq) {
   offsets[0] = seq.offset();
   std::generate_n(offsets.begin() + 1, 7, gen);
   EXPECT_THAT(offsets, ElementsAre(0, 16, 48, 96, 32, 112, 80, 64));
-  seq = probe_seq<16>(ProbeCapacity{capacity}, /*hash=*/128);
+  seq = probe_seq<16>(capacity, capacity.H1ToOffset(H1(/*hash=*/128)));
   offsets[0] = seq.offset();
   std::generate_n(offsets.begin() + 1, 7, gen);
   EXPECT_THAT(offsets, ElementsAre(0, 16, 48, 96, 32, 112, 80, 64));
+  EXPECT_EQ(probe(capacity, /*hash=*/128).offset(), 0);
+}
+
+TEST(Util, ProbeCapacity) {
+  for (size_t cap : {size_t{15}, size_t{31}, size_t{127}}) {
+    const ProbeCapacity pc{HashtableCapacity(cap)};
+    EXPECT_EQ(pc.capacity(), cap);
+    const size_t n = cap + 1;
+    for (size_t pos = 0; pos < 2 * n; ++pos) {
+      EXPECT_EQ(pc.Wrap(pos), pos % n);
+    }
+    for (size_t from = 0; from < n; ++from) {
+      for (size_t pos = 0; pos < n; ++pos) {
+        EXPECT_EQ(pc.Distance(from, pos), (pos + n - from) % n);
+      }
+    }
+  }
 }
 
 TEST(HashtableDataTest, HashtableCapacity) {

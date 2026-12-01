@@ -1913,23 +1913,48 @@ struct FindInfo {
   size_t probe_length;
 };
 
-struct ProbeCapacity {
-  size_t capacity;
+// Encapsulates capacity-dependent probe indexing operations: initial probe
+// offset, modular wrap, and probe distance.
+class ProbeCapacity {
+ public:
+  explicit constexpr ProbeCapacity(size_t capacity) : mask_(capacity) {}
+  explicit constexpr ProbeCapacity(HashtableCapacity c)
+      : mask_(c.capacity()) {}
+
+  constexpr size_t capacity() const { return mask_; }
+
+  // Maps `h1` to an initial probe offset in `[0, capacity()]`.
+  constexpr size_t H1ToOffset(size_t h1) const { return h1 & mask_; }
+
+  // Wraps `pos < 2 * (capacity() + 1)` into `[0, capacity()]`.
+  constexpr size_t Wrap(size_t pos) const {
+    ABSL_SWISSTABLE_ASSERT(pos < 2 * (mask_ + 1));
+    return pos & mask_;
+  }
+
+  // Probe distance from `from` to `pos` around the table.
+  constexpr size_t Distance(size_t from, size_t pos) const {
+    ABSL_SWISSTABLE_ASSERT(from <= mask_ && pos <= mask_);
+    return (pos - from) & mask_;
+  }
+
+ private:
+  size_t mask_;
 };
 
 // The state for a probe sequence.
 //
 // Currently, the sequence is a triangular progression of the form
 //
-//   p(i) := Width * (i^2 + i)/2 + hash (mod mask + 1)
+//   p(i) := Width * (i^2 + i)/2 + offset (mod capacity + 1)
 //
 // The use of `Width` ensures that each probe step does not overlap groups;
 // the sequence effectively outputs the addresses of *groups* (although not
 // necessarily aligned to any boundary). The `Group` machinery allows us
 // to check an entire group with minimal branching.
 //
-// Wrapping around at `mask + 1` is important, but not for the obvious reason.
-// As described above, the first few entries of the control byte array
+// Wrapping around at `capacity + 1` is important, but not for the obvious
+// reason. As described above, the first few entries of the control byte array
 // are mirrored at the end of the array, which `Group` will find and use
 // for selecting candidates. However, when those candidates' slots are
 // actually inspected, there are no corresponding slots for the cloned bytes,
@@ -1941,42 +1966,45 @@ struct ProbeCapacity {
 template <size_t Width>
 class probe_seq {
  public:
-  // Creates a new probe sequence using `hash` as the initial value of the
-  // sequence and `capacity` as the mask to apply to each value in the
-  // progression.
-  probe_seq(ProbeCapacity capacity, size_t hash)
-      : capacity_(capacity.capacity), offset_(hash & capacity_) {}
+  // Creates a new probe sequence starting at initial probe offset `offset`.
+  probe_seq(ProbeCapacity capacity, size_t offset)
+      : capacity_(capacity), offset_(offset) {
+    ABSL_SWISSTABLE_ASSERT(offset <= capacity.capacity());
+  }
 
   // The offset within the table, i.e., the value `p(i)` above.
   size_t offset() const { return offset_; }
-  size_t offset(size_t i) const { return (offset_ + i) & capacity_; }
+  size_t offset(size_t i) const { return capacity_.Wrap(offset_ + i); }
 
   void next() {
-    ABSL_SWISSTABLE_ASSERT(next_index_ <= capacity_ && "full table!");
-    offset_ += next_index_;
-    offset_ &= capacity_;
+    ABSL_SWISSTABLE_ASSERT(next_index_ <= capacity_.capacity() &&
+                           "full table!");
+    offset_ = capacity_.Wrap(offset_ + next_index_);
     next_index_ += Width;
   }
   // 0-based probe index, a multiple of `Width`.
   size_t index() const { return next_index_ - Width; }
 
  private:
-  size_t capacity_;
+  ProbeCapacity capacity_;
   size_t offset_;
   // We keep track of the next index rather than the current index to get better
   // generated code. See e.g. https://godbolt.org/z/6jvWd135G.
   size_t next_index_ = Width;
 };
 
-// Begins a probing operation on `common.control`, using `hash`.
-inline probe_seq<Group::kWidth> probe_h1(ProbeCapacity capacity, size_t h1) {
-  return probe_seq<Group::kWidth>(capacity, h1);
+// Begins a probing operation on `common.control`, starting at `offset` (see
+// `ProbeCapacity::H1ToOffset`) or using `hash`.
+inline probe_seq<Group::kWidth> probe_from_offset(ProbeCapacity capacity,
+                                                  size_t offset) {
+  return probe_seq<Group::kWidth>(capacity, offset);
 }
-inline probe_seq<Group::kWidth> probe(ProbeCapacity capacity, size_t hash) {
-  return probe_h1(capacity, H1(hash));
+inline probe_seq<Group::kWidth> probe(ProbeCapacity capacity,
+                                      size_t hash) {
+  return probe_from_offset(capacity, capacity.H1ToOffset(H1(hash)));
 }
 inline probe_seq<Group::kWidth> probe(const CommonFields& common, size_t hash) {
-  return probe(ProbeCapacity{common.capacity()}, hash);
+  return probe(ProbeCapacity(common.capacity_impl()), hash);
 }
 
 constexpr size_t kProbedElementIndexSentinel = ~size_t{};
@@ -2825,9 +2853,10 @@ class raw_hash_set_base {
         reinterpret_cast<const char*>(this) + kEqOffset);
     const size_t hash =
         hash_of<typename SlotEq::SlotKeyType, Hash, kHasherOffset>(key);
-    const size_t cap = common().capacity();
+    const ProbeCapacity probe_capacity(common().capacity_impl());
+    const size_t cap = probe_capacity.capacity();
     ABSL_ASSUME(cap > kMaxSmallCapacity);
-    auto seq = probe(ProbeCapacity{cap}, hash);
+    auto seq = probe(probe_capacity, hash);
     const h2_t h2 = H2(hash);
     ctrl_t* ctrl = control<kIsDefaultAlloc>();
     auto* slot_array = sized_slot_array<kSlotSize, kIsDefaultAlloc>(cap);
@@ -2860,9 +2889,10 @@ class raw_hash_set_base {
     const Eq& eq_ref = *reinterpret_cast<const Eq*>(
         reinterpret_cast<const char*>(this) + kEqOffset);
     const size_t hash = hash_of<SlotKeyType, Hash, kHasherOffset>(key);
-    const size_t cap = common().capacity();
+    const ProbeCapacity probe_capacity(common().capacity_impl());
+    const size_t cap = probe_capacity.capacity();
     ABSL_ASSUME(cap > kMaxSmallCapacity);
-    auto seq = probe(ProbeCapacity{cap}, hash);
+    auto seq = probe(probe_capacity, hash);
     const h2_t h2 = H2(hash);
     const ctrl_t* ctrl = control<kIsDefaultAlloc>();
     auto* slot_array = sized_slot_array<kSlotSize, kIsDefaultAlloc>(cap);
