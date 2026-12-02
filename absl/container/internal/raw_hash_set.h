@@ -2178,6 +2178,21 @@ struct AllocPolicy::S {
 using TransferNFn = void (*)(void* set, void* dst_slot, void* src_slot,
                              size_t count);
 
+// Outlined callback wrapper for probed elements during growth. Passes
+// `probed_storage` and `encode_probed_element` via a single pointer so
+// `TransferUnprobedElementsToNextCapacity` keeps only one pointer live across
+// the hot loop while sharing one outlined stub across all instantiations.
+struct ProbedElementEncoderRef {
+  void* probed_storage;
+  void (*encode_probed_element)(void* probed_storage, size_t hash,
+                                size_t source_offset);
+
+  ABSL_ATTRIBUTE_NOINLINE void operator()(size_t hash,
+                                          size_t source_offset) const {
+    encode_probed_element(probed_storage, hash, source_offset);
+  }
+};
+
 // PolicyFunctions bundles together some information for a particular
 // raw_hash_set<T, ...> instantiation. This information is passed to
 // type-erased functions that want to do small amounts of type-specific
@@ -2202,16 +2217,14 @@ struct PolicyFunctions {
   // Initializes the new control bytes except mirrored bytes and kSentinel.
   // Caller must finish the initialization.
   // All slots corresponding to the full control bytes are transferred.
-  // Probed elements are reported by `encode_probed_element` callback.
-  // encode_probed_element may overwrite old_ctrl buffer till source_offset.
+  // Probed elements are reported via `encode_probed_element`.
+  // `encode_probed_element` may overwrite old_ctrl buffer till source_offset.
   // Different encoding is used depending on the capacity of the table.
   // See ProbedItem*Bytes classes for details.
   void (*transfer_unprobed_elements_to_next_capacity)(
-      CommonFields& common, const ctrl_t* old_ctrl,
-      // TODO(b/382423690): Try to use absl::FunctionRef here.
-      void* probed_storage, void* old_slots, size_t old_capacity,
-      void (*encode_probed_element)(void* probed_storage, size_t hash,
-                                    size_t source_offset));
+      CommonFields& common, const ctrl_t* old_ctrl, void* old_slots,
+      size_t old_capacity,
+      const ProbedElementEncoderRef& encode_probed_element);
 
   // Returns the pointer to the hash function stored in the set.
   const void* hash_fn(const CommonFields& common) const {
@@ -2496,9 +2509,8 @@ ABSL_ATTRIBUTE_NOINLINE void TransferNRelocatable(void*, void* dst, void* src,
 template <class Traits>
 void TransferUnprobedElementsToNextCapacity(
     CommonFields& __restrict common, const ctrl_t* old_ctrl,
-    void* probed_storage, void* __restrict old_slots, size_t old_capacity,
-    void (*encode_probed_element)(void* probed_storage, size_t hash,
-                                  size_t source_offset)) {
+    void* __restrict old_slots, size_t old_capacity,
+    const ProbedElementEncoderRef& encode_probed_element) {
   constexpr size_t kSlotSize = Traits::kSlotSize;
   ABSL_ASSUME(old_capacity + 1 >= Group::kWidth);
   ABSL_ASSUME((old_capacity + 1) % Group::kWidth == 0);
@@ -2531,7 +2543,7 @@ void TransferUnprobedElementsToNextCapacity(
       // Note that encode_probed_element is allowed to use old_ctrl buffer
       // till and included the old_index.
       if (ABSL_PREDICT_FALSE(new_index == kProbedElementIndexSentinel)) {
-        encode_probed_element(probed_storage, hash, old_index);
+        encode_probed_element(hash, old_index);
         continue;
       }
       ABSL_SWISSTABLE_ASSERT((new_index & old_capacity) <= old_index);

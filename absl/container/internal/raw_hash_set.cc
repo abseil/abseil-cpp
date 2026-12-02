@@ -1808,12 +1808,16 @@ size_t GrowToNextCapacity(CommonFields& common,
   ABSL_SWISSTABLE_ASSERT(common.capacity() == new_capacity);
   ABSL_SWISSTABLE_ASSERT(new_capacity <= Encoder::ProbedItem::kMaxNewCapacity);
   Encoder encoder(common, policy, old_ctrl, old_slots, new_capacity);
-  policy.transfer_unprobed_elements_to_next_capacity(
-      common, old_ctrl, &encoder, old_slots, PreviousCapacity(new_capacity),
+  const ProbedElementEncoderRef encode_probed_element{
+      &encoder,
       [](void* probed_storage, size_t hash, size_t source_offset) {
         auto encoder_ptr = static_cast<Encoder*>(probed_storage);
         encoder_ptr->EncodeProbedElement(hash, source_offset);
-      });
+      },
+  };
+  policy.transfer_unprobed_elements_to_next_capacity(
+      common, old_ctrl, old_slots, PreviousCapacity(new_capacity),
+      encode_probed_element);
   InitializeMirroredControlBytes(common.control(), new_capacity);
   return encoder.DecodeAndInsertToTable();
 }
