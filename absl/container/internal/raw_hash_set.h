@@ -60,8 +60,13 @@
 //     // Sampling handler. This field isn't present when the sampling is
 //     // disabled or this allocation hasn't been selected for sampling.
 //     HashtablezInfoHandle infoz_;  // optional
+//     // High bits of size (`size = (size_hi << kSizeHiShift) + size_lo`).
+//     // Stored for tables with capacity >= kMinCapacityWithSizeHi (and for
+//     // sampled tables, to allow branchless access to `infoz_`).
+//     uint64_t size_hi;  // optional
 //     // Additional number that can be added to growth_left_lower_bound.
-//     // Only stored for tables with large capacities.
+//     // Only stored for tables with capacity > kMaxGrowthLeftLowerBound (and
+//     // for sampled tables, to allow branchless access to `infoz_`).
 //     uint64_t growth_left_overflow;  // optional
 //     // Control bytes for the "real" slots.
 //     ctrl_t ctrl[capacity];
@@ -225,6 +230,7 @@
 #include "absl/memory/memory.h"
 #include "absl/meta/type_traits.h"
 #include "absl/numeric/bits.h"
+#include "absl/numeric/int128.h"
 #include "absl/strings/string_view.h"
 #include "absl/utility/utility.h"
 
@@ -409,6 +415,8 @@ inline bool IsEmptyGeneration(const GenerationType* generation) {
 constexpr size_t SooCapacity() { return HashtableSooCapacity(); }
 // Maximum capacity of a table where we don't need to hash any keys.
 inline constexpr size_t kMaxSmallCapacity = 1;
+// The number of probe positions is `capacity + 1`.
+inline constexpr size_t kMaxSmallNumPositions = kMaxSmallCapacity + 1;
 // Sentinel type to indicate SOO CommonFields construction.
 struct soo_tag_t {};
 // Sentinel type to indicate SOO CommonFields construction with full size.
@@ -422,24 +430,25 @@ struct no_seed_empty_tag_t {};
 
 // Returns whether `n` is a valid capacity (i.e., number of slots).
 //
-// A valid capacity is a non-zero integer `2^m - 1`.
-constexpr bool IsValidCapacity(size_t n) { return ((n + 1) & n) == 0 && n > 0; }
+// Any non-zero capacity `n < ~size_t{}` is valid (`num_positions = n + 1` does
+// not overflow `size_t`). Non-reserved tables use power-of-two `num_positions`,
+// while reserved, rehashed, and copied tables may use arbitrary capacities.
+constexpr bool IsValidCapacity(size_t n) { return n > 0 && n < ~size_t{}; }
+
+// Whether `capacity + 1` (`num_positions`) is not a power of two.
+constexpr bool IsNonPowerOfTwoCapacity(size_t capacity) {
+  return ((capacity + 1) & capacity) != 0;
+}
 
 // Whether a table is small enough that we don't need to hash any keys.
 constexpr bool IsSmallCapacity(size_t capacity) {
   return capacity <= kMaxSmallCapacity;
 }
 
-// Whether a table fits entirely into a probing group.
-// Arbitrary order of elements in such tables is correct.
+// Whether a table fits entirely into a probing group (`capacity + 1 <=
+// Group::kWidth`). Arbitrary order of elements in such tables is correct.
 constexpr bool is_single_group(size_t capacity) {
-  return capacity <= Group::kWidth;
-}
-
-// Whether `cap` is a valid capacity for a table that can store blocked
-// elements.
-constexpr bool IsCapacityValidForBlockedElements(size_t cap) {
-  return !IsSmallCapacity(cap);
+  return capacity < Group::kWidth;
 }
 
 // Converts `n` into the next valid capacity, per `IsValidCapacity`.
@@ -460,14 +469,18 @@ constexpr size_t PreviousCapacity(size_t n) {
 }
 
 // General notes on capacity/growth methods below:
-// - We use 7/8th as maximum load factor. For 16-wide groups, that gives an
-//   average of two empty slots per group.
-// - For (capacity+1) < Group::kWidth, growth == capacity. In this case, we
-//   never need to probe (the whole table fits in one group) so we don't need a
-//   load factor less than 1.
-// - For tables with capacity <= kMaxCapacityForLoadFactorOne, we leave one
-//   empty slot.
-// - For capacity > kMaxCapacityForLoadFactorOne, growth is 7/8*capacity.
+// - We use 7/8th as maximum load factor for large tables. For 16-wide groups,
+//   that gives an average of two empty slots per group.
+// - For `capacity < Group::kWidth / 2`, growth == capacity. In this case,
+//   `2 * capacity + 1 < Group::kWidth`, so the cloned control bytes always
+//   contain at least one dummy `kEmpty` byte inside any group load and we
+//   never need a real empty slot.
+// - For `Group::kWidth / 2 <= capacity <= kMaxCapacityForLoadFactorOne`, we
+//   leave one empty slot.
+// - For `capacity > kMaxCapacityForLoadFactorOne`, growth is
+//   `max(capacity - capacity / 8, kMaxCapacityForLoadFactorOne - 1)` so
+//   `CapacityToGrowth` stays monotonically non-decreasing across the transition
+//   from `kMaxCapacityForLoadFactorOne`.
 constexpr inline size_t kMaxCapacityForLoadFactorOne = Group::kWidth * 4 - 1;
 
 // Given `capacity`, applies the load factor; i.e., it returns the maximum
@@ -477,9 +490,9 @@ constexpr size_t CapacityToGrowth(size_t capacity) {
   // `capacity*7/8`
   if (capacity <= kMaxCapacityForLoadFactorOne) {
     // For small capacities we leave at most one empty slot.
-    return capacity - (capacity >= Group::kWidth - 1);
+    return capacity - (capacity >= Group::kWidth / 2);
   }
-  return capacity - capacity / 8;
+  return (std::max)(capacity - capacity / 8, kMaxCapacityForLoadFactorOne - 1);
 }
 
 // Given `size`, "unapplies" the load factor to find how large the capacity
@@ -512,10 +525,35 @@ constexpr size_t SizeToCapacity(size_t size) {
   return (~size_t{}) >> leading_zeros;
 }
 
-// The number of slots in the backing array. This is always 2^N-1 for an
-// integer N.
-// NOTE: this class exists to simplify experiments with different ways to store
-// capacity within size.
+// Given the `size` a table is reserved for, returns the target capacity.
+// Single-group tables (`size < Group::kWidth - 1`) never probe, so they use
+// the exact minimum capacity (`size` when `< Group::kWidth / 2`, else
+// `size + 1`). Larger tables target a slightly-below-max load factor
+// (~16/19 ~= 84.2% with 1 slot of headroom, capped at `SizeToCapacity(size)`)
+// to keep probing short and avoid immediate growth on slight reservation
+// overshoot.
+constexpr size_t ReservedSizeToCapacity(size_t size) {
+  if (size < Group::kWidth / 2) return size;
+  if (size < Group::kWidth - 1) return size + 1;
+  const size_t pow2_cap = SizeToCapacity(size);
+  // 19/16 = 1 + 1/8 + 1/16 > 8/7, so this avoids runtime division while always
+  // satisfying `CapacityToGrowth(cap) >= size`.
+  const size_t target_size = size + 1;
+  const size_t target_cap =
+      target_size + (target_size >> 3) + (target_size >> 4);
+  if (target_cap >= pow2_cap) return pow2_cap;
+  return target_cap;
+}
+
+// The largest valid `num_positions` (`capacity + 1`). Larger values are debug
+// sentinels of `HashtableCapacity`. `num_positions` occupies the top 38 bits
+// of `HashtableInlineData`.
+inline constexpr uint64_t kMaxNumPositions = uint64_t{1} << 37;
+
+// The number of slots in the backing array (`2^k - 1` for non-reserved tables,
+// or any valid capacity for reserved, rehashed, and copied tables). Stores
+// `num_positions` (`capacity + 1`) directly so decoding it from
+// `HashtableInlineData` is a single right shift.
 class HashtableCapacity {
  public:
   static constexpr HashtableCapacity CreateDestroyed() {
@@ -533,53 +571,45 @@ class HashtableCapacity {
 
   explicit HashtableCapacity(uninitialized_tag_t) {}
   explicit constexpr HashtableCapacity(size_t capacity)
-      : capacity_data_(static_cast<uint8_t>(TrailingZeros(capacity + 1))) {
-    ABSL_SWISSTABLE_ASSERT(capacity == 0 || IsValidCapacity(capacity));
+      : num_positions_(uint64_t{capacity} + 1) {
+    ABSL_SWISSTABLE_ASSERT(
+        capacity == 0 ||
+        (IsValidCapacity(capacity) && num_positions_ <= kMaxNumPositions));
   }
 
   // Creates capacity from the value that was returned by `ToRawData()`.
-  // This is needed to use bitfield for capacity.
-  // At least on Windows combination uint8_t and uint64_t bitfield in one struct
-  // is not optimized by compiler.
-  static HashtableCapacity FromRawData(uint64_t capacity) {
-    auto cap = HashtableCapacity(uninitialized_tag_t{});
-    cap.capacity_data_ = static_cast<uint8_t>(capacity);
-    return cap;
+  static constexpr HashtableCapacity FromRawData(uint64_t num_positions) {
+    return HashtableCapacity(raw_tag_t{}, num_positions);
   }
-  uint8_t ToRawData() const { return capacity_data_; }
+  constexpr uint64_t ToRawData() const { return num_positions_; }
 
-  constexpr bool IsValid() const {
-    return capacity_data_ <= kAboveMaxValidCapacity;
-  }
+  constexpr bool IsValid() const { return num_positions_ <= kMaxNumPositions; }
 
-  constexpr bool IsDestroyed() const { return capacity_data_ == kDestroyed; }
-  constexpr bool IsReentrance() const { return capacity_data_ == kReentrance; }
+  constexpr bool IsDestroyed() const { return num_positions_ == kDestroyed; }
+  constexpr bool IsReentrance() const { return num_positions_ == kReentrance; }
   // Returns true if the table is moved-from including self moved-from.
-  constexpr bool IsMovedFrom() const { return capacity_data_ >= kMovedFrom; }
+  constexpr bool IsMovedFrom() const { return num_positions_ >= kMovedFrom; }
   constexpr bool IsSelfMovedFrom() const {
-    return capacity_data_ == kSelfMovedFrom;
+    return num_positions_ == kSelfMovedFrom;
   }
 
-  constexpr size_t capacity() const {
+  // Returns the number of probe positions (`capacity + 1`).
+  constexpr size_t num_positions() const {
     ABSL_SWISSTABLE_ASSERT(IsValid());
-    return (size_t{1} << capacity_data_) - 1;
+    return static_cast<size_t>(num_positions_);
   }
+
+  constexpr size_t capacity() const { return num_positions() - 1; }
 
   constexpr bool is_small() const {
-    // Small tables have capacity 0 or 1.
-    // Comparing capacity_data_ directly leads to a better generated code.
-    // One byte comparison is used before computing the capacity in order to
-    // detect small tables faster for critical path.
-    static_assert(kMaxSmallCapacity == 1);
-    return capacity_data_ <= 1;
+    return num_positions_ <= kMaxSmallNumPositions;
   }
 
  private:
   // We use these sentinel capacity values in debug mode to indicate different
   // classes of bugs.
-  enum InvalidCapacity : uint8_t {
-    kAboveMaxValidCapacity = 64 - 10,
-    kReentrance,
+  enum InvalidCapacity : uint64_t {
+    kReentrance = kMaxNumPositions + 1,
     kDestroyed,
 
     // These two must be last because we use `>= kMovedFrom` to mean moved-from.
@@ -587,72 +617,34 @@ class HashtableCapacity {
     kSelfMovedFrom,
   };
 
+  struct raw_tag_t {};
   explicit constexpr HashtableCapacity(InvalidCapacity capacity)
-      : capacity_data_(capacity) {
-    ABSL_SWISSTABLE_ASSERT(capacity_data_ > kAboveMaxValidCapacity);
+      : num_positions_(capacity) {
+    ABSL_SWISSTABLE_ASSERT(num_positions_ > kMaxNumPositions);
   }
+  constexpr HashtableCapacity(raw_tag_t, uint64_t num_positions)
+      : num_positions_(num_positions) {}
 
-  // Capacity stored as uint8_t as log2, i.e. capacity = 2^capacity_data_ - 1.
-  uint8_t capacity_data_;
+  // The number of probe positions (`capacity + 1`).
+  uint64_t num_positions_;
 };
 
 // Returns next per-table seed.
 uint8_t NextHashTableSeed();
 
-// Per table hash salt. This gets mixed into H1 to randomize iteration order
-// per-table.
-// The seed is needed to ensure non-determinism of iteration order.
+// Per-table hash salt XORed into the top bits of H1 (above H2) to randomize
+// iteration order per table without re-running the hash function on growth.
 class PerTableSeed {
  public:
-  // Returns the seed for the table.
+  // Returns the pre-shifted seed word (occupying the top `kSeedBitCount` bits).
   size_t seed() const { return seed_; }
 
  private:
   friend class HashtableInlineData;
 
-  explicit PerTableSeed(uint64_t seed)
-      : seed_(static_cast<uint16_t>(seed)) {}
+  explicit PerTableSeed(size_t seed) : seed_(seed) {}
 
-  const uint16_t seed_;
-};
-
-// Represents blocked elements info: log2_period and tail_blocked.
-// Every `2**log2_period` is a blocked slot. The first blocked slot is at
-// index `2**log2_period-1`. E.g. if log2_period is 2, then every 4th slot
-// is blocked: 0, 1, 2, X, 4, 5, 6, X, ...
-//
-// tail_blocked is the number of blocked slots at the end in addition.
-// E.g., log2_period = 2 and tail_blocked = 3, then there are 6 blocked for
-// capacity = 15.
-// slots: 0, 1, 2, X, 4, 5, 6, X, 8, 9, 10, X, X, X, X, S. (S = sentinel)
-class BlockedInfo {
- public:
-  constexpr BlockedInfo(uint8_t log2_period, uint8_t tail_blocked)
-      : log2_period_(log2_period), tail_blocked_(tail_blocked) {
-    ABSL_ASSUME(log2_period < 64);
-  }
-
-  // Returns the log2 of the period for blocked elements.
-  // Every `2**K` element is blocked starting from index `2**K - 1`.
-  constexpr uint8_t log2_period() const { return log2_period_; }
-  // Returns the number of blocked elements at the end of the table.
-  constexpr uint8_t tail_blocked() const { return tail_blocked_; }
-
-  // Returns the number of blocked elements before the given index.
-  // Doesn't account for tail_blocked because there are no useful indices in
-  // the blocked tail.
-  constexpr size_t blocked_before(size_t index) const {
-    return index >> log2_period();
-  }
-
-  // Returns the number of blocked elements in the table.
-  constexpr size_t total_blocked_count(size_t capacity) const {
-    return blocked_before(capacity) + tail_blocked();
-  }
-
- private:
-  uint8_t log2_period_;
-  uint8_t tail_blocked_;
+  const size_t seed_;
 };
 
 // Stored the information regarding number of slots we can still fill
@@ -745,71 +737,86 @@ class GrowthInfoLowerBound {
   uint8_t growth_left_;
 };
 
-// Capacity, size and also has additionally
-// 1) one bit that stores whether we have infoz.
-// 2) kBlockedElementsBitCount bits that stores number of blocked elements in
-//    the table.
-// 3) kSeedBitCount bits for the seed. (For SOO tables, the lowest bit of the
-//    seed is repurposed to track if sampling has been tried).
-class HashtableInlineData {
-  // The number of bits in the seed. It is big enough to ensure
-  // non-determinism of iteration order. We store the seed inside a uint64_t
-  // together with size and other metadata.
-  static constexpr size_t kSeedBitCount = 5;
+// Tables with at least this capacity store the high part of their size,
+// `size_hi`, in the backing array (see `CommonFields::size()`). The low bits of
+// `size` are stored in `HashtableInlineData`.
+inline constexpr size_t kMinCapacityWithSizeHi = 512;
 
+// Stores `num_positions` (`capacity + 1`), `size_lo`, `has_infoz`, `seed`, and
+// `growth_info_lower_bound` packed into a single `uint64_t`.
+class HashtableInlineData {
  public:
+  // The seed occupies the lowest 8 bits of `data_` and is shifted into the top
+  // 8 bits of `size_t` when returned by `seed()`.
+  static constexpr size_t kSeedBitCount = 8;
   static constexpr size_t kGrowthInfoLowerBoundBitCount = 8;
-  static constexpr size_t kBlockedElementBitCount = 3;
-  static constexpr size_t kMaxBlockedElementCount =
-      (uint64_t{1} << kBlockedElementBitCount) - 1;
-  static constexpr size_t kCapacityBitCount = 6;
-  static constexpr size_t kHasInfozShift = kCapacityBitCount;
-  // We have one unused bit so that the seed is within a single byte of `data_`.
-  // This allows `gbswap_64` in `absl::Hash` to simplify to a single shift.
-  static constexpr size_t kSeedShift =
-      kHasInfozShift + /*has_infoz*/ 1 + /*unused*/ 1;
-  static constexpr size_t kSizeBitCount =
-      64 -
-      (kBlockedElementBitCount + kSeedBitCount + kGrowthInfoLowerBoundBitCount +
-       /*unused*/ 1 + /*has_infoz*/ 1 + kCapacityBitCount);
+  static constexpr size_t kSizeLoBitCount = 9;
+  static constexpr size_t kMaxSizeLo = (uint64_t{1} << kSizeLoBitCount) - 1;
+  // Tables with capacity >= kMinCapacityWithSizeHi also store `size_hi` in the
+  // backing array, with `size = (size_hi << kSizeHiShift) + size_lo`. Debugger
+  // pretty printers read these constants.
+  static constexpr size_t kSizeHiShift = kSizeLoBitCount - 1;
+  static constexpr size_t kSizeLoShift = kSeedBitCount;
+  static constexpr uint64_t kSizeLoMask = uint64_t{kMaxSizeLo} << kSizeLoShift;
+  static constexpr size_t kHasInfozShift = kSizeLoShift + kSizeLoBitCount;
+  static constexpr size_t kNumPositionsShift =
+      kHasInfozShift + /*has_infoz*/ 1 + kGrowthInfoLowerBoundBitCount;
+  static constexpr uint64_t kMinDataWithSizeHi =
+      uint64_t{kMinCapacityWithSizeHi + 1} << kNumPositionsShift;
+  static constexpr uint64_t kMaxNumPositions =
+      container_internal::kMaxNumPositions;
+  // Determines `MaxStorableSize()`, which must fit within `kMaxNumPositions`.
+  static constexpr size_t kSizeBitCount = 36;
 
   explicit HashtableInlineData(uninitialized_tag_t) {}
   explicit HashtableInlineData(HashtableCapacity capacity, no_seed_empty_tag_t)
       : data_(CapacityBits(capacity)) {}
   HashtableInlineData(HashtableCapacity capacity, full_soo_tag_t,
                       bool has_tried_sampling)
-      : data_(CapacityBits(capacity) | kSizeOneNoMetadata |
+      : data_(CapacityBits(capacity) | kSizeLoOne |
               (has_tried_sampling ? kSooHasTriedSamplingMask : 0)) {}
 
   HashtableCapacity capacity() const {
-    return HashtableCapacity::FromRawData(
-        static_cast<uint8_t>(data_ & kCapacityMask));
+    return HashtableCapacity::FromRawData(data_ >> kNumPositionsShift);
   }
-  bool is_small() const { return capacity().is_small(); }
+  bool is_small() const {
+    return data_ < (uint64_t{kMaxSmallNumPositions + 1} << kNumPositionsShift);
+  }
+  bool has_size_hi() const { return data_ >= kMinDataWithSizeHi; }
 
   void set_capacity(HashtableCapacity c) {
-    data_ = (data_ & ~kCapacityMask) | CapacityBits(c);
+    data_ = (data_ & kNonCapacityMask) | CapacityBits(c);
   }
   // Allow for preventing the compiler from optimizing away the store.
   void set_capacity(HashtableCapacity c) volatile {
-    data_ = (data_ & ~kCapacityMask) | CapacityBits(c);
+    data_ = (data_ & kNonCapacityMask) | CapacityBits(c);
   }
   void set_capacity(size_t c) { set_capacity(HashtableCapacity(c)); }
 
-  // Returns actual size of the table.
-  size_t size() const { return static_cast<size_t>(data_ >> kSizeShift); }
-  void increment_size() { data_ += kSizeOneNoMetadata; }
-  void increment_size(size_t size) {
-    data_ += static_cast<uint64_t>(size) << kSizeShift;
+  size_t size_lo() const {
+    return static_cast<size_t>((data_ & kSizeLoMask) >> kSizeLoShift);
   }
-  void decrement_size() { data_ -= kSizeOneNoMetadata; }
-  // Returns true if the table is empty.
-  bool empty() const { return data_ < kSizeOneNoMetadata; }
-  // Returns true if a small table (capacity <= 1) is empty.
+  void set_size_lo(size_t size_lo) {
+    ABSL_SWISSTABLE_ASSERT(size_lo <= kMaxSizeLo);
+    data_ = (data_ & ~kSizeLoMask) | (uint64_t{size_lo} << kSizeLoShift);
+  }
+  void increment_size_lo() {
+    ABSL_SWISSTABLE_ASSERT(size_lo() < kMaxSizeLo);
+    data_ += kSizeLoOne;
+  }
+  void decrement_size_lo() {
+    ABSL_SWISSTABLE_ASSERT(size_lo() > 0);
+    data_ -= kSizeLoOne;
+  }
+  // Returns true if `size_lo` is zero (which implies the table is empty, since
+  // `CommonFields` maintains `size_lo > 0` whenever `size() > 0`).
+  bool empty() const { return (data_ & kSizeLoMask) == 0; }
+  // Returns true if a small table (capacity <= 1) is empty. Note: this is
+  // beneficial (compared to empty()) on ARM because kSizeLoOne is a single bit.
   bool empty_when_small() const {
     ABSL_SWISSTABLE_ASSERT(is_small());
-    ABSL_SWISSTABLE_ASSERT(size() <= 1);
-    return (data_ & kSizeOneNoMetadata) == 0;
+    ABSL_SWISSTABLE_ASSERT(size_lo() <= 1);
+    return (data_ & kSizeLoOne) == 0;
   }
 
   // Returns true if an empty SOO table has already queried should_sample_soo().
@@ -820,13 +827,13 @@ class HashtableInlineData {
   // Records that an empty SOO table has tried sampling.
   void set_soo_has_tried_sampling() { data_ |= kSooHasTriedSamplingMask; }
 
-  // Sets the size, but keeps all the metadata bits.
-  void set_size(size_t size) {
-    data_ =
-        (data_ & kMetadataMask) | (static_cast<uint64_t>(size) << kSizeShift);
+  // Returns the seed shifted into the top `kSeedBitCount` bits of `size_t`.
+  // Since the seed is in the lowest `kSeedBitCount` bits of `data_`, a single
+  // left shift extracts and positions it without masking.
+  PerTableSeed seed() const {
+    return PerTableSeed(static_cast<size_t>(data_)
+                        << (sizeof(size_t) * 8 - kSeedBitCount));
   }
-
-  PerTableSeed seed() const { return PerTableSeed(data_ & kSeedMask); }
 
   void generate_new_seed() { set_seed(NextHashTableSeed()); }
 
@@ -834,7 +841,7 @@ class HashtableInlineData {
   // hashes use the same seed and can e.g. identify stuck bits accurately.
   void set_sampled_seed() { set_seed(kSampledSeed); }
 
-  bool is_sampled_seed() const { return seed().seed() == kSeedMask; }
+  bool is_sampled_seed() const { return (data_ & kSeedMask) == kSampledSeed; }
 
   // Returns true if the table has infoz.
   bool has_infoz() const {
@@ -843,21 +850,6 @@ class HashtableInlineData {
 
   // Sets the has_infoz bit.
   void set_has_infoz() { data_ |= kHasInfozMask; }
-
-  // Returns the number of blocked elements in the table.
-  size_t blocked_element_count() const {
-    return (data_ & kBlockedElementMask) >> kBlockedElementsShift;
-  }
-  // Initializes the number of blocked elements in the table.
-  // Requires:
-  //   1. `blocked_element_count() == 0`.
-  //   2. `count <= kMaxBlockedElementCount`.
-  void init_blocked_element_count(uint64_t count) {
-    ABSL_SWISSTABLE_ASSERT(blocked_element_count() == 0);
-    ABSL_SWISSTABLE_ASSERT(count <= kMaxBlockedElementCount);
-    data_ |= count << kBlockedElementsShift;
-  }
-  void set_blocked_element_count_to_zero() { data_ &= ~kBlockedElementMask; }
 
   GrowthInfoLowerBound growth_info_lower_bound() const {
     ABSL_SWISSTABLE_ASSERT(!is_small() &&
@@ -878,6 +870,22 @@ class HashtableInlineData {
   void overwrite_empty_as_full() {
     ABSL_SWISSTABLE_ASSERT(growth_info_lower_bound().GetGrowthLeft() > 0);
     data_ -= kGrowthInfoLowerBoundOne;
+  }
+
+  // Same as `increment_size_lo()` followed by `overwrite_empty_as_full()`, with
+  // a single addition. If `size_lo()` was `kMaxSizeLo`, sets it to
+  // `1 << kSizeHiShift` and returns false (caller increments `size_hi`).
+  bool increment_size_lo_and_overwrite_empty_as_full() {
+    ABSL_SWISSTABLE_ASSERT(growth_info_lower_bound().GetGrowthLeft() > 0);
+    data_ += kSizeLoOne - kGrowthInfoLowerBoundOne;
+    if (ABSL_PREDICT_TRUE((data_ & kSizeLoMask) != 0)) {
+      return true;
+    }
+    // `size_lo` wrapped from `kMaxSizeLo` to 0 and carried into `has_infoz`.
+    // Subtracting half the carry undoes it and sets `size_lo` to
+    // `1 << kSizeHiShift`.
+    data_ -= kSizeLoOne << (kSizeLoBitCount - 1);
+    return false;
   }
 
   // Overwrites single full slot with an empty slot.
@@ -914,79 +922,65 @@ class HashtableInlineData {
 
  private:
   // Bit layout of `data_` from MSB to LSB:
-  // (40 bits)      : size
+  // (38 bits)      : num_positions (`capacity + 1`)
   // (8 bits)       : growth_info_lower_bound
-  // (3 bits)       : blocked_element_count
-  // (5 bits)       : seed
-  // (1 bit)        : unused
   // (1 bit)        : has_infoz
-  // (6 bits)       : capacity (the low 6 bits of the first byte)
-  // Note: for size to overflow would require ~2^43 bytes of RAM, which is
-  // impractical. We don't split these components of `data_` into separate bit
-  // field elements because we get worse generated code that way.
-  // TODO(ezb): if we have 41 bits for size, then on ARM, we will be able to use
-  // a single instruction for size increase/decrease.
-
-  static constexpr size_t kSizeShift = 64 - kSizeBitCount;
-  static constexpr uint64_t kSizeOneNoMetadata = uint64_t{1} << kSizeShift;
-  static constexpr uint64_t kMetadataMask = kSizeOneNoMetadata - 1;
-  static constexpr uint64_t kCapacityMask = (1 << kCapacityBitCount) - 1;
+  // (9 bits)       : size_lo (`size_hi` is in the backing array for
+  //                  capacity >= kMinCapacityWithSizeHi)
+  // (8 bits)       : seed (in the lowest bits so `seed()` is a single shift)
+  static constexpr uint64_t kSeedMask = (uint64_t{1} << kSeedBitCount) - 1;
+  static constexpr uint64_t kSizeLoOne = uint64_t{1} << kSizeLoShift;
   static constexpr uint64_t kHasInfozMask = uint64_t{1} << kHasInfozShift;
-  static constexpr uint64_t kSeedMask = ((uint64_t{1} << kSeedBitCount) - 1)
-                                        << kSeedShift;
-  static constexpr uint64_t kBlockedElementsShift = kSeedShift + kSeedBitCount;
-  static constexpr uint64_t kBlockedElementMask = kMaxBlockedElementCount
-                                                  << kBlockedElementsShift;
-  static constexpr uint64_t kGrowthInfoLowerBoundShift =
-      kBlockedElementsShift + kBlockedElementBitCount;
+  static constexpr size_t kGrowthInfoLowerBoundShift =
+      kHasInfozShift + /*has_infoz*/ 1;
   static constexpr uint64_t kGrowthInfoLowerBoundOne =
       uint64_t{1} << kGrowthInfoLowerBoundShift;
   static constexpr uint64_t kGrowthInfoLowerBoundMask =
       uint64_t{0xff} << kGrowthInfoLowerBoundShift;
   static_assert(kGrowthInfoLowerBoundShift + kGrowthInfoLowerBoundBitCount ==
-                kSizeShift);
+                kNumPositionsShift);
+  static constexpr uint64_t kNonCapacityMask =
+      (uint64_t{1} << kNumPositionsShift) - 1;
+  static_assert(kMinCapacityWithSizeHi <= kMaxSizeLo + 1);
   // For SOO tables, the seed is unused, and its lowest bit is repurposed to
   // track whether the table has already queried should_sample_soo().
-  static constexpr uint64_t kSooHasTriedSamplingMask = uint64_t{1}
-                                                       << kSeedShift;
+  static constexpr uint64_t kSooHasTriedSamplingMask = 1;
 
   // We need to use a constant seed when the table is sampled so that sampled
   // hashes use the same seed and can e.g. identify stuck bits accurately.
   static constexpr uint8_t kSampledSeed = (1 << kSeedBitCount) - 1;
 
-  // Keep the seed within the second byte of `data_` so that `gbswap_64` on
-  // `data_ & kSeedMask` in `absl::Hash` simplifies to a single shift.
-  static_assert(kSeedShift == 8);
-  static_assert(kSeedShift + kSeedBitCount <= 16);
-
   // Returns the bits of `data_` that encode `capacity`.
   static uint64_t CapacityBits(HashtableCapacity capacity) {
-    return uint64_t{capacity.ToRawData()};
+    return capacity.ToRawData() << kNumPositionsShift;
   }
 
-  void set_seed(uint8_t seed) {
-    data_ = (data_ & ~kSeedMask) | ((uint64_t{seed} << kSeedShift) & kSeedMask);
-  }
+  void set_seed(uint8_t seed) { data_ = (data_ & ~kSeedMask) | seed; }
 
   uint64_t data_;
 };
 
-static_assert(sizeof(HashtableCapacity) == 1);
+static_assert(sizeof(HashtableCapacity) == 8);
 static_assert(sizeof(HashtableInlineData) == 8);
 
-// For large tables, we limit the number of blocked elements to maintain O(1)
-// average case lookup complexity.
-constexpr size_t kMaxBlockedElementsForLargeTables = 5;
-static_assert(kMaxBlockedElementsForLargeTables <=
-              HashtableInlineData::kMaxBlockedElementCount);
-
-// H1 is just the low bits of the hash.
+// H1 determines the initial probe offset via `ProbeCapacity::H1ToOffset` (using
+// the high bits of H1, where the per-table seed is XORed). H2 uses the 7 least
+// significant bits of the hash.
 inline size_t H1(size_t hash) { return hash; }
 
-// Extracts the H2 portion of a hash: the 7 most significant bits.
+// Returns the high `sizeof(size_t) * 8` bits of the full product `a * b`.
+inline size_t MultiplyHigh(size_t a, size_t b) {
+  if constexpr (sizeof(size_t) == 8) {
+    return static_cast<size_t>(absl::Uint128High64(absl::uint128{a} * b));
+  } else {
+    return static_cast<size_t>((uint64_t{a} * b) >> 32);
+  }
+}
+
+// Extracts the H2 portion of a hash: the 7 least significant bits.
 //
 // These are used as an occupied control byte.
-inline h2_t H2(size_t hash) { return hash >> (sizeof(size_t) * 8 - 7); }
+inline h2_t H2(size_t hash) { return hash & 0x7f; }
 
 // When there is an insertion with no reserved growth, we rehash with
 // probability `min(1, RehashProbabilityConstant() / capacity())`. Using a
@@ -1165,15 +1159,18 @@ constexpr size_t GrowthInfoSizeForCapacity(size_t capacity) {
 }
 
 // Computes the size of the metadata before the control bytes. infoz,
-// growth_info and generation are stored at the beginning of the backing array.
+// growth_info, size_hi, and generation are stored at the beginning of the
+// backing array.
 constexpr size_t MetadataBeforeControlSize(bool has_infoz, size_t capacity) {
   if (ABSL_PREDICT_FALSE(has_infoz)) {
-    // We always allocate 8 bytes of growth info for sampled tables to allow
-    // branchless access to infoz pointer.
-    return sizeof(HashtablezInfoHandle) + sizeof(uint64_t) +
+    // We always allocate 8 bytes of growth info and 8 bytes for size_hi for
+    // sampled tables to allow branchless access to infoz pointer.
+    return sizeof(HashtablezInfoHandle) + 2 * sizeof(uint64_t) +
            NumGenerationBytes();
   }
-  return GrowthInfoSizeForCapacity(capacity) + NumGenerationBytes();
+  return GrowthInfoSizeForCapacity(capacity) +
+         (capacity >= kMinCapacityWithSizeHi ? sizeof(uint64_t) : 0) +
+         NumGenerationBytes();
 }
 
 // Returns the offset of the next item after `offset` that is aligned to `align`
@@ -1194,8 +1191,7 @@ class RawHashSetLayout {
  public:
   // `slot_align_mask` is `alignof(slot_type) - 1`.
   explicit RawHashSetLayout(size_t capacity, size_t slot_size,
-                            size_t slot_align_mask, bool has_infoz,
-                            size_t blocked_element_count) {
+                            size_t slot_align_mask, bool has_infoz) {
     ABSL_SWISSTABLE_ASSERT(IsValidCapacity(capacity));
     const size_t metadata_size = MetadataBeforeControlSize(has_infoz, capacity);
     const size_t num_control_bytes = NumControlBytes(capacity);
@@ -1208,7 +1204,7 @@ class RawHashSetLayout {
     generation_offset_ = control_offset_ - NumGenerationBytes();
     ABSL_SWISSTABLE_ASSERT(!IsSmallCapacity(capacity) ||
                            control_offset_ == slot_offset_);
-    alloc_size_ = slot_offset_ + (capacity - blocked_element_count) * slot_size;
+    alloc_size_ = slot_offset_ + capacity * slot_size;
   }
 
   // Creates a layout for a small non-SOO table growing from capacity
@@ -1382,32 +1378,85 @@ class CommonFields : public CommonFieldsGenerationInfo {
     return control();
   }
 
-  // The number of filled slots.
-  size_t size() const { return inline_data_.size(); }
+  // The number of filled slots: `size_lo` inline, plus
+  // `size_hi << kSizeHiShift` from the backing array for capacity >=
+  // kMinCapacityWithSizeHi. We maintain `size_lo > 0` whenever `size() > 0` so
+  // `empty()` only needs to inspect `inline_data_`. Because `size_lo` spans
+  // `[1, (2 << kSizeHiShift) - 1]` for non-empty tables, carries and borrows
+  // both reset `size_lo` to `1 << kSizeHiShift`, providing hysteresis so
+  // alternating insertions and erasures do not thrash `size_hi`.
+  size_t size() const {
+    const size_t lo = inline_data_.size_lo();
+    if (!inline_data_.has_size_hi()) return lo;
+    const size_t hi = GetSizeHi();
+    ABSL_SWISSTABLE_ASSERT(lo > 0 || hi == 0);
+    return (hi << HashtableInlineData::kSizeHiShift) + lo;
+  }
+  void set_size(size_t size) {
+    if (inline_data_.has_size_hi()) {
+      if (size == 0) {
+        inline_data_.set_size_lo(0);
+        SetSizeHi(0);
+      } else {
+        constexpr size_t kSizeHiShift = HashtableInlineData::kSizeHiShift;
+        inline_data_.set_size_lo(
+            ((size - 1) & ((size_t{1} << kSizeHiShift) - 1)) + 1);
+        SetSizeHi((size - 1) >> kSizeHiShift);
+      }
+    } else {
+      ABSL_SWISSTABLE_ASSERT(size <= HashtableInlineData::kMaxSizeLo);
+      inline_data_.set_size_lo(size);
+    }
+  }
   // Sets the size to zero, but keeps hashinfoz bit and seed.
-  void set_size_to_zero() { inline_data_.set_size(0); }
+  void set_size_to_zero() {
+    inline_data_.set_size_lo(0);
+    if (inline_data_.has_size_hi()) SetSizeHi(0);
+  }
   void set_empty_soo() {
     AssertInSooMode();
-    inline_data_.set_size(0);
+    inline_data_.set_size_lo(0);
   }
   void set_full_soo() {
     AssertInSooMode();
     ABSL_SWISSTABLE_ASSERT(empty());
-    inline_data_.increment_size();
+    inline_data_.increment_size_lo();
   }
   void increment_size() {
     ABSL_SWISSTABLE_ASSERT(size() < capacity());
-    inline_data_.increment_size();
+    if (ABSL_PREDICT_FALSE(inline_data_.size_lo() ==
+                           HashtableInlineData::kMaxSizeLo)) {
+      inline_data_.set_size_lo(size_t{1} << HashtableInlineData::kSizeHiShift);
+      SetSizeHi(GetSizeHi() + 1);
+    } else {
+      inline_data_.increment_size_lo();
+    }
   }
   void increment_size(size_t n) {
     ABSL_SWISSTABLE_ASSERT(size() + n <= capacity());
-    inline_data_.increment_size(n);
+    set_size(size() + n);
   }
   void decrement_size() {
     ABSL_SWISSTABLE_ASSERT(!empty());
-    inline_data_.decrement_size();
+    inline_data_.decrement_size_lo();
+    if (ABSL_PREDICT_FALSE(inline_data_.empty())) {
+      if (!inline_data_.has_size_hi()) return;
+      const size_t size_hi = GetSizeHi();
+      if (size_hi == 0) return;
+      inline_data_.set_size_lo(size_t{1} << HashtableInlineData::kSizeHiShift);
+      SetSizeHi(size_hi - 1);
+    }
   }
-  bool empty() const { return inline_data_.empty(); }
+  void decrement_small_size() {
+    ABSL_SWISSTABLE_ASSERT(is_small());
+    ABSL_SWISSTABLE_ASSERT(!empty_when_small());
+    inline_data_.decrement_size_lo();
+  }
+  bool empty() const {
+    ABSL_SWISSTABLE_ASSERT(!inline_data_.empty() ||
+                           !inline_data_.has_size_hi() || GetSizeHi() == 0);
+    return inline_data_.empty();
+  }
   bool empty_when_small() const { return inline_data_.empty_when_small(); }
   void set_soo_has_tried_sampling() {
     inline_data_.set_soo_has_tried_sampling();
@@ -1483,6 +1532,16 @@ class CommonFields : public CommonFieldsGenerationInfo {
   // Requires: GetGrowthLeftLowerBound() > 0.
   void OverwriteEmptyAsFull() { inline_data_.overwrite_empty_as_full(); }
 
+  // Same as `increment_size()` followed by `OverwriteEmptyAsFull()`, with a
+  // single update of `inline_data_` in the common case.
+  void IncrementSizeAndOverwriteEmptyAsFull() {
+    ABSL_SWISSTABLE_ASSERT(size() < capacity());
+    if (ABSL_PREDICT_FALSE(
+            !inline_data_.increment_size_lo_and_overwrite_empty_as_full())) {
+      SetSizeHi(GetSizeHi() + 1);
+    }
+  }
+
   // Modifies the control byte to mark the element as full.
   // Requires: GetGrowthLeftLowerBound() > IsEmpty(ctrl).
   void OverwriteControlAsFull(ctrl_t ctrl) {
@@ -1525,29 +1584,10 @@ class CommonFields : public CommonFieldsGenerationInfo {
     CommonFieldsGenerationInfo::update_for_reserve(reservation, size());
   }
 
-  // Returns the number of blocked elements in the table.
-  // Blocked elements are located at the end of the table and do not have
-  // corresponding slots.
-  // Control bytes are set to kSentinel for blocked elements.
-  size_t blocked_element_count() const {
-    return inline_data_.blocked_element_count();
-  }
-  // Initializes the number of blocked elements in the table.
-  // Requires:
-  //   1. `blocked_element_count() == 0`.
-  //   2. `count <= kMaxBlockedElementCount`.
-  void init_blocked_element_count(size_t count) {
-    inline_data_.init_blocked_element_count(count);
-  }
-  void set_blocked_element_count_to_zero() {
-    inline_data_.set_blocked_element_count_to_zero();
-  }
-
   // The size of the backing array allocation.
   size_t alloc_size(size_t slot_size, size_t slot_align) const {
     return RawHashSetLayout(capacity(), slot_size,
-                            /*slot_align_mask=*/slot_align - 1, has_infoz(),
-                            blocked_element_count())
+                            /*slot_align_mask=*/slot_align - 1, has_infoz())
         .alloc_size();
   }
 
@@ -1564,6 +1604,11 @@ class CommonFields : public CommonFieldsGenerationInfo {
         std::count(control(), control() + capacity(), ctrl_t::kDeleted));
   }
 
+  const HashtableInlineData& inline_data_for_testing() const {
+    return inline_data_;
+  }
+  size_t size_hi_for_testing() const { return GetSizeHi(); }
+
   // Asserts that the capacity is not a sentinel invalid value.
   void AssertNotDebugCapacity() const {
     if constexpr (SwisstableGenerationsOrDebugEnabled()) {
@@ -1574,10 +1619,30 @@ class CommonFields : public CommonFieldsGenerationInfo {
   }
 
  private:
+  // Tables with capacity >= kMinCapacityWithSizeHi store `size_hi` as an
+  // unaligned uint64_t `kSizeHiOffset` bytes before the control bytes (right
+  // before `growth_left_overflow` and the generation bytes). Debugger pretty
+  // printers read this constant.
+  static constexpr size_t kSizeHiOffset =
+      2 * sizeof(uint64_t) + NumGenerationBytes();
+
   void* GrowthInfoOverflowAddress() const {
-    return reinterpret_cast<void*>(
-        reinterpret_cast<uintptr_t>(control()) -
-        /*growth_info_overflow_size=*/sizeof(uint64_t) - NumGenerationBytes());
+    return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(control()) -
+                                   sizeof(uint64_t) - NumGenerationBytes());
+  }
+
+  void* SizeHiAddress() const {
+    static_assert(kMinCapacityWithSizeHi >
+                  GrowthInfoLowerBound::kMaxGrowthLeftLowerBound);
+    ABSL_SWISSTABLE_ASSERT(inline_data_.has_size_hi());
+    return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(control()) -
+                                   kSizeHiOffset);
+  }
+  size_t GetSizeHi() const {
+    return static_cast<size_t>(base_internal::UnalignedLoad64(SizeHiAddress()));
+  }
+  void SetSizeHi(size_t size_hi) {
+    base_internal::UnalignedStore64(SizeHiAddress(), size_hi);
   }
 
   size_t GetOverflowGrowthLeft() const {
@@ -1620,7 +1685,7 @@ class raw_hash_set;
 //   * kEmpty -> kEmpty
 //   * _ -> kDeleted
 // PRECONDITION:
-//   IsValidCapacity(capacity)
+//   IsValidCapacity(capacity) && !is_single_group(capacity)
 //   ctrl[capacity] == ctrl_t::kSentinel
 //   ctrl[i] != ctrl_t::kSentinel for all i < capacity
 void ConvertDeletedToEmptyAndFullToDeleted(ctrl_t* ctrl, size_t capacity);
@@ -1913,84 +1978,97 @@ struct FindInfo {
   size_t probe_length;
 };
 
-// Encapsulates capacity-dependent probe indexing operations: initial probe
-// offset, modular wrap, and probe distance.
+// Returns `pos mod n` for `pos < 2 * n`.
+// Wraps `pos < 2 * n` into `[0, n)`.
+inline size_t WrapOnce(size_t pos, size_t n) {
+#if ABSL_HAVE_BUILTIN(__builtin_sub_overflow)
+  size_t wrapped;
+  return __builtin_sub_overflow(pos, n, &wrapped) ? pos : wrapped;
+#else
+  return pos >= n ? pos - n : pos;
+#endif
+}
+
+// Encapsulates capacity-dependent probe indexing for a table with
+// `n = capacity + 1` probe positions (not necessarily a power of two).
 class ProbeCapacity {
  public:
-  explicit constexpr ProbeCapacity(size_t capacity) : mask_(capacity) {}
+  explicit constexpr ProbeCapacity(size_t capacity) : n_(capacity + 1) {}
   explicit constexpr ProbeCapacity(HashtableCapacity c)
-      : mask_(c.capacity()) {}
+      : n_(c.num_positions()) {}
 
-  constexpr size_t capacity() const { return mask_; }
+  constexpr size_t num_positions() const { return n_; }
+  constexpr size_t capacity() const { return n_ - 1; }
 
-  // Maps `h1` to an initial probe offset in `[0, capacity()]`.
-  constexpr size_t H1ToOffset(size_t h1) const { return h1 & mask_; }
+  // Maps `h1` to the initial probe offset in `[0, n)` via the high word of
+  // `h1 * n`.
+  size_t H1ToOffset(size_t h1) const { return MultiplyHigh(h1, n_); }
 
-  // Wraps `pos < 2 * (capacity() + 1)` into `[0, capacity()]`.
-  constexpr size_t Wrap(size_t pos) const {
-    ABSL_SWISSTABLE_ASSERT(pos < 2 * (mask_ + 1));
-    return pos & mask_;
+  // Wraps `pos < 2 * n` into `[0, n)`.
+  size_t Wrap(size_t pos) const {
+    ABSL_SWISSTABLE_ASSERT(pos < 2 * n_);
+    return WrapOnce(pos, n_);
   }
 
-  // Probe distance from `from` to `pos` around the table.
-  constexpr size_t Distance(size_t from, size_t pos) const {
-    ABSL_SWISSTABLE_ASSERT(from <= mask_ && pos <= mask_);
-    return (pos - from) & mask_;
+  // Returns `(pos - from) mod n` for `pos, from < n`.
+  size_t Distance(size_t from, size_t pos) const {
+    ABSL_SWISSTABLE_ASSERT(from < n_ && pos < n_);
+    return pos >= from ? pos - from : pos + n_ - from;
   }
 
  private:
-  size_t mask_;
+  size_t n_;
 };
 
-// The state for a probe sequence.
-//
-// Currently, the sequence is a triangular progression of the form
-//
-//   p(i) := Width * (i^2 + i)/2 + offset (mod capacity + 1)
-//
-// The use of `Width` ensures that each probe step does not overlap groups;
-// the sequence effectively outputs the addresses of *groups* (although not
-// necessarily aligned to any boundary). The `Group` machinery allows us
-// to check an entire group with minimal branching.
-//
-// Wrapping around at `capacity + 1` is important, but not for the obvious
-// reason. As described above, the first few entries of the control byte array
-// are mirrored at the end of the array, which `Group` will find and use
-// for selecting candidates. However, when those candidates' slots are
-// actually inspected, there are no corresponding slots for the cloned bytes,
-// so we need to make sure we've treated those offsets as "wrapping around".
-//
-// It turns out that this probe sequence visits every group exactly once if the
-// number of groups is a power of two, since (i^2+i)/2 is a bijection in
-// Z/(2^m). See https://en.wikipedia.org/wiki/Quadratic_probing
+// The state for a probe sequence:
+//   p(0) := H1ToOffset(h1)
+//   p(i) := (p(i - 1) + step(i)) mod n
+// where step(i) = i * Width while i * Width < n (standard triangular probing,
+// which visits every group for power-of-two n), and falls back to forward
+// linear probing (step(i) = Width, encoded as `step_ == 0`) once
+// i * Width >= n so any n > Width covers all n positions in at most
+// 2 * (ceil(n / Width) - 1) steps.
 template <size_t Width>
 class probe_seq {
  public:
+  static_assert((Width & (Width - 1)) == 0, "Width must be a power of two");
+
   // Creates a new probe sequence starting at initial probe offset `offset`.
   probe_seq(ProbeCapacity capacity, size_t offset)
-      : capacity_(capacity), offset_(offset) {
-    ABSL_SWISSTABLE_ASSERT(offset <= capacity.capacity());
+      : n_(capacity.num_positions()), offset_(offset) {
+    ABSL_SWISSTABLE_ASSERT(offset < n_);
   }
 
   // The offset within the table, i.e., the value `p(i)` above.
   size_t offset() const { return offset_; }
-  size_t offset(size_t i) const { return capacity_.Wrap(offset_ + i); }
+  size_t offset(size_t i) const {
+    ABSL_SWISSTABLE_ASSERT(offset_ + i < 2 * n_);
+    return WrapOnce(offset_ + i, n_);
+  }
 
-  void next() {
-    ABSL_SWISSTABLE_ASSERT(next_index_ <= capacity_.capacity() &&
-                           "full table!");
-    offset_ = capacity_.Wrap(offset_ + next_index_);
-    next_index_ += Width;
+  ABSL_ATTRIBUTE_ALWAYS_INLINE void next() {
+    ABSL_SWISSTABLE_ASSERT(n_ > Width);
+    ABSL_SWISSTABLE_ASSERT(index_ < 2 * n_ && "full table!");
+    // Using `step_ == 0` as a sentinel for the `+Width` linear fallback avoids
+    // computing `n_ - Width`, which LLVM LICM otherwise hoists out of probe
+    // loops and increases register pressure on the 1st-group fast path.
+    size_t step = Width;
+    if (ABSL_PREDICT_TRUE(step_ != 0)) {
+      step = step_;
+      step_ += Width;
+      if (ABSL_PREDICT_FALSE(step_ >= n_)) step_ = 0;
+    }
+    offset_ = WrapOnce(offset_ + step, n_);
+    index_ += Width;
   }
   // 0-based probe index, a multiple of `Width`.
-  size_t index() const { return next_index_ - Width; }
+  size_t index() const { return index_; }
 
  private:
-  ProbeCapacity capacity_;
+  size_t n_;
   size_t offset_;
-  // We keep track of the next index rather than the current index to get better
-  // generated code. See e.g. https://godbolt.org/z/6jvWd135G.
-  size_t next_index_ = Width;
+  size_t step_ = Width;  // 0 indicates linear-probing fallback (step = Width).
+  size_t index_ = 0;
 };
 
 // Begins a probing operation on `common.control`, starting at `offset` (see
@@ -2009,30 +2087,53 @@ inline probe_seq<Group::kWidth> probe(const CommonFields& common, size_t hash) {
 
 constexpr size_t kProbedElementIndexSentinel = ~size_t{};
 
-// Implementation detail of TransferUnprobedElementsToNextCapacity.
-// Tries to find the new index for an element with `hash` for growth to the next
-// capacity.
-// Returns kProbedElementIndexSentinel if element was probed in the table before
-// growth.
-//
-// If element is located in the first probing group in the table before growth,
-// returns one of two positions: `old_index` or `old_index + old_capacity + 1`.
-template <typename = void>
-inline size_t TryFindNewIndexWithoutProbing(size_t hash, size_t old_index,
-                                            size_t old_capacity,
-                                            size_t new_capacity) {
-  size_t h1 = H1(hash);
-  // The first probe group starts with h1 & capacity.
-  // All following groups start at (h1 + Group::kWidth * K) & capacity.
-  // If old_index is in the first probe group, (old_index - h1) & old_capacity
-  // is the index within the floating group (< Group::kWidth).
-  size_t index_diff = (old_index - h1) & old_capacity;
-  if (ABSL_PREDICT_TRUE(index_diff < Group::kWidth)) {
-    size_t new_index = (h1 + index_diff) & new_capacity;
-    ABSL_ASSUME(new_index != kProbedElementIndexSentinel);
-    return new_index;
+// Finds the new index of the element at `old_index` during growth that doubles
+// the number of probe positions (`new_offset == 2 * old_offset + b`), tracking
+// occupied slots around the current group in `occupied` so unprobed elements do
+// not read newly written control bytes. Returns `kProbedElementIndexSentinel`
+// if full probing is required.
+constexpr size_t kGrowthWindowOffset = 2 * Group::kWidth - 2;
+static_assert(4 * Group::kWidth - 3 < 63,
+              "the window must fit in occupied, without bit 63");
+inline size_t TryFindNewIndexInWindow(size_t new_offset, size_t old_index,
+                                      size_t group_index,
+                                      const ProbeCapacity& old_capacity,
+                                      const ctrl_t* new_ctrl,
+                                      uint64_t& occupied) {
+  if (ABSL_PREDICT_TRUE(2 * old_index + 1 - new_offset < 2 * Group::kWidth)) {
+    const size_t shift = new_offset + kGrowthWindowOffset - 2 * group_index;
+    ABSL_SWISSTABLE_ASSERT(shift < 64);
+    const uint64_t not_occupied = ~(occupied >> shift);
+    ABSL_ASSUME(not_occupied != 0);
+    const size_t i = static_cast<size_t>(absl::countr_zero(not_occupied));
+    if (ABSL_PREDICT_FALSE(i >= Group::kWidth)) {
+      return kProbedElementIndexSentinel;
+    }
+    occupied |= uint64_t{1} << (shift + i);
+    const size_t result = new_offset + i;
+    ABSL_SWISSTABLE_ASSERT(result <= 2 * old_index + 1);
+    ABSL_ASSUME(result != kProbedElementIndexSentinel);
+    return result;
   }
-  return kProbedElementIndexSentinel;
+  const size_t old_offset = new_offset >> 1;
+  size_t result;
+  if (old_offset <= old_index) {
+    ABSL_SWISSTABLE_ASSERT(new_offset + Group::kWidth <=
+                           2 * old_index - Group::kWidth + 1);
+    const auto mask = Group(new_ctrl + new_offset).MaskNonFull();
+    if (!mask) return kProbedElementIndexSentinel;
+    result = new_offset + mask.LowestBitSet();
+  } else if (old_index + old_capacity.num_positions() - old_offset <
+             Group::kWidth / 2) {
+    result = 2 * old_index + (new_offset & 1);
+  } else {
+    return kProbedElementIndexSentinel;
+  }
+  const size_t bit = result + kGrowthWindowOffset - 2 * group_index;
+  if (bit < 64) occupied |= uint64_t{1} << bit;
+  ABSL_SWISSTABLE_ASSERT(result <= 2 * old_index + 1);
+  ABSL_ASSUME(result != kProbedElementIndexSentinel);
+  return result;
 }
 
 // The HashtablezInfoHandle is stored before the control bytes.
@@ -2184,12 +2285,12 @@ using TransferNFn = void (*)(void* set, void* dst_slot, void* src_slot,
 // the hot loop while sharing one outlined stub across all instantiations.
 struct ProbedElementEncoderRef {
   void* probed_storage;
-  void (*encode_probed_element)(void* probed_storage, size_t hash,
-                                size_t source_offset);
+  void (*encode_probed_element)(void* probed_storage, h2_t h2,
+                                size_t source_offset, size_t new_offset);
 
-  ABSL_ATTRIBUTE_NOINLINE void operator()(size_t hash,
-                                          size_t source_offset) const {
-    encode_probed_element(probed_storage, hash, source_offset);
+  ABSL_ATTRIBUTE_NOINLINE void operator()(h2_t h2, size_t source_offset,
+                                          size_t new_offset) const {
+    encode_probed_element(probed_storage, h2, source_offset, new_offset);
   }
 };
 
@@ -2322,6 +2423,9 @@ constexpr size_t MaxStorableSize() {
                              << HashtableInlineData::kSizeBitCount) -
          1;
 }
+static_assert(sizeof(size_t) < 8 ||
+              CapacityToGrowth(static_cast<size_t>(kMaxNumPositions - 1)) >=
+                  MaxStorableSize());
 
 // There are no more than 2^sizeof(key_type) unique key_types (and hashtable
 // keys must be unique) so we can't have a hashtable with more than
@@ -2517,43 +2621,46 @@ void TransferUnprobedElementsToNextCapacity(
   const size_t new_capacity = NextCapacity(old_capacity);
   ABSL_ASSUME(new_capacity > kMaxSmallCapacity);
   ABSL_SWISSTABLE_ASSERT(common.capacity() == new_capacity);
+  const ProbeCapacity old_pc(old_capacity);
+  const ProbeCapacity new_pc(new_capacity);
+  ABSL_SWISSTABLE_ASSERT(new_pc.num_positions() == 2 * old_pc.num_positions());
 
   const size_t seed = common.seed().seed();
   ctrl_t* new_ctrl = common.control();
   char* new_slots = static_cast<char*>(common.slot_array(new_capacity));
   char* old_slots_ptr = static_cast<char*>(old_slots);
+  uint64_t occupied = 0;
 
   for (size_t group_index = 0; group_index < old_capacity;
        group_index += Group::kWidth) {
     GroupFullEmptyOrDeleted old_g(old_ctrl + group_index);
-    std::memset(new_ctrl + group_index, static_cast<int8_t>(ctrl_t::kEmpty),
-                Group::kWidth);
-    std::memset(new_ctrl + group_index + old_capacity + 1,
-                static_cast<int8_t>(ctrl_t::kEmpty), Group::kWidth);
+    std::memset(new_ctrl + 2 * group_index, static_cast<int8_t>(ctrl_t::kEmpty),
+                2 * Group::kWidth);
     // TODO(b/382423690): try to type erase everything outside of the loop.
     // We will share a lot of code in expense of one function call per group.
     for (auto in_fixed_group_index : old_g.MaskFull()) {
       size_t old_index = group_index + in_fixed_group_index;
       char* old_slot = old_slots_ptr + old_index * kSlotSize;
-      // TODO(b/382423690): try to avoid entire hash calculation since we need
-      // only one new bit of h1.
-      size_t hash = Traits::HashSlot(common, old_slot, seed);
-      size_t new_index = TryFindNewIndexWithoutProbing(
-          hash, old_index, old_capacity, new_capacity);
+      const size_t hash = Traits::HashSlot(common, old_slot, seed);
+      const h2_t h2 = H2(hash);
+      const size_t new_offset = new_pc.H1ToOffset(H1(hash));
+      const size_t new_index = TryFindNewIndexInWindow(
+          new_offset, old_index, group_index, old_pc, new_ctrl, occupied);
       // Note that encode_probed_element is allowed to use old_ctrl buffer
       // till and included the old_index.
       if (ABSL_PREDICT_FALSE(new_index == kProbedElementIndexSentinel)) {
-        encode_probed_element(hash, old_index);
+        encode_probed_element(h2, old_index, new_offset);
         continue;
       }
-      ABSL_SWISSTABLE_ASSERT((new_index & old_capacity) <= old_index);
+      ABSL_SWISSTABLE_ASSERT(new_index < 2 * group_index + 2 * Group::kWidth);
       ABSL_SWISSTABLE_ASSERT(IsEmpty(new_ctrl[new_index]));
-      new_ctrl[new_index] = static_cast<ctrl_t>(H2(hash));
       char* new_slot = new_slots + new_index * kSlotSize;
       SanitizerUnpoisonMemoryRegion(new_slot, kSlotSize);
       Traits::TransferSlot(common, new_slot, old_slot);
       SanitizerPoisonMemoryRegion(old_slot, kSlotSize);
+      new_ctrl[new_index] = static_cast<ctrl_t>(h2);
     }
+    occupied >>= 2 * Group::kWidth;
   }
 }
 
@@ -2663,8 +2770,12 @@ class raw_hash_set_base {
     AssertNotDebugCapacity();
     return common().empty();
   }
-  size_t bucket_count() const { return common().capacity(); }
+  size_t bucket_count() const {
+    AssertNotDebugCapacity();
+    return common().capacity();
+  }
   float load_factor() const {
+    AssertNotDebugCapacity();
     const size_t cap = common().capacity();
     return cap ? static_cast<float>(common().size()) / static_cast<float>(cap)
                : 0.0f;
@@ -2830,13 +2941,13 @@ class raw_hash_set_base {
   template <class Hash, class SlotKey>
   struct HashParams {
     static constexpr bool kIsAbsl = IsAbslHash<Hash, SlotKey>();
-    // For non-default hashers the seed is xor'ed with the hash value rather
-    // than being used as a seed for the hash function. Because we require
-    // random iteration order for small tables, the seed must have entropy in
-    // its low bits. For default absl::Hash, the pre-shifted `data_ & kSeedMask`
-    // value can be passed directly without a right shift.
-    static constexpr size_t kSeedShift =
-        kIsAbsl ? 0 : HashtableInlineData::kSeedShift;
+    // `PerTableSeed::seed()` is already shifted into the top `kSeedBitCount`
+    // bits of H1 (above H2), and is XORed into the hash output for both
+    // `absl::Hash` (invoked with seed 0) and custom hashers.
+    static_assert(sizeof(size_t) * 8 - HashtableInlineData::kSeedBitCount >= 7,
+                  "Seed bits must not overlap H2");
+    // TODO(b/187512498): clean up kSeedShift.
+    static constexpr size_t kSeedShift = 0;
     // When `kIsAbsl` is true, `Hash` hashes `SlotKey` identically to
     // `absl::Hash<SlotKey>` (see `GetTypeErasedApplyToSlotFn`), but may convert
     // other lookup keys first (e.g. `const char*` for `StringHash`).
@@ -2853,8 +2964,13 @@ class raw_hash_set_base {
     using Params = HashParams<Hash, SlotKey>;
     const Hash& hash_ref = *reinterpret_cast<const Hash*>(
         reinterpret_cast<const char*>(this) + kHasherOffset);
-    return HashElement<Hash, Params::kIsAbsl, Params::kSeedShift>{
-        hash_ref, common().seed().seed()}(key);
+    // Compute the unseeded hash before loading `common().seed()` so the seed is
+    // not kept live across out-of-line hash calls and shares the `inline_data_`
+    // load with `capacity_impl()`.
+    const size_t unseeded =
+        HashElement<Hash, Params::kIsAbsl, Params::kSeedShift>{hash_ref,
+                                                               0}(key);
+    return unseeded ^ common().seed().seed();
   }
 
   template <class Key, size_t kSlotSize, bool kIsDefaultAlloc, class Hash,
@@ -4897,10 +5013,6 @@ extern template void Destruct</*kSooEnabled=*/false>(CommonFields& c,
 // Extern template for inline function keeps possibility of inlining.
 // When compiler decided to not inline, no symbols will be added to the
 // corresponding translation unit.
-extern template size_t TryFindNewIndexWithoutProbing(size_t hash,
-                                                     size_t old_index,
-                                                     size_t old_capacity,
-                                                     size_t new_capacity);
 extern template void AssertIsFull(const ctrl_t* const& ctrl, const void* slot,
                                   GenerationType generation,
                                   const GenerationType* generation_ptr,
