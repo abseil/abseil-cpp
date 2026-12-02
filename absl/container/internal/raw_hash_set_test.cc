@@ -3945,6 +3945,40 @@ TEST(Table, Equality3) {
   u.insert(std::begin(v2), std::end(v2));
   EXPECT_NE(u, t);
 }
+
+struct KeyWithCustomContainerEq {
+  int id;
+  int payload;
+
+  struct Hash {
+    using is_transparent = void;
+    size_t operator()(const KeyWithCustomContainerEq& k) const {
+      return absl::HashOf(k.id);
+    }
+  };
+  struct Eq {
+    using is_transparent = void;
+    bool operator()(const KeyWithCustomContainerEq& a,
+                    const KeyWithCustomContainerEq& b) const {
+      return a.id == b.id;
+    }
+  };
+  using absl_container_hash = Hash;
+  using absl_container_eq = Eq;
+
+  bool operator==(const KeyWithCustomContainerEq& other) const {
+    return id == other.id && payload == other.payload;
+  }
+};
+
+TEST(Table, EqualityComparesValueWhenUsingAbslContainerEq) {
+  absl::flat_hash_set<KeyWithCustomContainerEq> a = {{1, 10}};
+  absl::flat_hash_set<KeyWithCustomContainerEq> b = {{1, 20}};
+  absl::flat_hash_set<KeyWithCustomContainerEq> c = {{1, 10}};
+  EXPECT_NE(a, b);
+  EXPECT_EQ(a, c);
+}
+
 TEST(Table, NoThrowMoveConstruct) {
   ASSERT_TRUE(
       std::is_nothrow_copy_constructible_v<absl::Hash<absl::string_view>>);

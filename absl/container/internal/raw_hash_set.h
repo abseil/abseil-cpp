@@ -3974,6 +3974,7 @@ class raw_hash_set : public raw_hash_set_base {
       // could ignore some fields that aren't ignored by operator==.
       static constexpr bool kKeyEqIsValueEq =
           std::is_same_v<key_type, value_type> &&
+          !HasAbslContainerEq<key_type>::value &&
           std::is_same_v<key_equal, hash_default_eq<key_type>>;
       if (!kKeyEqIsValueEq && !(unchecked_deref(it) == elem)) return false;
     }
