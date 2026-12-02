@@ -387,6 +387,18 @@ CpuType GetCpuType() {
             return CpuType::kUnknown;
         }
         break;
+      case 0x51:
+        switch (part_number) {
+          case 0x001:
+            return CpuType::kQualcommOryon;
+          case 0x002:
+            return CpuType::kQualcommOryonV3;
+          case 0x003:
+            return CpuType::kQualcommOryonV4;
+          default:
+            return CpuType::kUnknown;
+        }
+        break;
       case 0xc0:
         switch (part_number) {
           case 0xac3:
