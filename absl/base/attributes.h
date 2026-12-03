@@ -424,9 +424,17 @@
 #if ABSL_HAVE_CPP_ATTRIBUTE(gnu::no_sanitize) && defined(__llvm__)
 #if defined(__clang__) && !defined(__apple_build_version__) && \
     __clang_major__ >= 16
-#define ABSL_ATTRIBUTE_NO_SANITIZE_CFI [[gnu::no_sanitize("cfi", "kcfi")]]
+#define ABSL_ATTRIBUTE_NO_SANITIZE_CFI                                  \
+  _Pragma("clang diagnostic push")                                      \
+      _Pragma("clang diagnostic warning \"-Wc++23-lambda-attributes\"") \
+          [[gnu::no_sanitize("cfi", "kcfi")]] /*                     */ \
+          _Pragma("clang diagnostic pop")
 #else
-#define ABSL_ATTRIBUTE_NO_SANITIZE_CFI [[gnu::no_sanitize("cfi")]]
+#define ABSL_ATTRIBUTE_NO_SANITIZE_CFI                                  \
+  _Pragma("clang diagnostic push")                                      \
+      _Pragma("clang diagnostic warning \"-Wc++23-lambda-attributes\"") \
+          [[gnu::no_sanitize("cfi")]] /*                             */ \
+          _Pragma("clang diagnostic pop")
 #endif
 #elif ABSL_HAVE_ATTRIBUTE(no_sanitize) && defined(__llvm__)
 #if defined(__clang__) && !defined(__apple_build_version__) && \
