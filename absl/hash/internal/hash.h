@@ -1005,6 +1005,22 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t CombineRawImpl(uint64_t state,
 }
 #endif  // ABSL_HASH_INTERNAL_HAS_CRC32
 
+// Non-linear raw combiner used by StandaloneMixingHashState so standalone
+// hashing is independent of the CRC32 table hash and resists multi-level
+// sharding, salt-first, and XOR correlations.
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t CombineRawStandaloneImpl(
+    uint64_t state, uint64_t value) {
+#ifdef ABSL_HASH_INTERNAL_HAS_CRC32
+  // Shifting the 32-bit CRC by 3 folds into a single LEA on x86-64 and a
+  // single shifted add on ARM64 while keeping the multiplier odd and non-zero
+  // for every input value.
+  const uint64_t c = ABSL_HASH_INTERNAL_CRC32_U64(0, value);
+  return Mix(state ^ value, kMul + 8 * c);
+#else
+  return Mix(state ^ Mix(value, kMul), kMul);
+#endif
+}
+
 // Slow dispatch path for calls to CombineContiguousImpl with a size argument
 // larger than inlined size. Has the same effect as calling
 // CombineContiguousImpl() repeatedly with the chunk stride size.
@@ -1266,47 +1282,105 @@ template <typename T>
 struct is_hashable
     : std::bool_constant<HashSelect::IsHashable<absl::remove_cvref_t<T>>()> {};
 
-class ABSL_DLL MixingHashState : public HashStateBase<MixingHashState> {
+template <typename Derived, bool kStandalone>
+class MixingHashStateBase : public HashStateBase<Derived> {
  public:
-  // Move only
-  MixingHashState(MixingHashState&&) = default;
-  MixingHashState& operator=(MixingHashState&&) = default;
-
   // Fundamental base case for hash recursion: mixes the given range of bytes
   // into the hash state.
-  static MixingHashState combine_contiguous(MixingHashState hash_state,
-                                            const unsigned char* first,
-                                            size_t size) {
-    return MixingHashState(
-        CombineContiguousImpl(hash_state.state_, first, size));
+  static Derived combine_contiguous(Derived hash_state,
+                                    const unsigned char* first, size_t size) {
+    return Derived(CombineContiguousImpl(hash_state.state_, first, size));
   }
-  using MixingHashState::HashStateBase::combine_contiguous;
+  using MixingHashStateBase::HashStateBase::combine_contiguous;
+
+ protected:
+  friend class HashStateBase<Derived>;
+  friend struct HashSelect;
+  // Allow the HashState type-erasure implementation to invoke
+  // RunCombineUnordered() directly.
+  friend class absl::HashState;
+  friend struct CombineRaw;
+
+  ABSL_ATTRIBUTE_ALWAYS_INLINE static uint64_t CombineRawState(uint64_t state,
+                                                               uint64_t value) {
+    if constexpr (kStandalone) {
+      return CombineRawStandaloneImpl(state, value);
+    } else {
+      return CombineRawImpl(state, value);
+    }
+  }
+
+  // Combines a raw value from e.g. integrals/floats/pointers/etc. This allows
+  // us to be consistent with IntegralFastPath when combining raw types, but
+  // optimize Read1To3 and Read4To8 differently for the string case.
+  static Derived combine_raw(Derived hash_state, uint64_t value) {
+    return Derived(CombineRawState(hash_state.state_, value));
+  }
+
+  static Derived combine_weakly_mixed_integer(Derived hash_state,
+                                              WeaklyMixedInteger value) {
+    if constexpr (kStandalone) {
+      return Derived(
+          CombineRawStandaloneImpl(hash_state.state_, 0x57 + value.value));
+    } else {
+      // Some transformation for the value is needed to make an empty
+      // string/container change the mixing hash state.
+      // We use constant smaller than 8 bits to make compiler use
+      // `add` with an immediate operand with 1 byte value.
+      return Derived{hash_state.state_ + (0x57 + value.value)};
+    }
+  }
 
   template <typename T>
-  static size_t hash(const T& value) {
-    return hash_with_seed(value, Seed());
-  }
-
-  template <typename T>
-  static size_t hash_with_seed(const T& value, size_t seed) {
+  static size_t HashWithSeedImpl(const T& value, size_t seed) {
     // For performance reasons in non-opt mode, specialize this for integral
     // uniquely-represented types (which excludes bool) that fit in 64 bits.
     if constexpr (std::is_integral_v<T> && is_uniquely_represented<T>::value &&
                   FitsIn64BitsPowerOf2<T>::value) {
       return static_cast<size_t>(
-          CombineRawImpl(seed, static_cast<std::make_unsigned_t<T>>(value)));
+          CombineRawState(seed, static_cast<std::make_unsigned_t<T>>(value)));
     } else {
-      return static_cast<size_t>(combine(MixingHashState{seed}, value).state_);
+      return static_cast<size_t>(Derived::combine(Derived{seed}, value).state_);
     }
   }
 
+  template <typename CombinerT>
+  static Derived RunCombineUnordered(Derived state, CombinerT combiner) {
+    uint64_t unordered_state = 0;
+    combiner(Derived{}, [&](Derived& inner_state) {
+      // Add the hash state of the element to the running total, but mix the
+      // carry bit back into the low bit.  This in intended to avoid losing
+      // entropy to overflow, especially when unordered_multisets contain
+      // multiple copies of the same value.
+      auto element_state = inner_state.state_;
+      unordered_state += element_state;
+      if (unordered_state < element_state) {
+        ++unordered_state;
+      }
+      inner_state = Derived{};
+    });
+    return Derived::combine(std::move(state), unordered_state);
+  }
+};
+
+class ABSL_DLL MixingHashState
+    : public MixingHashStateBase<MixingHashState, /*kStandalone=*/false> {
+ public:
+  // Move only
+  MixingHashState(MixingHashState&&) = default;
+  MixingHashState& operator=(MixingHashState&&) = default;
+
+  template <typename T>
+  static size_t hash(const T& value);
+
+  template <typename T>
+  static size_t hash_with_seed(const T& value, size_t seed) {
+    return HashWithSeedImpl(value, seed);
+  }
+
  private:
-  friend class MixingHashState::HashStateBase;
-  friend struct HashSelect;
-  // Allow the HashState type-erasure implementation to invoke
-  // RunCombinedUnordered() directly.
-  friend class absl::HashState;
-  friend struct CombineRaw;
+  friend class MixingHashStateBase<MixingHashState, false>;
+  friend class StandaloneMixingHashState;
 
   // For use in Seed().
   static const void* const kSeed;
@@ -1322,42 +1396,6 @@ class ABSL_DLL MixingHashState : public HashStateBase<MixingHashState> {
   MixingHashState(const MixingHashState&) = default;
 
   explicit MixingHashState(uint64_t state) : state_(state) {}
-
-  // Combines a raw value from e.g. integrals/floats/pointers/etc. This allows
-  // us to be consistent with IntegralFastPath when combining raw types, but
-  // optimize Read1To3 and Read4To8 differently for the string case.
-  static MixingHashState combine_raw(MixingHashState hash_state,
-                                     uint64_t value) {
-    return MixingHashState(CombineRawImpl(hash_state.state_, value));
-  }
-
-  static MixingHashState combine_weakly_mixed_integer(
-      MixingHashState hash_state, WeaklyMixedInteger value) {
-    // Some transformation for the value is needed to make an empty
-    // string/container change the mixing hash state.
-    // We use constant smaller than 8 bits to make compiler use
-    // `add` with an immediate operand with 1 byte value.
-    return MixingHashState{hash_state.state_ + (0x57 + value.value)};
-  }
-
-  template <typename CombinerT>
-  static MixingHashState RunCombineUnordered(MixingHashState state,
-                                             CombinerT combiner) {
-    uint64_t unordered_state = 0;
-    combiner(MixingHashState{}, [&](MixingHashState& inner_state) {
-      // Add the hash state of the element to the running total, but mix the
-      // carry bit back into the low bit.  This in intended to avoid losing
-      // entropy to overflow, especially when unordered_multisets contain
-      // multiple copies of the same value.
-      auto element_state = inner_state.state_;
-      unordered_state += element_state;
-      if (unordered_state < element_state) {
-        ++unordered_state;
-      }
-      inner_state = MixingHashState{};
-    });
-    return MixingHashState::combine(std::move(state), unordered_state);
-  }
 
   // A non-deterministic seed.
   //
@@ -1379,6 +1417,37 @@ class ABSL_DLL MixingHashState : public HashStateBase<MixingHashState> {
 
   uint64_t state_;
 };
+
+// Hash state used by standalone absl::Hash and absl::HashOf calls outside
+// SwissTable. Leaves MixingHashState::hash_with_seed untouched for table
+// lookups while giving standalone hashing non-linear per-step mixing and
+// independence from table hashes.
+class StandaloneMixingHashState
+    : public MixingHashStateBase<StandaloneMixingHashState,
+                                 /*kStandalone=*/true> {
+ public:
+  StandaloneMixingHashState(StandaloneMixingHashState&&) = default;
+  StandaloneMixingHashState& operator=(StandaloneMixingHashState&&) = default;
+
+  template <typename T>
+  static size_t hash(const T& value) {
+    return HashWithSeedImpl(value, MixingHashState::Seed());
+  }
+
+ private:
+  friend class MixingHashStateBase<StandaloneMixingHashState, true>;
+
+  StandaloneMixingHashState() : state_(MixingHashState::Seed()) {}
+  StandaloneMixingHashState(const StandaloneMixingHashState&) = default;
+  explicit StandaloneMixingHashState(uint64_t state) : state_(state) {}
+
+  uint64_t state_;
+};
+
+template <typename T>
+inline size_t MixingHashState::hash(const T& value) {
+  return StandaloneMixingHashState::hash(value);
+}
 
 struct AggregateBarrier {};
 
