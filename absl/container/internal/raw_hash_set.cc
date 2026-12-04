@@ -89,7 +89,9 @@ inline size_t RandomSeed() {
   static std::atomic<size_t> counter(0);
   size_t value = counter.fetch_add(kIncrement, std::memory_order_relaxed);
 #endif  // ABSL_HAVE_THREAD_LOCAL
-  return value ^ static_cast<size_t>(reinterpret_cast<uintptr_t>(&counter));
+  // Shift right by 12 so the low bits include page-level ASLR entropy.
+  return value ^
+         static_cast<size_t>(reinterpret_cast<uintptr_t>(&counter) >> 12);
 }
 
 bool ShouldRehashForBugDetection(size_t capacity) {
