@@ -15,13 +15,63 @@
 #include "absl/strings/match.h"
 
 #include <cstddef>
+#include <random>
 #include <string>
+#include <utility>
 
 #include "gtest/gtest.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/string_view.h"
 
 namespace {
+
+struct PeriodicDiffTier {
+  size_t min_m;
+  size_t max_m;
+  size_t max_period;
+  size_t min_n;
+  size_t max_n;
+};
+
+std::string MakePeriodicString(std::mt19937& rng, size_t len, size_t period,
+                               size_t alphabet_size) {
+  std::string motif(period, 'a');
+  for (size_t i = 0; i < period; ++i) {
+    motif[i] = static_cast<char>('a' + (rng() % alphabet_size));
+  }
+  std::string out;
+  out.reserve(len);
+  while (out.size() < len) {
+    const size_t chunk =
+        (len - out.size() < period) ? (len - out.size()) : period;
+    out.append(motif, 0, chunk);
+  }
+  return out;
+}
+
+struct BrokenDcabCase {
+  std::string haystack;
+  std::string needle;
+};
+
+// Builds a long periodic needle (`M >> 255`) and an adversarial haystack whose
+// first block escalates to Two-Way and whose subsequent blocks match Two-Way's
+// full right half before failing the left half (`memory = 65532`) and hitting
+// 'z' (`skip = max(255, 65532)`).
+BrokenDcabCase BuildBrokenDcabCase() {
+  std::string dcab_needle;
+  dcab_needle.reserve(65536);
+  for (int i = 0; i < 16384; ++i) {
+    dcab_needle.append("dcab");
+  }
+  const std::string broken_dcab = "ddab" + dcab_needle.substr(4) + "zzzz";
+  std::string dcab_haystack;
+  dcab_haystack.reserve(broken_dcab.size() * 8 + dcab_needle.size());
+  for (int i = 0; i < 8; ++i) {
+    dcab_haystack.append(broken_dcab);
+  }
+  return {std::move(dcab_haystack), std::move(dcab_needle)};
+}
 
 TEST(MatchTest, StartsWith) {
   const std::string s1("123\0abc", 7);
@@ -174,20 +224,120 @@ TEST(MatchTest, ContainsCharIgnoreCase) {
 }
 
 TEST(MatchTest, ContainsIgnoreCaseLinearScaling) {
-  // Adversarial case where naive shift-by-one substring scan exhibits
-  // quadratic O(N * M) time: haystack = 'a' * N, needle = 'a' * (M - 1) + 'b'.
-  //
-  // Boyer-Moore-Horspool inspects the last byte first, immediately detecting
-  // the mismatch ('a' != 'b') at each window offset and shifting by 1,
-  // completing in linear O(N) time.
-  const std::string haystack(1 << 17, 'a');  // 128 KiB
-  std::string needle(1 << 16, 'a');          // 64 KiB
+  // Adversarial patterns where naive scan or pure Horspool search exhibits
+  // quadratic O(N * M) time.
+  const std::string haystack(1 << 18, 'a');  // 256 KiB
+  std::string needle(1 << 17, 'a');          // 128 KiB
   needle.push_back('b');
-
   EXPECT_FALSE(absl::StrContainsIgnoreCase(haystack, needle));
 
-  std::string matching_needle(1 << 16, 'A');
+  std::string matching_needle(1 << 17, 'A');
   EXPECT_TRUE(absl::StrContainsIgnoreCase(haystack, matching_needle));
+
+  // Mismatch buried in the middle (both ends 'a'): 'a'*64K + 'b' + 'a'*64K.
+  std::string interior_mismatch =
+      std::string(1 << 16, 'a') + "b" + std::string(1 << 16, 'a');
+  EXPECT_FALSE(absl::StrContainsIgnoreCase(haystack, interior_mismatch));
+
+  // Verify small `n - m` (< 256) with large `m` still runs in linear time.
+  const std::string tight_haystack((1 << 17) + 200, 'a');
+  EXPECT_FALSE(absl::StrContainsIgnoreCase(tight_haystack, interior_mismatch));
+
+  // All-identical-char needle in periodic mismatch haystack.
+  std::string periodic_haystack;
+  periodic_haystack.reserve(1 << 18);
+  const std::string block = std::string(4095, 'a') + "b";
+  for (int i = 0; i < 64; ++i) {
+    periodic_haystack.append(block);
+  }
+  const std::string all_a_needle(4096, 'a');
+  EXPECT_FALSE(absl::StrContainsIgnoreCase(periodic_haystack, all_a_needle));
+  periodic_haystack.append(all_a_needle);
+  EXPECT_TRUE(absl::StrContainsIgnoreCase(periodic_haystack, all_a_needle));
+
+  // Period-2 Two-Way adversarial case: ("aB")^k + "cC" + ("Ab")^k in
+  // ("ab")^(N/2), where BMH alone would be O(N * M).
+  constexpr size_t kAbSize = 1 << 19;  // 512 KiB
+  std::string ab_haystack;
+  ab_haystack.reserve(kAbSize);
+  while (ab_haystack.size() < kAbSize) {
+    ab_haystack.append("ab");
+  }
+  std::string ab_mixed_needle;
+  ab_mixed_needle.reserve(kAbSize / 2 + 2);
+  for (size_t i = 0; i < kAbSize / 8; ++i) {
+    ab_mixed_needle.append("aB");
+  }
+  ab_mixed_needle.append("cC");
+  for (size_t i = 0; i < kAbSize / 8; ++i) {
+    ab_mixed_needle.append("Ab");
+  }
+  EXPECT_FALSE(absl::StrContainsIgnoreCase(ab_haystack, ab_mixed_needle));
+
+  std::string ab_with_match = ab_haystack;
+  ab_with_match.replace(kAbSize / 4, ab_mixed_needle.size(),
+                        absl::AsciiStrToLower(ab_mixed_needle));
+  EXPECT_TRUE(absl::StrContainsIgnoreCase(ab_with_match, ab_mixed_needle));
+
+  // Long periodic needle (M >> 255) interrupted by non-needle bytes after
+  // Two-Way `memory` is populated.
+  BrokenDcabCase dcab = BuildBrokenDcabCase();
+  EXPECT_FALSE(absl::StrContainsIgnoreCase(dcab.haystack, dcab.needle));
+  dcab.haystack.append(dcab.needle);
+  EXPECT_TRUE(absl::StrContainsIgnoreCase(dcab.haystack, dcab.needle));
+}
+
+TEST(MatchTest, ContainsIgnoreCaseRandomPeriodicDifferential) {
+  std::mt19937 rng(0x5EED1234u);
+  const auto randomize_case = [&](absl::string_view s) {
+    std::string out(s);
+    for (char& ch : out) {
+      if ((rng() & 1u) != 0) {
+        ch = absl::ascii_toupper(static_cast<unsigned char>(ch));
+      }
+    }
+    return out;
+  };
+
+  const PeriodicDiffTier tiers[] = {
+      {1, 16, 12, 0, 400},
+      {17, 300, 200, 200, 1600},
+      {256, 900, 600, 300, 3000},
+  };
+
+  for (const PeriodicDiffTier& tier : tiers) {
+    for (int iter = 0; iter < 150; ++iter) {
+      const size_t alphabet = 2 + (rng() % 3);  // 2..4 chars
+      const size_t m = tier.min_m + (rng() % (tier.max_m - tier.min_m + 1));
+      const size_t max_p = m < tier.max_period ? m : tier.max_period;
+      const size_t period = 1 + (rng() % max_p);
+      std::string needle = MakePeriodicString(rng, m, period, alphabet);
+      if ((rng() % 3) != 0) {
+        const size_t mut_idx = rng() % m;
+        needle[mut_idx] = static_cast<char>('a' + (rng() % (alphabet + 1)));
+      }
+
+      const size_t n = tier.min_n + (rng() % (tier.max_n - tier.min_n + 1));
+      std::string haystack = MakePeriodicString(rng, n, period, alphabet);
+      const size_t mutations = rng() % 6;
+      for (size_t k = 0; k < mutations && !haystack.empty(); ++k) {
+        haystack[rng() % n] = static_cast<char>('a' + (rng() % (alphabet + 1)));
+      }
+      if (n >= m && (rng() % 2) == 0) {
+        const size_t inject_pos = rng() % (n - m + 1);
+        haystack.replace(inject_pos, m, needle);
+      }
+
+      // Use string_view::find() rather than absl::StrContains() so the oracle
+      // remains independent of StrContainsIgnoreCase's search engine.
+      const bool expected =
+          // NOLINTNEXTLINE(abseil-string-find-str-contains)
+          absl::string_view(haystack).find(needle) != absl::string_view::npos;
+      const std::string h_mixed = randomize_case(haystack);
+      const std::string n_mixed = randomize_case(needle);
+      EXPECT_EQ(absl::StrContainsIgnoreCase(h_mixed, n_mixed), expected);
+    }
+  }
 }
 
 std::string MakeBMHNeedle(size_t m) {
