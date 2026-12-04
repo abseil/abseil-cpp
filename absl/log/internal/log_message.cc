@@ -37,7 +37,6 @@
 #include "absl/base/internal/sysinfo.h"
 #include "absl/base/log_severity.h"
 #include "absl/base/nullability.h"
-#include "absl/container/inlined_vector.h"
 #include "absl/debugging/internal/examine_stack.h"
 #include "absl/log/globals.h"
 #include "absl/log/internal/append_truncated.h"
@@ -148,60 +147,13 @@ void WriteToStream(const char* data, void* os) {
 }
 }  // namespace
 
-struct LogMessage::LogMessageData final {
-  LogMessageData(absl::string_view file, int line, absl::LogSeverity severity,
-                 absl::Time timestamp, int saved_errno_in);
-  LogMessageData(const LogMessageData&) = delete;
-  LogMessageData& operator=(const LogMessageData&) = delete;
-
-  // `LogEntry` sent to `LogSink`s; contains metadata.
-  absl::LogEntry entry;
-
-  int saved_errno;
-
-  // true => this was first fatal msg
-  bool first_fatal;
-  // true => all failures should be quiet
-  bool fail_quietly;
-  // true => PLOG was requested
-  bool is_perror;
-
-  // Extra `LogSink`s to log to, in addition to `global_sinks`.
-  absl::InlinedVector<absl::LogSink* absl_nonnull, 16> extra_sinks;
-  // If true, log to `extra_sinks` but not to `global_sinks` or hardcoded
-  // non-sink targets (e.g. stderr, log files).
-  bool extra_sinks_only;
-
-  std::ostream manipulated;  // ostream with IO manipulators applied
-
-  // A `logging.proto.Event` proto message is built into `encoded_buf`.
-  std::array<char, kLogMessageBufferSize> encoded_buf;
-  // `encoded_remaining()` is the suffix of `encoded_buf` that has not been
-  // filled yet.  If a datum to be encoded does not fit into
-  // `encoded_remaining()` and cannot be truncated to fit, the size of
-  // `encoded_remaining()` will be zeroed to prevent encoding of any further
-  // data.  Note that in this case its `data()` pointer will not point past the
-  // end of `encoded_buf`.
-  // The first use of `encoded_remaining()` is our chance to record metadata
-  // after any modifications (e.g. by `AtLocation()`) but before any data have
-  // been recorded.  We want to record metadata before data so that data are
-  // preferentially truncated if we run out of buffer.
-  absl::Span<char>& encoded_remaining() {
-    if (encoded_remaining_actual_do_not_use_directly.data() == nullptr) {
-      encoded_remaining_actual_do_not_use_directly =
-          absl::MakeSpan(encoded_buf);
-      InitializeEncodingAndFormat();
-    }
-    return encoded_remaining_actual_do_not_use_directly;
+absl::Span<char>& LogMessage::LogMessageData::encoded_remaining() {
+  if (encoded_remaining_actual_do_not_use_directly.data() == nullptr) {
+    encoded_remaining_actual_do_not_use_directly = absl::MakeSpan(encoded_buf);
+    InitializeEncodingAndFormat();
   }
-  absl::Span<char> encoded_remaining_actual_do_not_use_directly;
-
-  // A formatted string message is built in `string_buf`.
-  std::array<char, kLogMessageBufferSize> string_buf;
-
-  void InitializeEncodingAndFormat();
-  void FinalizeEncodingAndFormat();
-};
+  return encoded_remaining_actual_do_not_use_directly;
+}
 
 LogMessage::LogMessageData::LogMessageData(absl::string_view file, int line,
                                            absl::LogSeverity severity,
@@ -307,7 +259,6 @@ LogMessage::LogMessage(const char* absl_nonnull file, int line, WarningTag)
 LogMessage::LogMessage(const char* absl_nonnull file, int line, ErrorTag)
     : LogMessage(file, line, absl::LogSeverity::kError) {}
 
-// This cannot go in the header since LogMessageData is defined in this file.
 LogMessage::~LogMessage() {
   const int saved_errno = data_->saved_errno;
   data_.reset();

@@ -29,6 +29,7 @@
 
 #include <wchar.h>
 
+#include <array>
 #include <cstddef>
 #include <ios>
 #include <memory>
@@ -37,6 +38,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 #include "absl/base/attributes.h"
 #include "absl/base/config.h"
@@ -303,7 +305,54 @@ class LogMessage {
   void SetFailQuietly();
 
  private:
-  struct LogMessageData;  // Opaque type containing message state
+  struct LogMessageData final {
+    LogMessageData(absl::string_view file, int line, absl::LogSeverity severity,
+                   absl::Time timestamp, int saved_errno_in);
+    LogMessageData(const LogMessageData&) = delete;
+    LogMessageData& operator=(const LogMessageData&) = delete;
+
+    // `encoded_remaining()` is the suffix of `encoded_buf` that has not been
+    // filled yet.  If a datum to be encoded does not fit into
+    // `encoded_remaining()` and cannot be truncated to fit, the size of
+    // `encoded_remaining()` will be zeroed to prevent encoding of any further
+    // data.  Note that in this case its `data()` pointer will not point past
+    // the end of `encoded_buf`.
+    // The first use of `encoded_remaining()` is our chance to record metadata
+    // after any modifications (e.g. by `AtLocation()`) but before any data have
+    // been recorded.  We want to record metadata before data so that data are
+    // preferentially truncated if we run out of buffer.
+    absl::Span<char>& encoded_remaining();
+
+    void InitializeEncodingAndFormat();
+    void FinalizeEncodingAndFormat();
+
+    // `LogEntry` sent to `LogSink`s; contains metadata.
+    absl::LogEntry entry;
+
+    int saved_errno;
+
+    // true => this was first fatal msg
+    bool first_fatal;
+    // true => all failures should be quiet
+    bool fail_quietly;
+    // true => PLOG was requested
+    bool is_perror;
+
+    // Extra `LogSink`s to log to, in addition to `global_sinks`.
+    std::vector<absl::LogSink* absl_nonnull> extra_sinks;
+    // If true, log to `extra_sinks` but not to `global_sinks` or hardcoded
+    // non-sink targets (e.g. stderr, log files).
+    bool extra_sinks_only;
+
+    std::ostream manipulated;  // ostream with IO manipulators applied
+
+    // A `logging.proto.Event` proto message is built into `encoded_buf`.
+    std::array<char, kLogMessageBufferSize> encoded_buf;
+    absl::Span<char> encoded_remaining_actual_do_not_use_directly;
+
+    // A formatted string message is built in `string_buf`.
+    std::array<char, kLogMessageBufferSize> string_buf;
+  };
   friend class AsLiteralImpl;
   friend class StringifySink;
   template <StructuredStringType str_type>

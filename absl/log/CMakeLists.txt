@@ -197,7 +197,6 @@ absl_cc_library(
     absl::config
     absl::core_headers
     absl::examine_stack
-    absl::inlined_vector
     absl::log_entry
     absl::log_globals
     absl::log_internal_append_truncated
