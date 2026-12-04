@@ -17,7 +17,9 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 
 #include "absl/base/attributes.h"
 #include "absl/base/config.h"
@@ -47,16 +49,57 @@
 #define ABSL_AES_INTERNAL_HAVE_ARM_SIMD
 #endif  // ABSL_INTERNAL_HAVE_ARM_NEON
 
+#ifdef ABSL_HASH_INTERNAL_DISABLE_LOOP_UNROLL
+#error ABSL_HASH_INTERNAL_DISABLE_LOOP_UNROLL cannot be directly set
+#elif defined(__clang__)
+#define ABSL_HASH_INTERNAL_DISABLE_LOOP_UNROLL \
+  _Pragma("clang loop unroll(disable)")
+#else
+#define ABSL_HASH_INTERNAL_DISABLE_LOOP_UNROLL
+#endif
+
 namespace absl {
 ABSL_NAMESPACE_BEGIN
 namespace hash_internal {
 
 namespace {
 
+// Software prefetch lookahead distance.
+constexpr size_t kPrefetchBytes = 5 * ABSL_CACHELINE_SIZE;
+static_assert(kPrefetchBytes >= 128 && kPrefetchBytes < PiecewiseChunkSize(),
+              "kPrefetchBytes must lie in [128, PiecewiseChunkSize())");
+
 #ifdef ABSL_HAVE_INTRINSIC_INT128
 
 void PrefetchFutureDataToLocalCache(const uint8_t* ptr) {
-  PrefetchToLocalCache(ptr + 5 * ABSL_CACHELINE_SIZE);
+  PrefetchToLocalCache(ptr + kPrefetchBytes);
+}
+
+template <bool kPrefetch, typename State>
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline std::pair<const uint8_t*, size_t>
+Hash64ByteBlocks(const uint8_t* ptr, size_t len, State& state) {
+  assert(len > 64);
+  if constexpr (kPrefetch) {
+    assert(len > kPrefetchBytes);
+    // Stop prefetching once remaining bytes fit within the prefetch distance
+    // so we never read past the end of the buffer.
+    ABSL_HASH_INTERNAL_DISABLE_LOOP_UNROLL
+    do {
+      PrefetchFutureDataToLocalCache(ptr);
+      state.Mix64Bytes(ptr);
+      ptr += 64;
+      len -= 64;
+    } while (len > kPrefetchBytes);
+  }
+  // Already 64B/iter and >1 iteration (>128B, ~2.2% in fleetbench) is rare,
+  // so avoid extra unroll bloat (and GPR spills under preserve_most).
+  ABSL_HASH_INTERNAL_DISABLE_LOOP_UNROLL
+  do {
+    state.Mix64Bytes(ptr);
+    ptr += 64;
+    len -= 64;
+  } while (len > 64);
+  return {ptr, len};
 }
 
 #if defined(ABSL_AES_INTERNAL_HAVE_X86_SIMD) || \
@@ -235,6 +278,19 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLen33To64(
   return Mix4x16Vectors(state0, state1, state2, state3);
 }
 
+struct AesState64Bytes {
+  Vector128 s0;
+  Vector128 s1;
+  Vector128 s2;
+  Vector128 s3;
+
+  ABSL_ATTRIBUTE_ALWAYS_INLINE void Mix64Bytes(const uint8_t* p) {
+    MixAB(p, s0, s1);
+    MixCD(p + 32, s2, s3);
+  }
+};
+
+template <bool kPrefetch>
 ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64(
     uint64_t seed, const unsigned char* ptr, size_t len) {
   assert(len > 64);
@@ -243,34 +299,20 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64(
   // If we have more than 64 bytes, we're going to handle chunks of 64
   // bytes at a time. We're going to build up four separate hash states
   // which we will then hash together. This avoids short dependency chains.
-  Vector128 state0 = Set128(seed, len);
-  Vector128 state1 = state0;
-  Vector128 state2 = state1;
-  Vector128 state3 = state2;
+  const Vector128 init = Set128(seed, len);
+  AesState64Bytes state{init, init, init, init};
 
-  // Already 64B/iter and >1 iteration (>128B, ~2.2% in fleetbench) is rare,
-  // so avoid extra unroll bloat (and GPR spills under preserve_most).
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#endif
-  do {
-    PrefetchFutureDataToLocalCache(ptr);
-    MixAB(ptr, state0, state1);
-    MixCD(ptr + 32, state2, state3);
-
-    ptr += 64;
-    len -= 64;
-  } while (len > 64);
+  std::tie(ptr, len) = Hash64ByteBlocks<kPrefetch>(ptr, len, state);
 
   // We now have a data `ptr` with at most 64 bytes.
   if (len > 32) {
-    MixAB(ptr, state0, state1);
+    MixAB(ptr, state.s0, state.s1);
   }
-  MixCD(last_32_ptr, state2, state3);
+  MixCD(last_32_ptr, state.s2, state.s3);
 
-  return Mix4x16Vectors(state0, state1, state2, state3);
+  return Mix4x16Vectors(state.s0, state.s1, state.s2, state.s3);
 }
-#else
+#else  // !(ABSL_AES_INTERNAL_HAVE_X86_SIMD || ABSL_AES_INTERNAL_HAVE_ARM_SIMD)
 uint64_t Mix32Bytes(const uint8_t* ptr, uint64_t current_state) {
   uint64_t a = absl::base_internal::UnalignedLoad64(ptr);
   uint64_t b = absl::base_internal::UnalignedLoad64(ptr + 8);
@@ -291,47 +333,44 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLen33To64(
   return Mix32Bytes(last_32_ptr, Mix32Bytes(ptr, current_state));
 }
 
+struct ScalarState64Bytes {
+  uint64_t s0;
+  uint64_t s1;
+  uint64_t s2;
+  uint64_t s3;
+
+  ABSL_ATTRIBUTE_ALWAYS_INLINE void Mix64Bytes(const uint8_t* p) {
+    uint64_t a = absl::base_internal::UnalignedLoad64(p);
+    uint64_t b = absl::base_internal::UnalignedLoad64(p + 8);
+    uint64_t c = absl::base_internal::UnalignedLoad64(p + 16);
+    uint64_t d = absl::base_internal::UnalignedLoad64(p + 24);
+    uint64_t e = absl::base_internal::UnalignedLoad64(p + 32);
+    uint64_t f = absl::base_internal::UnalignedLoad64(p + 40);
+    uint64_t g = absl::base_internal::UnalignedLoad64(p + 48);
+    uint64_t h = absl::base_internal::UnalignedLoad64(p + 56);
+
+    s0 = Mix(a ^ kStaticRandomData[1], b ^ s0);
+    s1 = Mix(c ^ kStaticRandomData[2], d ^ s1);
+
+    s2 = Mix(e ^ kStaticRandomData[3], f ^ s2);
+    s3 = Mix(g ^ kStaticRandomData[4], h ^ s3);
+  }
+};
+
+template <bool kPrefetch>
 ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64(
     uint64_t seed, const unsigned char* ptr, size_t len) {
   assert(len > 64);
-  uint64_t current_state = seed ^ kStaticRandomData[0] ^ len;
   const uint8_t* last_32_ptr = ptr + len - 32;
   // If we have more than 64 bytes, we're going to handle chunks of 64
   // bytes at a time. We're going to build up four separate hash states
   // which we will then hash together. This avoids short dependency chains.
-  uint64_t duplicated_state0 = current_state;
-  uint64_t duplicated_state1 = current_state;
-  uint64_t duplicated_state2 = current_state;
+  const uint64_t init = seed ^ kStaticRandomData[0] ^ len;
+  ScalarState64Bytes state{init, init, init, init};
 
-  // Already 64B/iter and >1 iteration (>128B, ~2.2% in fleetbench) is rare,
-  // so avoid extra unroll bloat (and GPR spills under preserve_most).
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#endif
-  do {
-    PrefetchFutureDataToLocalCache(ptr);
+  std::tie(ptr, len) = Hash64ByteBlocks<kPrefetch>(ptr, len, state);
 
-    uint64_t a = absl::base_internal::UnalignedLoad64(ptr);
-    uint64_t b = absl::base_internal::UnalignedLoad64(ptr + 8);
-    uint64_t c = absl::base_internal::UnalignedLoad64(ptr + 16);
-    uint64_t d = absl::base_internal::UnalignedLoad64(ptr + 24);
-    uint64_t e = absl::base_internal::UnalignedLoad64(ptr + 32);
-    uint64_t f = absl::base_internal::UnalignedLoad64(ptr + 40);
-    uint64_t g = absl::base_internal::UnalignedLoad64(ptr + 48);
-    uint64_t h = absl::base_internal::UnalignedLoad64(ptr + 56);
-
-    current_state = Mix(a ^ kStaticRandomData[1], b ^ current_state);
-    duplicated_state0 = Mix(c ^ kStaticRandomData[2], d ^ duplicated_state0);
-
-    duplicated_state1 = Mix(e ^ kStaticRandomData[3], f ^ duplicated_state1);
-    duplicated_state2 = Mix(g ^ kStaticRandomData[4], h ^ duplicated_state2);
-
-    ptr += 64;
-    len -= 64;
-  } while (len > 64);
-
-  current_state = (current_state ^ duplicated_state0) ^
-                  (duplicated_state1 + duplicated_state2);
+  uint64_t current_state = (state.s0 ^ state.s1) ^ (state.s2 + state.s3);
   // We now have a data `ptr` with at most 64 bytes and the current state
   // of the hashing state machine stored in current_state.
   if (len > 32) {
@@ -353,6 +392,7 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLen33To64(
                                            len, seed);
 }
 
+template <bool kPrefetch>
 ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64(
     uint64_t seed, const unsigned char* ptr, size_t len) {
   return hash_internal::CityHash64WithSeed(reinterpret_cast<const char*>(ptr),
@@ -373,7 +413,7 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t HashBlock(
         hash_internal::CityHash32(reinterpret_cast<const char*>(data), len));
   } else {
     static_assert(kSizeofSizeT == 8);
-    return Hash64BitLenGt64(state, data, len);
+    return Hash64BitLenGt64</*kPrefetch=*/true>(state, data, len);
   }
 }
 
@@ -392,15 +432,31 @@ SplitAndCombine(uint64_t state, const unsigned char* first, size_t len) {
   return CombineContiguousImpl<kSizeofSizeT>(state, first, len);
 }
 
+// Hashes inputs larger than the prefetch lookahead distance with bounded
+// software prefetching, delegating multi-chunk inputs to chunked hashing.
+ABSL_INTERNAL_PRESERVE_MOST ABSL_ATTRIBUTE_NOINLINE uint64_t
+CombineLargeContiguousImplOn64BitWithPrefetch(uint64_t state,
+                                              const unsigned char* first,
+                                              size_t len) {
+  assert(len > kPrefetchBytes);
+  if (ABSL_PREDICT_FALSE(len > PiecewiseChunkSize())) {
+    ABSL_INTERNAL_MUSTTAIL return SplitAndCombine<8>(state, first, len);
+  }
+  return HashBlock<8>(state, first, len);
+}
+
+// Skips software prefetching until inputs exceed the prefetch lookahead
+// distance, avoiding out-of-bounds prefetches on medium inputs.
 ABSL_INTERNAL_PRESERVE_MOST ABSL_ATTRIBUTE_NOINLINE uint64_t
 CombineLargeContiguousImplOn64BitLengthGt64(uint64_t state,
                                             const unsigned char* first,
                                             size_t len) {
   assert(len > 64);
-  if (ABSL_PREDICT_FALSE(len > PiecewiseChunkSize())) {
-    ABSL_INTERNAL_MUSTTAIL return SplitAndCombine<8>(state, first, len);
+  if (ABSL_PREDICT_FALSE(len > kPrefetchBytes)) {
+    ABSL_INTERNAL_MUSTTAIL return CombineLargeContiguousImplOn64BitWithPrefetch(
+        state, first, len);
   }
-  return HashBlock<8>(state, first, len);
+  return Hash64BitLenGt64</*kPrefetch=*/false>(state, first, len);
 }
 
 }  // namespace
