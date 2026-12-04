@@ -74,8 +74,10 @@ void ValidateMaxSize([[maybe_unused]] size_t size,
 }
 void ValidateMaxCapacity(size_t capacity, size_t key_size, size_t slot_size) {
   if (capacity <= 1) return;
-  ValidateMaxSize(CapacityToGrowth(PreviousCapacity(capacity)), key_size,
-                  slot_size);
+  ABSL_SWISSTABLE_ASSERT(capacity <=
+                         SizeToCapacity(MaxValidSize(key_size, slot_size)));
+  (void)key_size;
+  (void)slot_size;
 }
 
 // Returns "random" seed.
@@ -102,12 +104,23 @@ bool ShouldRehashForBugDetection(size_t capacity) {
          RehashProbabilityConstant();
 }
 
+// Returns the top bit of H1 (which includes a bit of the per-table seed), used
+// by small tables to choose between two positions for a new element.
+bool H1TopBit(size_t hash) {
+  return (H1(hash) >> (sizeof(size_t) * 8 - 1)) != 0;
+}
+
+size_t HashForKey(const CommonFields& common, EncodedHashKey hasher,
+                  HashForKeyFn get_hash) {
+  return get_hash(hasher, 0) ^ common.seed().seed();
+}
+
 // Returns the offset of the new element after resize from capacity 1 to 3.
 size_t Resize1To3NewOffset(size_t hash) {
   // After resize from capacity 1 to 3, we always have exactly the slot with
   // index 1 occupied, so we need to insert either at index 0 or index 2.
   static_assert(SooSlotIndex() == 1);
-  return hash & 2;
+  return H1TopBit(hash) ? 2 : 0;
 }
 
 // Returns the address of the ith slot in slots where each slot occupies
@@ -205,67 +218,34 @@ std::pair<FindInfo, Group::NonIterableBitMaskType> find_first_non_full_group(
   return {{seq.offset(), seq.index()}, mask};
 }
 
-// Whether a table fits in half a group. A half-group table fits entirely into a
-// probing group, i.e., has a capacity < `Group::kWidth`.
-//
-// In half-group mode we are able to use the whole capacity. The extra control
-// bytes give us at least one "empty" control byte to stop the iteration.
-// This is important to make 1 a valid capacity.
-//
-// In half-group mode only the first `capacity` control bytes after the sentinel
-// are valid. The rest contain dummy ctrl_t::kEmpty values that do not
-// represent a real slot.
-constexpr bool is_half_group(size_t capacity) {
-  return capacity < Group::kWidth - 1;
-}
-
 template <class Fn>
 void IterateOverFullSlotsImpl(const CommonFields& c, size_t slot_size, Fn cb) {
   const size_t cap = c.capacity();
   ABSL_ASSUME(cap > kMaxSmallCapacity);
-  const ctrl_t* ctrl = c.control();
-  void* slot = c.slot_array(cap);
-  if (is_half_group(cap)) {
-    // Mirrored/cloned control bytes in half-group table are also located in the
-    // first group (starting from position 0). We are taking group from position
-    // `capacity` in order to avoid duplicates.
-
-    // Half-group tables capacity fits into portable group, where
-    // GroupPortableImpl::MaskFull is more efficient for the
-    // capacity <= GroupPortableImpl::kWidth.
-    ABSL_SWISSTABLE_ASSERT(cap <= GroupPortableImpl::kWidth &&
-                           "unexpectedly large half-group capacity");
-    static_assert(Group::kWidth >= GroupPortableImpl::kWidth,
-                  "unexpected group width");
-    // Group starts from kSentinel slot, so indices in the mask will
-    // be increased by 1.
-    const auto mask = GroupPortableImpl(ctrl + cap).MaskFull();
-    --ctrl;
-    slot = PrevSlot(slot, slot_size);
-    for (uint32_t i : mask) {
-      cb(ctrl + i, SlotAddress(slot, i, slot_size));
-    }
-    return;
-  }
   size_t remaining = c.size();
+  if (remaining == 0) return;
+  const ctrl_t* ctrl = c.control();
+  [[maybe_unused]] const ctrl_t* const ctrl_end = ctrl + cap;
+  void* slot = c.slot_array(cap);
   [[maybe_unused]] const size_t original_size_for_assert = remaining;
-  while (remaining != 0) {
+  while (true) {
+    ABSL_SWISSTABLE_ASSERT(ctrl < ctrl_end &&
+                           "hash table was modified unexpectedly");
     for (uint32_t i : GroupFullEmptyOrDeleted(ctrl).MaskFull()) {
-      ABSL_SWISSTABLE_ASSERT(IsFull(ctrl[i]) &&
+      ABSL_SWISSTABLE_ASSERT(ctrl + i < ctrl_end && IsFull(ctrl[i]) &&
                              "hash table was modified unexpectedly");
       cb(ctrl + i, SlotAddress(slot, i, slot_size));
-      --remaining;
+      if (--remaining == 0) {
+        // NOTE: erasure of the current element is allowed in callback for
+        // absl::erase_if specialization. So we use `>=`.
+        ABSL_SWISSTABLE_ASSERT(original_size_for_assert >= c.size() &&
+                               "hash table was modified unexpectedly");
+        return;
+      }
     }
     ctrl += Group::kWidth;
     slot = NextSlot(slot, slot_size, Group::kWidth);
-    ABSL_SWISSTABLE_ASSERT(
-        (remaining == 0 || *(ctrl - 1) != ctrl_t::kSentinel) &&
-        "hash table was modified unexpectedly");
   }
-  // NOTE: erasure of the current element is allowed in callback for
-  // absl::erase_if specialization. So we use `>=`.
-  ABSL_SWISSTABLE_ASSERT(original_size_for_assert >= c.size() &&
-                         "hash table was modified unexpectedly");
 }
 
 }  // namespace
@@ -320,6 +300,7 @@ void CommonFields::annotate_for_bug_detection_on_move(
 void ConvertDeletedToEmptyAndFullToDeleted(ctrl_t* ctrl, size_t capacity) {
   ABSL_SWISSTABLE_ASSERT(ctrl[capacity] == ctrl_t::kSentinel);
   ABSL_SWISSTABLE_ASSERT(IsValidCapacity(capacity));
+  ABSL_SWISSTABLE_ASSERT(!is_single_group(capacity));
   for (ctrl_t* pos = ctrl; pos < ctrl + capacity; pos += Group::kWidth) {
     Group{pos}.ConvertSpecialToEmptyAndFullToDeleted(pos);
   }
@@ -453,9 +434,9 @@ namespace {
 void DeallocBackingArrayImpl(CommonFields& c,
                              const AllocPolicy& __restrict policy,
                              size_t capacity, ctrl_t* ctrl, size_t slot_size,
-                             bool has_infoz, size_t blocked_element_count) {
+                             bool has_infoz) {
   RawHashSetLayout layout(capacity, slot_size, policy.slot_align_mask,
-                          has_infoz, blocked_element_count);
+                          has_infoz);
   void* backing_array = ctrl - layout.control_offset();
   const size_t alloc_size = layout.alloc_size();
   // Unpoison before returning the memory to the allocator.
@@ -471,8 +452,7 @@ void DeallocBackingArrayImpl(CommonFields& c,
 void DeallocBackingArrayImpl(CommonFields& c,
                              const AllocPolicy& __restrict policy) {
   DeallocBackingArrayImpl(c, policy, c.capacity(), c.control(),
-                          policy.slot_size, c.has_infoz(),
-                          c.blocked_element_count());
+                          policy.slot_size, c.has_infoz());
 }
 
 }  // namespace
@@ -484,10 +464,9 @@ void UnregisterAndDeallocBackingArray(CommonFields& c,
   c.infoz().Unregister();
   // Read `c.capacity()` after `Unregister()` so `inline_data_` does not need
   // to be spilled across the cold `UnsampleSlow` call (it is reloaded afterward
-  // for `has_infoz()` and `blocked_element_count()` anyway).
+  // for `has_infoz()` anyway).
   RawHashSetLayout layout(c.capacity(), policy.slot_size,
-                          policy.slot_align_mask, c.has_infoz(),
-                          c.blocked_element_count());
+                          policy.slot_align_mask, c.has_infoz());
   void* backing_array = c.control() - layout.control_offset();
   // Unpoison before returning the memory to the allocator.
   SanitizerUnpoisonMemoryRegion(backing_array, layout.alloc_size());
@@ -573,15 +552,6 @@ inline void SetCtrl(const CommonFields& c, size_t cap, ctrl_t* ctrl, size_t i,
   SetCtrl(c, cap, ctrl, i, static_cast<ctrl_t>(h), slot_size);
 }
 
-// Sets `ctrl[i]` to `ctrl_t::kSentinel`.
-//
-// Unlike setting it directly, this function will perform bounds checks and
-// mirror the value to the cloned tail if necessary.
-inline void BlockCtrl(size_t cap, ctrl_t* ctrl, size_t i) {
-  ABSL_SWISSTABLE_ASSERT(!IsSmallCapacity(cap));
-  SetCtrlNoSanitizeImpl(cap, ctrl, i, ctrl_t::kSentinel);
-}
-
 // Like SetCtrl, but in a single group table, we can save some operations when
 // setting the cloned control byte.
 inline void SetCtrlInSingleGroupTable(const CommonFields& c, size_t cap,
@@ -600,16 +570,6 @@ inline void SetCtrlInSingleGroupTable(const CommonFields& c, size_t cap,
                                       ctrl_t* ctrl, size_t i, h2_t h,
                                       size_t slot_size) {
   SetCtrlInSingleGroupTable(c, cap, ctrl, i, static_cast<ctrl_t>(h), slot_size);
-}
-
-void BlockControlBytes(size_t capacity, ctrl_t* ctrl,
-                       size_t blocked_element_count) {
-  ABSL_ASSUME(blocked_element_count <=
-              HashtableInlineData::kMaxBlockedElementCount);
-  while (blocked_element_count > 0) {
-    BlockCtrl(capacity, ctrl, capacity - blocked_element_count);
-    --blocked_element_count;
-  }
 }
 
 void* DropDeletesWithoutResizeAndPrepareInsert(
@@ -639,9 +599,7 @@ void* DropDeletesWithoutResizeAndPrepareInsert(
   //       swap current element with target element
   //       mark target as FULL
   //       repeat procedure for current slot with moved from element (target)
-  const size_t blocked_element_count = common.blocked_element_count();
   ConvertDeletedToEmptyAndFullToDeleted(ctrl, capacity);
-  BlockControlBytes(capacity, ctrl, blocked_element_count);
   const void* hash_fn = policy.hash_fn(common);
   auto hasher = policy.hash_slot;
   auto transfer_n = policy.transfer_n;
@@ -665,21 +623,20 @@ void* DropDeletesWithoutResizeAndPrepareInsert(
     }
     if (!IsDeleted(ctrl[i])) continue;
     const size_t hash = (*hasher)(hash_fn, slot_ptr, common.seed().seed());
-    const FindInfo target = find_first_non_full(capacity, ctrl, hash);
+    const size_t probe_offset = probe_capacity.H1ToOffset(H1(hash));
+    const FindInfo target =
+        find_first_non_full_from_offset(capacity, ctrl, probe_offset);
     const size_t new_i = target.offset;
     total_probe_length += target.probe_length;
 
-    // Verify if the old and new i fall within the same group wrt the hash.
-    // If they do, we don't need to move the object as it falls already in the
-    // best probe we can.
-    const size_t probe_offset = probe_capacity.H1ToOffset(H1(hash));
+    // Keep the element in place if `new_i == i` or both are in the first probe
+    // group.
     const h2_t h2 = H2(hash);
-    const auto probe_index = [probe_offset, probe_capacity](size_t pos) {
-      return probe_capacity.Distance(probe_offset, pos) / Group::kWidth;
-    };
+    const bool in_first_group =
+        probe_capacity.Distance(probe_offset, i) < Group::kWidth;
 
-    // Element doesn't move.
-    if (ABSL_PREDICT_TRUE(probe_index(new_i) == probe_index(i))) {
+    if (ABSL_PREDICT_TRUE(new_i == i ||
+                          (target.probe_length == 0 && in_first_group))) {
       SetCtrl(common, capacity, ctrl, i, h2, slot_size);
       continue;
     }
@@ -719,7 +676,7 @@ void* DropDeletesWithoutResizeAndPrepareInsert(
   }
   // Prepare insert for the new element.
   PrepareInsertCommon(common);
-  ResetGrowthLeft(capacity, common.size() + blocked_element_count, common);
+  ResetGrowthLeft(capacity, common.size(), common);
   FindInfo find_info = find_first_non_full(capacity, ctrl, new_hash);
   SetCtrl(common, capacity, ctrl, find_info.offset, H2(new_hash), slot_size);
   common.infoz().RecordInsertMiss(new_hash, find_info.probe_length);
@@ -746,20 +703,16 @@ bool WasNeverFull(size_t capacity, ctrl_t* ctrl, size_t index) {
 }
 
 // Updates the control bytes to indicate a completely empty table such that all
-// control bytes are kEmpty except for the kSentinel bytes.
-// If the table has blocked elements, last `blocked_element_count` are set to
-// kSentinel.
+// control bytes are kEmpty except for the kSentinel byte.
 void ResetCtrl(size_t capacity, ctrl_t* ctrl, void* slot_array,
-               size_t slot_size, size_t blocked_element_count) {
-  ABSL_SWISSTABLE_ASSERT(IsCapacityValidForBlockedElements(capacity) ||
-                         blocked_element_count == 0);
+               size_t slot_size) {
   static constexpr size_t kTwoGroupCapacity = 2 * Group::kWidth - 1;
   if (ABSL_PREDICT_TRUE(capacity <= kTwoGroupCapacity)) {
     if (IsSmallCapacity(capacity)) return;
     std::memset(ctrl, static_cast<int8_t>(ctrl_t::kEmpty), Group::kWidth);
     std::memset(ctrl + capacity, static_cast<int8_t>(ctrl_t::kEmpty),
                 Group::kWidth);
-    if (capacity == kTwoGroupCapacity) {
+    if (capacity > Group::kWidth) {
       std::memset(ctrl + Group::kWidth, static_cast<int8_t>(ctrl_t::kEmpty),
                   Group::kWidth);
     }
@@ -768,9 +721,7 @@ void ResetCtrl(size_t capacity, ctrl_t* ctrl, void* slot_array,
                 capacity + 1 + NumClonedBytes());
   }
   ctrl[capacity] = ctrl_t::kSentinel;
-  SanitizerPoisonMemoryRegion(slot_array,
-                              slot_size * (capacity - blocked_element_count));
-  BlockControlBytes(capacity, ctrl, blocked_element_count);
+  SanitizerPoisonMemoryRegion(slot_array, slot_size * capacity);
 }
 
 // Initializes control bytes for growing from capacity 1 to 3.
@@ -839,13 +790,9 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE inline void InitializeThreeElementsControlBytes(
   // new_ctrl after 2nd store  =      EHNSEHNEEEE
 }
 
-size_t AllocatedCapacityForInfoz(const CommonFields& c) {
-  return c.capacity() - c.blocked_element_count();
-}
-
 ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void ReportClearToInfoz(
     CommonFields& c) {
-  c.infoz().RecordStorageChanged(0, AllocatedCapacityForInfoz(c));
+  c.infoz().RecordStorageChanged(0, c.capacity());
 }
 
 // Clears the backing array and sets the common fields to the default values for
@@ -877,7 +824,7 @@ void DecrementSmallSize(CommonFields& c) {
   if constexpr (kSooEnabled) {
     c.set_empty_soo();
   } else {
-    c.decrement_size();
+    c.decrement_small_size();
   }
 }
 
@@ -889,7 +836,7 @@ void EraseMetaOnlySmall(CommonFields& c, bool soo_enabled, size_t slot_size) {
     c.set_empty_soo();
     return;
   }
-  c.decrement_size();
+  c.decrement_small_size();
   c.infoz().RecordErase();
   SanitizerPoisonMemoryRegion(SingleSlotAddress</*kSooEnabled=*/false>(c),
                               slot_size);
@@ -918,15 +865,13 @@ void ClearBackingArray(CommonFields& c,
                        const AllocPolicy& __restrict policy, bool reuse) {
   ABSL_SWISSTABLE_ASSERT(c.capacity() > kMaxSmallCapacity);
   if (reuse) {
-    const size_t blocked_element_count = c.blocked_element_count();
     c.set_size_to_zero();
     size_t cap = c.capacity();
     ctrl_t* ctrl = c.control();
     void* slot_array = c.slot_array(cap);
     ABSL_SWISSTABLE_ASSERT(cap > policy.soo_capacity());
-    ResetCtrl(cap, ctrl, slot_array, policy.slot_size, blocked_element_count);
-    ResetGrowthLeft(cap, blocked_element_count, c);
-    ABSL_SWISSTABLE_ASSERT(c.blocked_element_count() == blocked_element_count);
+    ResetCtrl(cap, ctrl, slot_array, policy.slot_size);
+    ResetGrowthLeft(cap, /*occupied_elements=*/0, c);
     if (c.has_infoz()) {
       ReportClearToInfoz(c);
     }
@@ -1094,7 +1039,7 @@ ABSL_ATTRIBUTE_NOINLINE size_t TransferSlotToNewPosition(
 size_t FindNewPositionsAndTransferSlots(
     CommonFields& common, const PolicyFunctions& __restrict policy,
     const ctrl_t* old_ctrl, void* old_slots, size_t old_capacity,
-    ctrl_t* new_ctrl, void* new_slots) {
+    size_t old_size, ctrl_t* new_ctrl, void* new_slots) {
   const void* hash_fn = policy.hash_fn(common);
   const size_t slot_size = policy.slot_size;
   const size_t seed = common.seed().seed();
@@ -1111,7 +1056,7 @@ size_t FindNewPositionsAndTransferSlots(
         ProbeCapacity(new_capacity).H1ToOffset(H1(hash)), H2(hash));
   };
   if (IsSmallCapacity(old_capacity)) {
-    if (common.size() == 1) insert_slot(old_slots);
+    if (old_size == 1) insert_slot(old_slots);
     return 0;
   }
   size_t total_probe_length = 0;
@@ -1127,8 +1072,7 @@ size_t FindNewPositionsAndTransferSlots(
 ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void ReportGrowthToInfozImpl(
     CommonFields& common, HashtablezInfoHandle infoz, size_t hash,
     size_t total_probe_length, size_t distance_from_desired) {
-  infoz.RecordStorageChanged(common.size() - 1,
-                             AllocatedCapacityForInfoz(common));
+  infoz.RecordStorageChanged(common.size() - 1, common.capacity());
   infoz.RecordRehash(total_probe_length);
   infoz.RecordInsertMiss(hash, distance_from_desired);
   common.set_has_infoz();
@@ -1151,7 +1095,7 @@ ReportSingleElementTableGrowthToInfozAndForceSample(
     EncodedHashKey hasher, HashForKeyFn get_hash) {
   HashtablezInfoHandle infoz = ForcedTrySample(policy);
   common.generate_new_seed(/*has_infoz=*/true);
-  ReportGrowthToInfozImpl(common, infoz, get_hash(hasher, common.seed().seed()),
+  ReportGrowthToInfozImpl(common, infoz, HashForKey(common, hasher, get_hash),
                           /*total_probe_length=*/0,
                           /*distance_from_desired=*/0);
 }
@@ -1171,7 +1115,7 @@ ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void
 ReportInsertMissToInfozAndComputeHash(CommonFields& common, size_t probe_length,
                                       EncodedHashKey hasher,
                                       HashForKeyFn get_hash) {
-  common.infoz().RecordInsertMiss(get_hash(hasher, common.seed().seed()),
+  common.infoz().RecordInsertMiss(HashForKey(common, hasher, get_hash),
                                   probe_length);
 }
 
@@ -1204,7 +1148,7 @@ ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void ReportGrowthToInfoz(
 ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void ReportResizeToInfoz(
     CommonFields& common, HashtablezInfoHandle infoz,
     size_t total_probe_length) {
-  infoz.RecordStorageChanged(common.size(), AllocatedCapacityForInfoz(common));
+  infoz.RecordStorageChanged(common.size(), common.capacity());
   infoz.RecordRehash(total_probe_length);
   common.set_has_infoz();
   common.set_infoz(infoz);
@@ -1227,17 +1171,8 @@ struct BackingArrayPtrs {
   void* slots;
 };
 
-BackingArrayPtrs AllocBackingArray(
-    CommonFields& common, const AllocPolicy& __restrict policy,
-    const RawHashSetLayout& layout) {
-  // Perform a direct call in the common case to allow for profile-guided
-  // heap optimization (PGHO) to understand which allocation function is used.
-  char* mem = static_cast<char*>(
-      ABSL_PREDICT_TRUE(!policy.is_custom_alloc)
-          ? AllocateBackingArray<kStandardBackingArrayAlignment,
-                                 std::allocator<char>>(&common,
-                                                       layout.alloc_size())
-          : CustomAllocate(layout.alloc_size(), policy, common));
+BackingArrayPtrs InitBackingArrayPtrs(CommonFields& common, char* mem,
+                                      const RawHashSetLayout& layout) {
   const GenerationType old_generation = common.generation();
   common.set_generation_ptr(
       reinterpret_cast<GenerationType*>(mem + layout.generation_offset()));
@@ -1249,40 +1184,57 @@ BackingArrayPtrs AllocBackingArray(
 
 BackingArrayPtrs AllocBackingArray(
     CommonFields& common, const AllocPolicy& __restrict policy,
-    size_t new_capacity, size_t slot_size, bool has_infoz,
-    size_t blocked_element_count) {
+    const RawHashSetLayout& layout) {
+  // Perform a direct call in the common case to allow for profile-guided
+  // heap optimization (PGHO) to understand which allocation function is used.
+  char* mem = static_cast<char*>(
+      ABSL_PREDICT_TRUE(!policy.is_custom_alloc)
+          ? AllocateBackingArray<kStandardBackingArrayAlignment,
+                                 std::allocator<char>>(&common,
+                                                       layout.alloc_size())
+          : CustomAllocate(layout.alloc_size(), policy, common));
+  return InitBackingArrayPtrs(common, mem, layout);
+}
+
+BackingArrayPtrs AllocBackingArray(
+    CommonFields& common, const AllocPolicy& __restrict policy,
+    size_t new_capacity, size_t slot_size, bool has_infoz) {
   return AllocBackingArray(
       common, policy,
       RawHashSetLayout(new_capacity, slot_size, policy.slot_align_mask,
-                       has_infoz, blocked_element_count));
+                       has_infoz));
 }
 
-void ResizeEmptyNonAllocatedTableImpl(
+BackingArrayPtrs AllocBackingArrayMaybeSizeReturning(
     CommonFields& common, const AllocPolicy& __restrict policy,
-    size_t new_capacity, size_t blocked_element_count, bool force_infoz) {
+    size_t& new_capacity, size_t slot_size, bool has_infoz,
+    [[maybe_unused]] bool allow_size_returning_new) {
+  return AllocBackingArray(common, policy, new_capacity, slot_size, has_infoz);
+}
+
+void ResizeEmptyNonAllocatedTableImpl(CommonFields& common,
+                                      const AllocPolicy& __restrict policy,
+                                      size_t new_capacity, bool force_infoz,
+                                      bool allow_size_returning_new = false) {
   ABSL_SWISSTABLE_ASSERT(IsValidCapacity(new_capacity));
   ABSL_SWISSTABLE_ASSERT(new_capacity > policy.soo_capacity());
   ABSL_SWISSTABLE_ASSERT(!force_infoz || policy.soo_enabled);
   ABSL_SWISSTABLE_ASSERT(common.capacity() == policy.soo_capacity());
   ABSL_SWISSTABLE_ASSERT(common.empty());
   const size_t slot_size = policy.slot_size;
-  const size_t slot_align_mask = policy.slot_align_mask;
-  common.set_capacity(new_capacity);
-  common.init_blocked_element_count(blocked_element_count);
   const bool has_infoz = policy.is_hashtablez_enabled &&
                          (force_infoz || ShouldSampleNextTable());
 
-  const auto [new_ctrl, new_slots] =
-      AllocBackingArray(common, policy,
-                        RawHashSetLayout(new_capacity, slot_size,
-                                         slot_align_mask, has_infoz,
-                                         blocked_element_count));
+  const auto [new_ctrl, new_slots] = AllocBackingArrayMaybeSizeReturning(
+      common, policy, new_capacity, slot_size, has_infoz,
+      allow_size_returning_new);
+  common.set_capacity(new_capacity);
   common.set_control(new_ctrl);
+  common.set_size_to_zero();
   common.generate_new_seed(has_infoz);
 
-  ResetCtrl(new_capacity, new_ctrl, new_slots, slot_size,
-            blocked_element_count);
-  ResetGrowthLeft(new_capacity, blocked_element_count, common);
+  ResetCtrl(new_capacity, new_ctrl, new_slots, slot_size);
+  ResetGrowthLeft(new_capacity, /*occupied_elements=*/0, common);
 
   if (ABSL_PREDICT_FALSE(has_infoz)) {
     ReportResizeToInfozAndForceSample(common, policy);
@@ -1333,7 +1285,8 @@ void AssertResizeTableWithSeedChangePreconditions(
 //   2. `common.capacity() > policy.soo_capacity()` OR `!common.empty()`.
 ABSL_ATTRIBUTE_NOINLINE void ResizeTableWithSeedChangeImpl(
     CommonFields& common, const PolicyFunctions& __restrict policy,
-    size_t new_capacity, bool force_sample_soo) {
+    size_t new_capacity, bool force_sample_soo,
+    bool allow_size_returning_new = false) {
   const AllocPolicy& alloc_policy = *policy.alloc_policy;
   AssertResizeTableWithSeedChangePreconditions(common, alloc_policy,
                                                new_capacity, force_sample_soo);
@@ -1353,6 +1306,7 @@ ABSL_ATTRIBUTE_NOINLINE void ResizeTableWithSeedChangeImpl(
     infoz = common.infoz();
   }
   const size_t old_capacity = common.capacity();
+  const size_t old_size = common.size();
   const bool was_soo = old_capacity == alloc_policy.soo_capacity();
   // `old_ctrl` is not used for SOO tables.
   ctrl_t* const old_ctrl = was_soo ? nullptr : common.control();
@@ -1360,31 +1314,30 @@ ABSL_ATTRIBUTE_NOINLINE void ResizeTableWithSeedChangeImpl(
                                   : (IsSmallCapacity(old_capacity)
                                          ? common.single_non_soo_slot()
                                          : common.slot_array(old_capacity));
-  const size_t old_blocked_element_count = common.blocked_element_count();
   const size_t slot_size = policy.slot_size;
 
+  const auto [new_ctrl, new_slots] = AllocBackingArrayMaybeSizeReturning(
+      common, alloc_policy, new_capacity, slot_size, has_infoz,
+      allow_size_returning_new);
   common.set_capacity(new_capacity);
-  common.set_blocked_element_count_to_zero();
-  const auto [new_ctrl, new_slots] =
-      AllocBackingArray(common, alloc_policy, new_capacity, slot_size,
-                        has_infoz, /*blocked_element_count=*/0);
   common.generate_new_seed(has_infoz);
-  ResetCtrl(new_capacity, new_ctrl, new_slots, slot_size,
-            /*blocked_element_count=*/0);
+  ResetCtrl(new_capacity, new_ctrl, new_slots, slot_size);
   const size_t total_probe_length = FindNewPositionsAndTransferSlots(
-      common, policy, old_ctrl, old_slots, old_capacity, new_ctrl, new_slots);
+      common, policy, old_ctrl, old_slots, old_capacity, old_size, new_ctrl,
+      new_slots);
   // Control is set in `common` only after the transfer to avoid overriding
   // the SOO data.
   common.set_control(new_ctrl);
+  common.set_size(old_size);
   // `old_ctrl` is `nullptr` iff `was_soo`. Checking `old_ctrl != nullptr`
   // instead of `!was_soo` avoids keeping `was_soo` (or `soo_capacity`) live
   // across the calls above, since `old_ctrl` is already kept live for
   // `DeallocBackingArrayImpl`.
   if (old_ctrl != nullptr) {
     DeallocBackingArrayImpl(common, alloc_policy, old_capacity, old_ctrl,
-                            slot_size, has_infoz, old_blocked_element_count);
+                            slot_size, has_infoz);
   }
-  ResetGrowthLeft(new_capacity, common.size(), common);
+  ResetGrowthLeft(new_capacity, old_size, common);
   if (ABSL_PREDICT_FALSE(has_infoz)) {
     ReportResizeToInfoz(common, infoz, total_probe_length);
   }
@@ -1392,7 +1345,6 @@ ABSL_ATTRIBUTE_NOINLINE void ResizeTableWithSeedChangeImpl(
 
 void GrowIntoSingleGroupShuffleControlBytes(ctrl_t* __restrict old_ctrl,
                                             size_t old_capacity,
-                                            size_t old_blocked_element_count,
                                             ctrl_t* __restrict new_ctrl,
                                             size_t new_capacity) {
   ABSL_SWISSTABLE_ASSERT(is_single_group(new_capacity));
@@ -1412,9 +1364,6 @@ void GrowIntoSingleGroupShuffleControlBytes(ctrl_t* __restrict old_ctrl,
   // Example:
   // old_ctrl =     012S012EEEEEEEEE...
   // copied_bytes = S012EEEE
-  // Example with blocked elements:
-  // old_ctrl =     01SS01SEEEEEEEEE...
-  // copied_bytes = S01SEEEE
   uint64_t copied_bytes = absl::little_endian::Load64(old_ctrl + old_capacity);
 
   // We change the sentinel byte to kEmpty before storing to both the start of
@@ -1433,22 +1382,6 @@ void GrowIntoSingleGroupShuffleControlBytes(ctrl_t* __restrict old_ctrl,
   // before =   S012EEEE
   // after  =   E012EEEE
   copied_bytes ^= kEmptyXorSentinel;
-
-  if (ABSL_PREDICT_FALSE(old_blocked_element_count > 0)) {
-    // Replacing blocked sentinel elements with kEmpty.
-    static constexpr uint64_t kAllBytesEmptyXorSentinel =
-        kEmptyXorSentinel * uint64_t{0x0101010101010101};
-    uint64_t blocked_mask = kAllBytesEmptyXorSentinel;
-    // Keep old_blocked_element_count bytes in the mask.
-    blocked_mask >>= 64 - old_blocked_element_count * 8;
-    // Shift the mask to the start of the blocked elements bytes.
-    blocked_mask <<= (old_capacity - old_blocked_element_count + 1) * 8;
-    // Example with blocked elements:
-    // old_ctrl = 0SSS0SSEEEEEEEEE...
-    // before =   E0SSEEEE
-    // after  =   E0EEEEEE
-    copied_bytes ^= blocked_mask;
-  }
 
   if (Group::kWidth == 8) {
     // With group size 8, we can grow with two write operations.
@@ -1627,49 +1560,14 @@ class ProbedItemEncoder {
   using ProbedItem = ProbedItemType;
   ProbedItemEncoder(CommonFields& common,
                     const PolicyFunctions& __restrict policy, ctrl_t* control,
-                    void* old_slots, size_t new_capacity)
+                    void* old_slots)
       : common_(common),
         policy_(policy),
         control_(control),
-        old_slots_(old_slots),
-        new_capacity_(new_capacity),
-        new_ctrl_(common.control()),
-        new_slots_(common.slot_array(new_capacity)) {}
+        old_slots_(old_slots) {}
 
-  // Transfers item to the first probe group if possible, otherwise encodes it
-  // into the best available location.
-  void EncodeProbedElement(size_t hash, size_t source_offset) {
-    const size_t h1 = H1(hash);
-    const size_t new_capacity = new_capacity_;
-    const ProbeCapacity old_pc(PreviousCapacity(new_capacity));
-    const ProbeCapacity new_pc(new_capacity);
-    ABSL_SWISSTABLE_ASSERT(
-        old_pc.Distance(old_pc.H1ToOffset(h1), source_offset) >= Group::kWidth);
-    const size_t new_offset = new_pc.H1ToOffset(h1);
-    // Try to insert element into the first probe group.
-    // new_ctrl is not yet fully initialized so we can't use regular search via
-    // find_first_non_full.
-    //
-    // We can search in the first probe group only if it is located in already
-    // initialized part of the table.
-    if (ABSL_PREDICT_TRUE(old_pc.H1ToOffset(h1) < source_offset)) {
-      ctrl_t* new_ctrl = new_ctrl_;
-      Group new_g(new_ctrl + new_offset);
-      if (auto mask = new_g.MaskNonFull(); ABSL_PREDICT_TRUE(mask)) {
-        size_t new_index = new_offset + mask.LowestBitSet();
-        ABSL_SWISSTABLE_ASSERT(old_pc.H1ToOffset(new_index) <= source_offset);
-        ABSL_SWISSTABLE_ASSERT(IsEmpty(new_ctrl[new_index]));
-        new_ctrl[new_index] = static_cast<ctrl_t>(H2(hash));
-        const size_t slot_size = policy_.slot_size;
-        void* new_slot = SlotAddress(new_slots_, new_index, slot_size);
-        void* old_slot = SlotAddress(old_slots_, source_offset, slot_size);
-        SanitizerUnpoisonMemoryRegion(new_slot, slot_size);
-        policy_.transfer_n(&common_, new_slot, old_slot, 1);
-        SanitizerPoisonMemoryRegion(old_slot, slot_size);
-        return;
-      }
-    }
-    EncodeItem(ProbedItem(H2(hash), source_offset, new_offset));
+  void EncodeProbedElement(h2_t h2, size_t source_offset, size_t new_offset) {
+    EncodeItem(ProbedItem(h2, source_offset, new_offset));
   }
 
   // Decodes information about probed elements from all available sources.
@@ -1784,9 +1682,6 @@ class ProbedItemEncoder {
   const PolicyFunctions& policy_;
   ctrl_t* const control_;
   void* const old_slots_;
-  const size_t new_capacity_;
-  ctrl_t* const new_ctrl_;
-  void* const new_slots_;
   // If local_buffer_full_ is false, then pos_/end_ are in the local buffer,
   // otherwise, they're in the overflow buffer.
   ProbedItem* pos_ = buffer_;
@@ -1807,12 +1702,13 @@ size_t GrowToNextCapacity(CommonFields& common,
                           size_t new_capacity) {
   ABSL_SWISSTABLE_ASSERT(common.capacity() == new_capacity);
   ABSL_SWISSTABLE_ASSERT(new_capacity <= Encoder::ProbedItem::kMaxNewCapacity);
-  Encoder encoder(common, policy, old_ctrl, old_slots, new_capacity);
+  Encoder encoder(common, policy, old_ctrl, old_slots);
   const ProbedElementEncoderRef encode_probed_element{
       &encoder,
-      [](void* probed_storage, size_t hash, size_t source_offset) {
+      [](void* probed_storage, h2_t h2, size_t source_offset,
+         size_t new_offset) {
         auto encoder_ptr = static_cast<Encoder*>(probed_storage);
-        encoder_ptr->EncodeProbedElement(hash, source_offset);
+        encoder_ptr->EncodeProbedElement(h2, source_offset, new_offset);
       },
   };
   policy.transfer_unprobed_elements_to_next_capacity(
@@ -1910,8 +1806,6 @@ void* Grow1To3AndPrepareInsert(CommonFields& common,
   // GrowSooTableToNextCapacityAndPrepareInsert.
   ABSL_SWISSTABLE_ASSERT(common.capacity() == 1);
   ABSL_SWISSTABLE_ASSERT(!common.empty());
-  // 1-element tables can't have any blocked elements.
-  ABSL_SWISSTABLE_ASSERT(common.blocked_element_count() == 0);
   constexpr size_t kOldCapacity = 1;
   constexpr size_t kNewCapacity = NextCapacity(kOldCapacity);
 
@@ -1919,11 +1813,11 @@ void* Grow1To3AndPrepareInsert(CommonFields& common,
     // When we're sampled, we already have a seed.
     common.generate_new_seed(/*has_infoz=*/false);
   }
-  const size_t new_hash = get_hash(hasher, common.seed().seed());
+  const size_t new_hash = HashForKey(common, hasher, get_hash);
   h2_t new_h2 = H2(new_hash);
+  // Seed bits do not overlap H2, so `seed = 0` gives the same `H2(orig_hash)`.
   size_t orig_hash = policy.hash_slot(policy.hash_fn(common),
-                                      common.single_non_soo_slot(),
-                                      common.seed().seed());
+                                      common.single_non_soo_slot(), /*seed=*/0);
   size_t offset = Resize1To3NewOffset(new_hash);
   ctrl_t* new_ctrl =
       static_cast<ctrl_t*>(new_slots) - NumControlBytes(kNewCapacity);
@@ -1959,7 +1853,7 @@ void* Grow1To3AndPrepareInsert(CommonFields& common,
   // Deallocate after `ReportSingleGroupTableGrowthToInfoz`, because it reads
   // infoz from old_ctrl.
   DeallocBackingArrayImpl(common, *policy.alloc_policy, kOldCapacity, old_ctrl,
-                          slot_size, has_infoz, /*blocked_element_count=*/0);
+                          slot_size, has_infoz);
   return new_element_target_slot;
 }
 
@@ -1974,54 +1868,76 @@ void* GrowToNextCapacityAndPrepareInsert(
   ABSL_SWISSTABLE_ASSERT(!IsSmallCapacity(old_capacity));
   ABSL_ASSUME(old_capacity > kMaxSmallCapacity);
 
-  const size_t new_capacity = NextCapacity(old_capacity);
-  ABSL_ASSUME(new_capacity > kMaxSmallCapacity);
-
   const size_t slot_size = policy.slot_size;
   const AllocPolicy& alloc_policy = *policy.alloc_policy;
-  const auto [new_ctrl, new_slots] = AllocBackingArray(
+  // Tables with a non-power-of-two capacity were explicitly reserved/rehashed
+  // or copied; grow them by ~1.5x instead of doubling without needing an extra
+  // bit.
+  const bool is_non_pow2 = IsNonPowerOfTwoCapacity(old_capacity);
+  size_t new_capacity;
+  if (ABSL_PREDICT_FALSE(is_non_pow2)) {
+    const size_t max_cap =
+        SizeToCapacity(MaxValidSize(alloc_policy.key_size, slot_size));
+    const size_t half = (old_capacity + 1) / 2;
+    new_capacity =
+        old_capacity >= max_cap - half ? max_cap : old_capacity + half;
+  } else {
+    new_capacity = NextCapacity(old_capacity);
+  }
+  ABSL_ASSUME(new_capacity > kMaxSmallCapacity);
+
+  const auto [new_ctrl, new_slots] = AllocBackingArrayMaybeSizeReturning(
       common, alloc_policy, new_capacity, slot_size, common.has_infoz(),
-      /*blocked_element_count=*/0);
-  // Read old `common` fields after `AllocBackingArray` to avoid spilling them
-  // across the call.
+      /*allow_size_returning_new=*/is_non_pow2);
+  // Read old `common` fields after allocation to avoid spilling them across
+  // the call.
   ctrl_t* old_ctrl = common.control();
   void* old_slots = common.slot_array(old_capacity);
-  size_t old_blocked_element_count = common.blocked_element_count();
   const size_t old_size = common.size();
 
   // Group all `common` updates together so `inline_data_` is modified in a
   // single load-store sequence.
   common.set_capacity(new_capacity);
-  common.set_blocked_element_count_to_zero();
   common.set_control(new_ctrl);
-  PrepareInsertCommon(common);
+  common.set_size(old_size + 1);
+  common.maybe_increment_generation_on_insert();
   ResetGrowthLeft(new_capacity, old_size + 1, common);
   SanitizerPoisonMemoryRegion(new_slots, new_capacity * slot_size);
 
   h2_t new_h2 = H2(new_hash);
   size_t total_probe_length = 0;
   FindInfo find_info;
-  if (ABSL_PREDICT_TRUE(is_single_group(new_capacity))) {
+  if (ABSL_PREDICT_TRUE(!is_non_pow2 && is_single_group(new_capacity))) {
     size_t offset;
-    GrowIntoSingleGroupShuffleControlBytes(old_ctrl, old_capacity,
-                                           old_blocked_element_count, new_ctrl,
+    GrowIntoSingleGroupShuffleControlBytes(old_ctrl, old_capacity, new_ctrl,
                                            new_capacity);
     // We put the new element either at the beginning or at the end of the
     // table with approximately equal probability.
-    offset = new_hash & 1 ? 0 : new_capacity - 1;
+    offset = H1TopBit(new_hash) ? 0 : new_capacity - 1;
 
     ABSL_SWISSTABLE_ASSERT(IsEmpty(new_ctrl[offset]));
     SetCtrlInSingleGroupTable(common, new_capacity, new_ctrl, offset, new_h2,
                               slot_size);
     find_info = FindInfo{offset, 0};
-    // Single group tables have all slots full on resize. So we can transfer
-    // all slots without checking the control bytes.
-    ABSL_SWISSTABLE_ASSERT(old_size + old_blocked_element_count ==
-                           old_capacity);
+    // Power-of-two single-group tables that grow into a single group have
+    // `old_capacity < Group::kWidth / 2`, so all old slots are full and can be
+    // transferred without checking control bytes.
+    ABSL_SWISSTABLE_ASSERT(old_size == old_capacity);
     void* target = NextSlot(new_slots, slot_size);
     SanitizerUnpoisonMemoryRegion(target, old_size * slot_size);
     policy.transfer_n(&common, target, old_slots, old_size);
+  } else if (ABSL_PREDICT_FALSE(is_non_pow2)) {
+    // Non-power-of-two reserved growth: rehash elements using the existing
+    // seed.
+    ResetCtrl(new_capacity, new_ctrl, new_slots, slot_size);
+    total_probe_length = FindNewPositionsAndTransferSlots(
+        common, policy, old_ctrl, old_slots, old_capacity, old_size, new_ctrl,
+        new_slots);
+    find_info = find_first_non_full(new_capacity, new_ctrl, new_hash);
+    SetCtrl(common, new_capacity, new_ctrl, find_info.offset, new_h2,
+            slot_size);
   } else {
+    ABSL_SWISSTABLE_ASSERT(new_capacity == NextCapacity(old_capacity));
     total_probe_length = GrowToNextCapacityDispatch(common, policy, old_ctrl,
                                                     old_slots, new_capacity);
     find_info = find_first_non_full(new_capacity, new_ctrl, new_hash);
@@ -2039,7 +1955,7 @@ void* GrowToNextCapacityAndPrepareInsert(
   // Deallocate after `ReportGrowthToInfoz`, because it reads infoz from
   // old_ctrl.
   DeallocBackingArrayImpl(common, alloc_policy, old_capacity, old_ctrl,
-                          slot_size, has_infoz, old_blocked_element_count);
+                          slot_size, has_infoz);
   return SlotAddress(new_slots, find_info.offset, slot_size);
 }
 
@@ -2053,8 +1969,9 @@ RawHashSetLayout RawHashSetLayout::CreateForSmallNonSooGrowth(
   // `ABSL_PREDICT_FALSE(has_infoz)` branch and allow a branchless shift.
   static_assert(GrowthInfoSizeForCapacity(1) == 0);
   static_assert(GrowthInfoSizeForCapacity(3) == 0);
+  static_assert(3 < kMinCapacityWithSizeHi);
   const size_t metadata_size =
-      (has_infoz ? sizeof(HashtablezInfoHandle) + sizeof(uint64_t) : 0) +
+      (has_infoz ? sizeof(HashtablezInfoHandle) + 2 * sizeof(uint64_t) : 0) +
       NumGenerationBytes();
 
   static_assert(NumControlBytes(1) == 0);
@@ -2139,8 +2056,7 @@ RehashOrGrowToNextCapacityAndPrepareInsert(
   ABSL_SWISSTABLE_ASSERT(common.capacity() == cap);
   ABSL_ASSUME(cap > 0);
   // Do these calculations in 64-bit to avoid overflow.
-  if (common.size() * uint64_t{32} <=
-      (cap - kMaxBlockedElementsForLargeTables) * uint64_t{25}) {
+  if (common.size() * uint64_t{32} <= cap * uint64_t{25}) {
     // Squash DELETED without growing if there is enough capacity.
     //
     // Rehash in place if the current size is <= 25/32 of capacity.
@@ -2242,11 +2158,10 @@ GrowEmptySooTableToNextCapacityForceSamplingAndPrepareInsert(
     EncodedHashKey hasher, HashForKeyFn get_hash) {
   const size_t kNewCapacity = NextCapacity(SooCapacity());
   ResizeEmptyNonAllocatedTableImpl(common, policy, kNewCapacity,
-                                   /*blocked_element_count=*/0,
                                    /*force_infoz=*/true);
-  PrepareInsertCommon(common);
-  common.OverwriteEmptyAsFull();
-  const size_t new_hash = get_hash(hasher, common.seed().seed());
+  common.IncrementSizeAndOverwriteEmptyAsFull();
+  common.maybe_increment_generation_on_insert();
+  const size_t new_hash = HashForKey(common, hasher, get_hash);
   const size_t slot_size = policy.slot_size;
   // Compute before `SetCtrl*` to avoid reloading `control_`.
   void* res =
@@ -2259,19 +2174,24 @@ GrowEmptySooTableToNextCapacityForceSamplingAndPrepareInsert(
   return res;
 }
 
-// Returns the number of elements to block for the given capacity and reserved
-// size.
-size_t BlockedElementCountForReservedTable(size_t capacity,
-                                           size_t reserved_size) {
-  if (!IsCapacityValidForBlockedElements(capacity)) {
-    return 0;
+size_t CappedReservedCapacity(const PolicyFunctions& __restrict policy,
+                              size_t new_size) {
+  return (std::min)(ReservedSizeToCapacity(new_size),
+                    SizeToCapacity(MaxValidSize(policy.alloc_policy->key_size,
+                                                policy.slot_size)));
+}
+
+void ReserveEmptyNonAllocatedTableWithCapacity(
+    CommonFields& common, const AllocPolicy& __restrict alloc_policy,
+    size_t new_capacity, size_t new_size, bool allow_size_returning_new) {
+  ResizeEmptyNonAllocatedTableImpl(common, alloc_policy, new_capacity,
+                                   /*force_infoz=*/false,
+                                   allow_size_returning_new);
+  // This is after resize, to ensure that we have completed the allocation
+  // and have potentially sampled the hashtable.
+  if (common.has_infoz()) {
+    ReportReserveToInfoz(common, new_size);
   }
-  const size_t blocked_elements = CapacityToGrowth(capacity) - reserved_size;
-  if (is_single_group(capacity)) {
-    // Single group tables never probes, so we can block all the slots.
-    return blocked_elements;
-  }
-  return (std::min)(blocked_elements, kMaxBlockedElementsForLargeTables);
 }
 
 // Resizes empty non-allocated table to the capacity to fit new_size elements.
@@ -2285,16 +2205,9 @@ void ReserveEmptyNonAllocatedTableToFitNewSize(
     size_t new_size) {
   ValidateMaxSize(new_size, policy.alloc_policy->key_size, policy.slot_size);
   ABSL_ASSUME(new_size > 0);
-  const size_t new_capacity = SizeToCapacity(new_size);
-  ResizeEmptyNonAllocatedTableImpl(
-      common, *policy.alloc_policy, new_capacity,
-      BlockedElementCountForReservedTable(new_capacity, new_size),
-      /*force_infoz=*/false);
-  // This is after resize, to ensure that we have completed the allocation
-  // and have potentially sampled the hashtable.
-  if (common.has_infoz()) {
-    ReportReserveToInfoz(common, new_size);
-  }
+  ReserveEmptyNonAllocatedTableWithCapacity(
+      common, *policy.alloc_policy, CappedReservedCapacity(policy, new_size),
+      new_size, /*allow_size_returning_new=*/true);
 }
 
 // Type erased version of raw_hash_set::reserve for tables that have an
@@ -2311,10 +2224,11 @@ ABSL_ATTRIBUTE_NOINLINE void ReserveAllocatedTable(
       !common.empty());
   ValidateMaxSize(new_size, policy.alloc_policy->key_size, policy.slot_size);
   ABSL_ASSUME(new_size > 0);
-  const size_t new_capacity = SizeToCapacity(new_size);
+  const size_t new_capacity = CappedReservedCapacity(policy, new_size);
   // TODO(b/382423690): consider using GrowToNextCapacity, when applicable.
   ResizeTableWithSeedChangeImpl(common, policy, new_capacity,
-                                /*force_sample_soo=*/false);
+                                /*force_sample_soo=*/false,
+                                /*allow_size_returning_new=*/true);
   if (common.has_infoz()) {
     ReportReserveToInfoz(common, new_size);
   }
@@ -2359,9 +2273,11 @@ void* GrowSooTableToNextCapacityAndPrepareInsert(
   // `hasher`, `get_hash`, and `new_ctrl`/`new_slots` do not need to be spilled
   // across calls.
   common.generate_new_seed(/*has_infoz=*/false);
-  const size_t new_hash = get_hash(hasher, common.seed().seed());
-  const h2_t soo_slot_h2 = H2(policy.hash_slot(
-      policy.hash_fn(common), common.soo_data(), common.seed().seed()));
+  // Seed bits do not overlap H2; apply `common.seed()` after
+  // `AllocBackingArray` so only one hash value stays live across calls.
+  const size_t unseeded_new_hash = get_hash(hasher, 0);
+  const h2_t soo_slot_h2 = H2(
+      policy.hash_slot(policy.hash_fn(common), common.soo_data(), /*seed=*/0));
 
   // Since the table is not empty, it will not be sampled.
   // The decision to sample was already made during the first insertion.
@@ -2371,8 +2287,7 @@ void* GrowSooTableToNextCapacityAndPrepareInsert(
   const AllocPolicy& alloc_policy = *policy.alloc_policy;
   const size_t slot_size = policy.slot_size;
   const auto [new_ctrl, new_slots] = AllocBackingArray(
-      common, alloc_policy, kNewCapacity, slot_size, /*has_infoz=*/false,
-      /*blocked_element_count=*/0);
+      common, alloc_policy, kNewCapacity, slot_size, /*has_infoz=*/false);
   // Group `common` updates together after `AllocBackingArray` so `inline_data_`
   // is modified in a single load-store sequence.
   common.set_capacity(kNewCapacity);
@@ -2380,6 +2295,7 @@ void* GrowSooTableToNextCapacityAndPrepareInsert(
   PrepareInsertCommon(common);
   ABSL_SWISSTABLE_ASSERT(common.size() == 2);
 
+  const size_t new_hash = unseeded_new_hash ^ common.seed().seed();
   const size_t offset = Resize1To3NewOffset(new_hash);
   InitializeThreeElementsControlBytes(soo_slot_h2, H2(new_hash), offset,
                                       new_ctrl);
@@ -2464,22 +2380,20 @@ void Rehash(CommonFields& common, const PolicyFunctions& __restrict policy,
     }
   }
 
-  // bitor is a faster way of doing `max` here. We will round up to the next
-  // power-of-2-minus-1, so bitor is good enough.
   const size_t new_capacity =
-      NormalizeCapacity(n | SizeToCapacity(common.size()));
-  ValidateMaxCapacity(new_capacity, policy.alloc_policy->key_size,
-                      slot_size);
+      (std::max)(n, CappedReservedCapacity(policy, common.size()));
+  ValidateMaxCapacity(new_capacity, policy.alloc_policy->key_size, slot_size);
   // n == 0 unconditionally rehashes as per the standard.
   if (n == 0 || new_capacity > cap) {
     if (cap == soo_capacity && common.empty()) {
       ResizeEmptyNonAllocatedTableImpl(common, *policy.alloc_policy,
                                        new_capacity,
-                                       /*blocked_element_count=*/0,
-                                       /*force_infoz=*/false);
+                                       /*force_infoz=*/false,
+                                       /*allow_size_returning_new=*/true);
     } else {
       ResizeTableWithSeedChangeImpl(common, policy, new_capacity,
-                                    /*force_sample_soo=*/false);
+                                    /*force_sample_soo=*/false,
+                                    /*allow_size_returning_new=*/true);
     }
   }
   // This is after resize, to ensure that we have completed the allocation and
@@ -2490,6 +2404,7 @@ void Rehash(CommonFields& common, const PolicyFunctions& __restrict policy,
   }
 }
 
+// TODO(b/187512498): make this take advantage of non-power-of-2 capacities.
 void ReclaimExcessCapacityImpl(CommonFields& common,
                                const PolicyFunctions& __restrict policy) {
   common.AssertNotDebugCapacity();
@@ -2527,14 +2442,13 @@ void ReclaimExcessCapacityImpl(CommonFields& common,
     const size_t slot_align_mask = policy.alloc_policy->slot_align_mask;
     const size_t old_bytes =
         RawHashSetLayout(old_capacity, policy.slot_size, slot_align_mask,
-                         /*has_infoz=*/true, common.blocked_element_count())
+                         /*has_infoz=*/true)
             .alloc_size();
     const size_t new_bytes =
         target_capacity == 0
             ? 0
             : RawHashSetLayout(target_capacity, policy.slot_size,
-                               slot_align_mask, /*has_infoz=*/true,
-                               /*blocked_element_count=*/0)
+                               slot_align_mask, /*has_infoz=*/true)
                   .alloc_size();
     ABSL_SWISSTABLE_ASSERT(old_bytes > new_bytes);
     infoz.RecordCompaction(old_bytes - new_bytes);
@@ -2564,7 +2478,9 @@ void Copy(CommonFields& common, const PolicyFunctions& __restrict policy,
     if (soo_enabled) {
       common.set_full_soo();
     } else {
-      ReserveEmptyNonAllocatedTableToFitNewSize(common, policy, 1);
+      ReserveEmptyNonAllocatedTableWithCapacity(
+          common, alloc_policy, SizeToCapacity(1), 1,
+          /*allow_size_returning_new=*/false);
       IncrementSmallSizeNonSoo(common, alloc_policy);
     }
     const size_t other_capacity = other.capacity();
@@ -2590,8 +2506,10 @@ void Copy(CommonFields& common, const PolicyFunctions& __restrict policy,
     return;
   }
 
-  ReserveTableToFitNewSize(common, policy, size);
-  const size_t blocked_element_count = common.blocked_element_count();
+  common.update_for_reserve(size);
+  ReserveEmptyNonAllocatedTableWithCapacity(
+      common, alloc_policy, CappedReservedCapacity(policy, size), size,
+      /*allow_size_returning_new=*/true);
   auto infoz = common.infoz();
   ABSL_SWISSTABLE_ASSERT(other.capacity() > soo_capacity);
   const size_t cap = common.capacity();
@@ -2617,7 +2535,7 @@ void Copy(CommonFields& common, const PolicyFunctions& __restrict policy,
         common.maybe_increment_generation_on_insert();
       });
   common.increment_size(size);
-  ResetGrowthLeft(cap, size + blocked_element_count, common);
+  ResetGrowthLeft(cap, size, common);
 }
 
 void ReserveTableToFitNewSize(CommonFields& common,
@@ -2664,8 +2582,8 @@ void* PrepareInsertLargeImpl(CommonFields& common,
           !common.GetGrowthInfoLowerBound().HasNoDeletedAndGrowthLeft())) {
     return PrepareInsertLargeSlow(common, policy, hash);
   }
-  PrepareInsertCommon(common);
-  common.OverwriteEmptyAsFull();
+  common.IncrementSizeAndOverwriteEmptyAsFull();
+  common.maybe_increment_generation_on_insert();
   const ProbeCapacity probe_capacity(common.capacity_impl());
   const size_t cap = probe_capacity.capacity();
   ABSL_ASSUME(cap > kMaxSmallCapacity);
@@ -2709,7 +2627,7 @@ void* PrepareInsertLargeGenerationsEnabled(
   if (growth_left > 0 && common.should_rehash_for_bug_detection_on_insert()) {
     // Move to a different heap allocation in order to detect bugs.
     ResizeAllocatedTableWithSeedChange(common, policy, cap);
-    hash = recompute_hash(hasher, common.seed().seed());
+    hash = HashForKey(common, hasher, recompute_hash);
     FindInfo target_group;
     std::tie(target_group, mask_empty) =
         find_first_non_full_group(common, hash);
@@ -2804,9 +2722,6 @@ template void Destruct</*kSooEnabled=*/false>(CommonFields& c,
                                               const DtorPolicy& policy);
 
 // Extern template instantiation for inline functions.
-template size_t TryFindNewIndexWithoutProbing(size_t hash, size_t old_index,
-                                              size_t old_capacity,
-                                              size_t new_capacity);
 template void AssertIsFull(const ctrl_t* const& ctrl, const void* slot,
                            GenerationType generation,
                            const GenerationType* generation_ptr,
