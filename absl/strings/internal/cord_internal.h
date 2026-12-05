@@ -24,6 +24,7 @@
 #include <string>
 #include <type_traits>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
 #include "absl/base/config.h"
 #include "absl/base/internal/endian.h"
@@ -610,7 +611,9 @@ class ABSL_ATTRIBUTE_TRIVIAL_ABI InlineData {
 
   void copy_max_inline_to(char* dst) const {
     assert(!is_tree());
-    memcpy(dst, rep_.SanitizerSafeCopy().as_chars(), kMaxInline);
+    const Rep copy = rep_.SanitizerSafeCopy();
+    absl::c_copy(absl::string_view(copy.data, sizeof(copy.data)).substr(1),
+                 dst);
   }
 
   // Initialize this instance to holding the tree value `rep`,
