@@ -43,7 +43,6 @@ cc_library(
     deps = [
         "//absl/base:config",
         "//absl/base:core_headers",
-        "//absl/base:hardening",
         "//absl/base:nullability",
     ],
 )
@@ -109,12 +108,10 @@ cc_library(
         "//absl/base:config",
         "//absl/base:core_headers",
         "//absl/base:endian",
-        "//absl/base:hardening",
         "//absl/base:iterator_traits_internal",
         "//absl/base:nullability",
         "//absl/base:raw_logging_internal",
         "//absl/base:throw_delegate",
-        "//absl/memory",
         "//absl/meta:type_traits",
         "//absl/numeric:bits",
         "//absl/numeric:int128",
@@ -448,8 +445,6 @@ cc_test(
     deps = [
         ":string_view",
         "//absl/base:config",
-        "//absl/base:core_headers",
-        "//absl/base:dynamic_annotations",
         "//absl/meta:type_traits",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
