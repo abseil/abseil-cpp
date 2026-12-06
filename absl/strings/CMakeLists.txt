@@ -77,10 +77,8 @@ absl_cc_library(
     absl::config
     absl::core_headers
     absl::endian
-    absl::hardening
     absl::int128
     absl::iterator_traits_internal
-    absl::memory
     absl::nullability
     absl::raw_logging_internal
     absl::source_location
