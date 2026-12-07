@@ -475,9 +475,8 @@ constexpr size_t CapacityToGrowth(size_t capacity) {
   return capacity - capacity / 8;
 }
 
-// TODO(b/187512498): Remove `SizeToCapacity` once `ReservedSizeToCapacity`,
-// `MaxValidCapacity`, and `ReclaimExcessCapacityImpl` no longer rely on
-// power-of-two capacities.
+// TODO(b/187512498): Remove `SizeToCapacity` once `ReservedSizeToCapacity` and
+// `MaxValidCapacity` no longer rely on power-of-two capacities.
 //
 // Given `size`, "unapplies" the load factor to find the smallest power-of-two
 // minus one capacity that keeps load within the maximum load factor.
