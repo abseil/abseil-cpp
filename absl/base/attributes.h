@@ -228,10 +228,8 @@
 // * ABI compatibility: `[[clang::preserve_most]]` alters the calling convention
 //   without changing C++ name mangling. Linking callers and callees built
 //   with mismatched conventions (for example, Clang >= 17 against GCC or
-//   Clang <= 16) links silently and corrupts registers at runtime. Because of
-//   this cross-TU ABI hazard (and lazy PLT R10 clobbers on older linkers),
-//   this macro is gated on `__GOOGLE_GRTE_VERSION__`, where all linked TUs
-//   use a single homogeneous Clang toolchain and GRTE runtime.
+//   Clang <= 16) links silently and corrupts registers at runtime, so callers
+//   and callees must be built with a compatible Clang toolchain.
 // * This macro is strictly for internal Abseil use and must not be exposed as a
 //   public Abseil API.
 //
@@ -242,9 +240,7 @@
     __clang_major__ >= 17 /* Clang <= 16 workaround (llvm.org/D143425) */ && \
     defined(__x86_64__) /* AArch64 lazy PLT resolver clobbers X10-X15 */ &&  \
     !defined(_WIN32) /* Unsupported on Windows and across DLLs */ &&         \
-    !defined(ABSL_BUILD_DLL) &&                                              \
-    !defined(ABSL_CONSUME_DLL) /* Need GRTE for one ABI & PLT-safe R10 */ && \
-    defined(__GOOGLE_GRTE_VERSION__) && __GOOGLE_GRTE_VERSION__ >= 20180301L
+    !defined(ABSL_BUILD_DLL) && !defined(ABSL_CONSUME_DLL)
 #define ABSL_INTERNAL_PRESERVE_MOST [[clang::preserve_most]]
 #else
 #define ABSL_INTERNAL_PRESERVE_MOST
