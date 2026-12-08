@@ -876,6 +876,52 @@ const crc_internal::CrcCordState* absl_nullable Cord::MaybeGetCrcCordState()
   return &contents_.tree()->crc()->crc_cord_state;
 }
 
+std::optional<crc_internal::CrcCordState> Cord::TakeCrcCordState() {
+  if (!contents_.is_tree()) {
+    return std::nullopt;
+  }
+  CordRep* tree = contents_.as_tree();
+  if (!tree->IsCrc()) {
+    return std::nullopt;
+  }
+  CordRepCrc* crc_rep = tree->crc();
+  CordRep* child = crc_rep->child;
+  if (child == nullptr) {
+    // Untrack before inspecting `refcount.IsOne()`: if a Cordz snapshot is
+    // active, `MaybeUntrackCord` acquires a reference on `crc_rep` so it must
+    // not be moved from or deleted here.
+    CordzInfo::MaybeUntrackCord(contents_.cordz_info());
+    contents_.ResetToEmpty();
+    if (crc_rep->refcount.IsOne()) {
+      std::optional<crc_internal::CrcCordState> state(
+          std::in_place, std::move(crc_rep->crc_cord_state));
+      delete crc_rep;
+      return state;
+    }
+    std::optional<crc_internal::CrcCordState> state(std::in_place,
+                                                    crc_rep->crc_cord_state);
+    CordRep::Unref(crc_rep);
+    return state;
+  }
+  // Reuse kSetExpectedChecksum as the closest Cordz method tag for CRC-node
+  // root transitions.
+  const CordzUpdateScope scope(contents_.cordz_info(),
+                               CordzUpdateTracker::kSetExpectedChecksum);
+  if (crc_rep->refcount.IsOne()) {
+    std::optional<crc_internal::CrcCordState> state(
+        std::in_place, std::move(crc_rep->crc_cord_state));
+    contents_.SetTree(child, scope);
+    delete crc_rep;
+    return state;
+  }
+  std::optional<crc_internal::CrcCordState> state(std::in_place,
+                                                  crc_rep->crc_cord_state);
+  CordRep::Ref(child);
+  contents_.SetTree(child, scope);
+  CordRep::Unref(crc_rep);
+  return state;
+}
+
 std::optional<uint32_t> Cord::ExpectedChecksum() const {
   if (!contents_.is_tree() || !contents_.tree()->IsCrc()) {
     return std::nullopt;

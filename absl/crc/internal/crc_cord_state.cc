@@ -30,38 +30,49 @@ namespace crc_internal {
 
 void CrcCordState::Ref(RefcountedRep* r) {
   assert(r != nullptr);
+  if (r->count.load(std::memory_order_relaxed) == kImmortalCount) {
+    return;
+  }
   r->count.fetch_add(1, std::memory_order_relaxed);
 }
 
 void CrcCordState::Unref(RefcountedRep* r) {
   assert(r != nullptr);
+  if (r->count.load(std::memory_order_relaxed) == kImmortalCount) {
+    return;
+  }
   if (r->count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
     delete r;
   }
 }
 
 CrcCordState::Rep* CrcCordState::mutable_rep() {
-  if (refcounted_rep_->count.load(std::memory_order_acquire) != 1) {
+  const int32_t count = refcounted_rep_->count.load(std::memory_order_acquire);
+  if (count != 1) {
     RefcountedRep* copy = new RefcountedRep;
-    copy->rep = refcounted_rep_->rep;
-    Unref(refcounted_rep_);
+    if (count != kImmortalCount) {
+      copy->rep = refcounted_rep_->rep;
+      Unref(refcounted_rep_);
+    } else {
+      assert(refcounted_rep_->rep.removed_prefix.length == 0);
+      assert(refcounted_rep_->rep.prefix_crc.empty());
+    }
     refcounted_rep_ = copy;
   }
   return &refcounted_rep_->rep;
 }
 
 CrcCordState::RefcountedRep* CrcCordState::RefSharedEmptyRep() {
-  static absl::NoDestructor<CrcCordState::RefcountedRep> empty;
+  static absl::NoDestructor<CrcCordState::RefcountedRep> empty(Immortal{});
 
-  assert(empty->count.load(std::memory_order_relaxed) >= 1);
+  assert(empty->count.load(std::memory_order_relaxed) == kImmortalCount);
   assert(empty->rep.removed_prefix.length == 0);
   assert(empty->rep.prefix_crc.empty());
 
-  Ref(empty.get());
   return empty.get();
 }
 
-CrcCordState::CrcCordState() : refcounted_rep_(new RefcountedRep) {}
+CrcCordState::CrcCordState() : refcounted_rep_(RefSharedEmptyRep()) {}
 
 CrcCordState::CrcCordState(const CrcCordState& other)
     : refcounted_rep_(other.refcounted_rep_) {
