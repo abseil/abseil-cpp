@@ -404,8 +404,8 @@ absl_cc_test(
   DEPS
     absl::algorithm_container
     absl::btree
+    absl::config
     absl::core_headers
-    absl::dynamic_annotations
     absl::flat_hash_map
     absl::hash
     absl::node_hash_map
