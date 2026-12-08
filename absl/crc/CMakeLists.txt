@@ -164,5 +164,6 @@ absl_cc_test(
   DEPS
     absl::crc32c
     absl::crc_cord_state
+    Threads::Threads
     GTest::gtest_main
 )
