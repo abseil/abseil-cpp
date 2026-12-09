@@ -63,7 +63,7 @@ int ApplySubstitutions(
       }
     }
   }
-  result_ptr->append(s.data() + pos, s.size() - pos);
+  StrAppend(result_ptr, s.substr(pos));
   return substitutions;
 }
 
