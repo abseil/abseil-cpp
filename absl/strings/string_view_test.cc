@@ -14,24 +14,9 @@
 
 #include "absl/strings/string_view.h"
 
-#include <array>
-#include <cstddef>
-#include <cstdlib>
 #include <cstring>
-#include <iomanip>
-#include <ios>
-#include <iterator>
-#include <limits>
-#include <map>
-#include <memory>
-#include <sstream>
-#include <string>
-#include <type_traits>
-#include <utility>
 
 #include "gtest/gtest.h"
-#include "absl/base/config.h"
-#include "absl/meta/type_traits.h"
 
 namespace {
 
@@ -57,7 +42,7 @@ TEST(StringViewTest, NullSafeStringView) {
     static const char kHi[] = "hi";
     absl::string_view s = absl::NullSafeStringView(kHi);
     EXPECT_EQ(kHi, s.data());
-    EXPECT_EQ(strlen(kHi), s.size());
+    EXPECT_EQ(std::strlen(kHi), s.size());
     EXPECT_EQ(absl::string_view("hi"), s);
   }
 }
@@ -71,9 +56,9 @@ TEST(StringViewTest, ConstexprNullSafeStringView) {
   }
   {
     static constexpr char kHi[] = "hi";
-    absl::string_view s = absl::NullSafeStringView(kHi);
+    constexpr absl::string_view s = absl::NullSafeStringView(kHi);
     EXPECT_EQ(kHi, s.data());
-    EXPECT_EQ(strlen(kHi), s.size());
+    EXPECT_EQ(std::strlen(kHi), s.size());
     EXPECT_EQ(absl::string_view("hi"), s);
   }
   {

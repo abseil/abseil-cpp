@@ -62,6 +62,8 @@ static_assert(IsViewAndNotOwner<std::string_view>::value,
               "string_view is a view, not an owner");
 static_assert(IsViewAndNotOwner<std::wstring_view>::value,
               "wstring_view is a view, not an owner");
+static_assert(IsLifetimeBoundAssignment<std::string_view, std::string>::value,
+              "lifetimebound assignment not detected");
 
 template <class T, class U>
 struct simple_pair {
