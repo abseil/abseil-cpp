@@ -892,4 +892,47 @@ TEST(MatchTest, FindLongestCommonSuffix) {
             "cde");
 }
 
+TEST(MatchTest, ComputeShortPeriod) {
+  using absl::strings_internal::ComputeShortPeriod;
+  EXPECT_EQ(ComputeShortPeriod(""), size_t{0});
+  EXPECT_EQ(ComputeShortPeriod("a"), size_t{0});
+  EXPECT_EQ(ComputeShortPeriod("aa"), size_t{1});
+  EXPECT_EQ(ComputeShortPeriod("ab"), size_t{0});
+  EXPECT_EQ(ComputeShortPeriod("aaaa"), size_t{1});
+  EXPECT_EQ(ComputeShortPeriod(std::string(200, 'a')), size_t{1});
+  EXPECT_EQ(ComputeShortPeriod("ababab"), size_t{2});
+  EXPECT_EQ(ComputeShortPeriod("abababa"), size_t{2});
+  EXPECT_EQ(ComputeShortPeriod("abcabcab"), size_t{3});
+  EXPECT_EQ(ComputeShortPeriod("dcabdcabdc"), size_t{4});
+
+  // Exact boundary: p == m / 2 vs p == m / 2 + 1 (even and odd lengths).
+  EXPECT_EQ(ComputeShortPeriod("abcdeabcde"), size_t{5});
+  EXPECT_EQ(ComputeShortPeriod("abcdefabcd"), size_t{0});
+  EXPECT_EQ(ComputeShortPeriod("abcdeabcdea"), size_t{5});
+  EXPECT_EQ(ComputeShortPeriod("abcdefabcde"), size_t{0});
+
+  // Near-periodic long strings.
+  std::string ba100;
+  ba100.reserve(200);
+  for (int i = 0; i < 100; ++i) {
+    ba100.append("ba");
+  }
+  EXPECT_EQ(ComputeShortPeriod(ba100 + "c"), size_t{0});
+  EXPECT_EQ(ComputeShortPeriod("c" + ba100), size_t{0});
+  EXPECT_EQ(
+      ComputeShortPeriod(ba100.substr(0, 100) + "c" + ba100.substr(0, 100)),
+      size_t{0});
+
+  // Embedded NUL and high-bit bytes.
+  EXPECT_EQ(ComputeShortPeriod(std::string("a\0\xFF"
+                                           "a\0\xFF"
+                                           "a",
+                                           7)),
+            size_t{3});
+  EXPECT_EQ(ComputeShortPeriod(std::string("a\0\x80"
+                                           "a\0\xFF",
+                                           6)),
+            size_t{0});
+}
+
 }  // namespace
