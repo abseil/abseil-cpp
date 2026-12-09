@@ -1782,6 +1782,61 @@ ABSL_ATTRIBUTE_NOINLINE bool Mutex::ReaderTryLockSlow() {
   return false;
 }
 
+ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE static bool
+TryLockSharedLoopingSlow(Mutex* mu, std::atomic<intptr_t>* mu_word,
+                         intptr_t v) {
+  // Recording events (`kMuEvent` set): retry until acquired or writer/waiter.
+  for (;;) {
+    if ((v & kShared->slow_need_zero) != 0) {
+      PostSynchEvent(mu, SYNCH_EV_READERTRYLOCK_FAILED);
+      ABSL_TSAN_MUTEX_POST_LOCK(mu,
+                                __tsan_mutex_read_lock | __tsan_mutex_try_lock |
+                                    __tsan_mutex_try_lock_failed,
+                                0);
+      return false;
+    }
+    if (mu_word->compare_exchange_weak(v, (kMuReader | v) + kMuOne,
+                                       std::memory_order_acquire,
+                                       std::memory_order_relaxed)) {
+      DebugOnlyLockEnter(mu);
+      PostSynchEvent(mu, SYNCH_EV_READERTRYLOCK_SUCCESS);
+      ABSL_TSAN_MUTEX_POST_LOCK(
+          mu, __tsan_mutex_read_lock | __tsan_mutex_try_lock, 0);
+      return true;
+    }
+  }
+}
+
+bool Mutex::TryLockSharedLooping() {
+  ABSL_TSAN_MUTEX_PRE_LOCK(this,
+                           __tsan_mutex_read_lock | __tsan_mutex_try_lock);
+  intptr_t v = mu_.load(std::memory_order_relaxed);
+  // Loop unboundedly while `mu_` changes under concurrent reader-only traffic,
+  // matching Rust's futex `RwLock::try_read()`. Exit on any writer, waiter, or
+  // event bit.
+  for (;;) {
+    if (ABSL_PREDICT_FALSE((v & (kMuWriter | kMuWait | kMuEvent)) != 0)) {
+      break;
+    }
+    if (ABSL_PREDICT_TRUE(mu_.compare_exchange_weak(
+            v, (kMuReader | v) + kMuOne, std::memory_order_acquire,
+            std::memory_order_relaxed))) {
+      DebugOnlyLockEnter(this);
+      ABSL_TSAN_MUTEX_POST_LOCK(
+          this, __tsan_mutex_read_lock | __tsan_mutex_try_lock, 0);
+      return true;
+    }
+  }
+  if (ABSL_PREDICT_TRUE((v & kMuEvent) == 0)) {
+    ABSL_TSAN_MUTEX_POST_LOCK(this,
+                              __tsan_mutex_read_lock | __tsan_mutex_try_lock |
+                                  __tsan_mutex_try_lock_failed,
+                              0);
+    return false;
+  }
+  return TryLockSharedLoopingSlow(this, &mu_, v);
+}
+
 void Mutex::unlock() {
   ABSL_TSAN_MUTEX_PRE_UNLOCK(this, 0);
   DebugOnlyLockLeave(this);
