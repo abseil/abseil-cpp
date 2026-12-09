@@ -15,6 +15,8 @@
 
 #include <atomic>
 #include <cassert>
+#include <cstddef>
+#include <cstring>
 #include <memory>
 
 #include "absl/base/attributes.h"
@@ -69,6 +71,18 @@ void CordRep::Destroy(CordRep* rep) {
       return;
     }
   }
+}
+
+CordRep* CordRepSubstring::CopyExternal(const CordRep* child, size_t pos,
+                                        size_t n) {
+  assert(child != nullptr);
+  assert(child->IsExternal());
+  assert(n > 0 && n <= kMaxFlatLength);
+  assert(pos <= child->length && n <= child->length - pos);
+  CordRepFlat* flat = CordRepFlat::New(n);
+  flat->length = n;
+  memcpy(flat->Data(), child->external()->base + pos, n);
+  return flat;
 }
 
 }  // namespace cord_internal

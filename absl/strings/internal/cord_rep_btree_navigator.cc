@@ -31,14 +31,10 @@ using ReadResult = CordRepBtreeNavigator::ReadResult;
 
 namespace {
 
-// Returns a `CordRepSubstring` from `rep` starting at `offset` of size `n`.
-// If `rep` is already a `CordRepSubstring` instance, an adjusted instance is
-// created based on the old offset and new offset.
-// Adopts a reference on `rep`. Rep must be a valid data edge. Returns
-// nullptr if `n == 0`, `rep` if `n == rep->length`.
+// Returns a substring (or copied flat) from `rep` starting at `offset` of size
+// `n`. Does not adopt a reference on `rep`. Rep must be a valid data edge.
+// Returns nullptr if `n == 0`, `CordRep::Ref(rep)` if `n == rep->length`.
 // Requires `offset < rep->length` and `offset + n <= rep->length`.
-// TODO(192061034): move to utility library in internal and optimize for small
-// substrings of larger reps.
 inline CordRep* Substring(CordRep* rep, size_t offset, size_t n) {
   assert(n <= rep->length);
   assert(offset < rep->length);
@@ -46,20 +42,7 @@ inline CordRep* Substring(CordRep* rep, size_t offset, size_t n) {
   assert(IsDataEdge(rep));
 
   if (n == 0) return nullptr;
-  if (n == rep->length) return CordRep::Ref(rep);
-
-  if (rep->tag == SUBSTRING) {
-    offset += rep->substring()->start;
-    rep = rep->substring()->child;
-  }
-
-  assert(rep->IsExternal() || rep->IsFlat());
-  CordRepSubstring* substring = new CordRepSubstring();
-  substring->length = n;
-  substring->tag = SUBSTRING;
-  substring->start = offset;
-  substring->child = CordRep::Ref(rep);
-  return substring;
+  return CordRepSubstring::Substring(rep, offset, n);
 }
 
 inline CordRep* Substring(CordRep* rep, size_t offset) {

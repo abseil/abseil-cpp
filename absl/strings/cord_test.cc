@@ -4227,3 +4227,110 @@ TEST(CordThreeWayComparisonTest, CompareCordsAndStringViews) {
             std::strong_ordering::greater);
 #endif
 }
+
+TEST(CordSubstringCopyOutTest, SmallSubcordCopiesOutAndReleasesExternal) {
+  std::string backing(64 * 1024, 'a');
+  for (size_t i = 0; i < backing.size(); ++i) {
+    backing[i] = static_cast<char>('a' + (i % 26));
+  }
+  bool released = false;
+  absl::Cord sub;
+  {
+    absl::Cord parent = absl::MakeCordFromExternal(
+        backing, [&released](absl::string_view) { released = true; });
+    sub = parent.Subcord(1234, 256);
+    EXPECT_FALSE(released);
+  }
+  EXPECT_TRUE(released);
+  EXPECT_EQ(sub, backing.substr(1234, 256));
+  EXPECT_LT(sub.EstimatedMemoryUsage(), 1024u);
+}
+
+TEST(CordSubstringCopyOutTest, SmallSliceFromFlatStaysZeroCopy) {
+  std::string backing(4000, 'x');
+  absl::Cord parent(backing);
+  absl::Cord sub = parent.Subcord(100, 128);
+  EXPECT_EQ(sub, backing.substr(100, 128));
+  EXPECT_EQ(sub.size(), 128u);
+}
+
+TEST(CordSubstringCopyOutTest, SparseExternalSubcordCopiesOutUpToMaxFlat) {
+  std::string backing(64 * 1024, 'b');
+  for (size_t i = 0; i < backing.size(); ++i) {
+    backing[i] = static_cast<char>('A' + (i % 26));
+  }
+  // 2 KiB out of 64 KiB (3.1% <= 12.5%): copies out into a single flat.
+  bool released = false;
+  absl::Cord sub;
+  {
+    absl::Cord parent = absl::MakeCordFromExternal(
+        backing, [&released](absl::string_view) { released = true; });
+    sub = parent.Subcord(8192, 2048);
+  }
+  EXPECT_TRUE(released);
+  EXPECT_EQ(sub, backing.substr(8192, 2048));
+  EXPECT_TRUE(sub.TryFlat().has_value());
+  EXPECT_LT(sub.EstimatedMemoryUsage(), 4096u);
+
+  // 16 KiB out of 64 KiB (25% > 12.5%): stays zero-copy shared.
+  released = false;
+  {
+    absl::Cord parent = absl::MakeCordFromExternal(
+        backing, [&released](absl::string_view) { released = true; });
+    sub = parent.Subcord(8192, 16 * 1024);
+  }
+  EXPECT_FALSE(released);
+  EXPECT_EQ(sub, backing.substr(8192, 16 * 1024));
+  sub.Clear();
+  EXPECT_TRUE(released);
+}
+
+TEST(CordSubstringCopyOutTest, RemovePrefixAndSuffixReleasePinnedExternal) {
+  std::string backing(64 * 1024, 'c');
+  {
+    bool released = false;
+    absl::Cord cord = absl::MakeCordFromExternal(
+        backing, [&released](absl::string_view) { released = true; });
+    // First trim keeps > 12.5%, so external remains pinned.
+    cord.RemovePrefix(4096);
+    EXPECT_FALSE(released);
+    // Second trim drops remaining length to 1024 B (<= 1/8 of 64 KiB),
+    // triggering copy-out and releasing the external buffer.
+    cord.RemovePrefix(cord.size() - 1024);
+    EXPECT_TRUE(released);
+    EXPECT_EQ(cord.size(), 1024u);
+    EXPECT_EQ(cord, backing.substr(backing.size() - 1024, 1024));
+  }
+  {
+    bool released = false;
+    absl::Cord cord = absl::MakeCordFromExternal(
+        backing, [&released](absl::string_view) { released = true; });
+    cord.RemoveSuffix(4096);
+    EXPECT_FALSE(released);
+    cord.RemoveSuffix(cord.size() - 1024);
+    EXPECT_TRUE(released);
+    EXPECT_EQ(cord.size(), 1024u);
+    EXPECT_EQ(cord, backing.substr(0, 1024));
+  }
+}
+
+TEST(CordSubstringCopyOutTest, AdvanceAndReadStraddlingSmallSliceReleasesParents) {
+  std::string buf1(64 * 1024, 'm');
+  std::string buf2(64 * 1024, 'n');
+  bool released1 = false;
+  bool released2 = false;
+  absl::Cord frag;
+  {
+    absl::Cord cord = absl::MakeCordFromExternal(
+        buf1, [&released1](absl::string_view) { released1 = true; });
+    cord.Append(absl::MakeCordFromExternal(
+        buf2, [&released2](absl::string_view) { released2 = true; }));
+    auto it = cord.char_begin();
+    absl::Cord::Advance(&it, buf1.size() - 100);
+    frag = absl::Cord::AdvanceAndRead(&it, 250);
+  }
+  EXPECT_TRUE(released1);
+  EXPECT_TRUE(released2);
+  EXPECT_TRUE(frag.TryFlat().has_value());
+  EXPECT_EQ(frag, std::string(100, 'm') + std::string(150, 'n'));
+}

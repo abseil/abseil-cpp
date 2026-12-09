@@ -111,47 +111,23 @@ void DumpAll(const CordRep* rep,
   }
 }
 
-// TODO(b/192061034): add 'bytes to copy' logic to avoid large slop on substring
-// small data out of large reps, and general efficiency of 'always copy small
-// data'. Consider making this a cord rep internal library function.
-CordRepSubstring* CreateSubstring(CordRep* rep, size_t offset, size_t n) {
-  assert(n != 0);
-  assert(offset + n <= rep->length);
-  assert(offset != 0 || n != rep->length);
-
-  if (rep->tag == SUBSTRING) {
-    CordRepSubstring* substring = rep->substring();
-    offset += substring->start;
-    rep = CordRep::Ref(substring->child);
-    CordRep::Unref(substring);
-  }
-  assert(rep->IsExternal() || rep->IsFlat());
-  CordRepSubstring* substring = new CordRepSubstring();
-  substring->length = n;
-  substring->tag = SUBSTRING;
-  substring->start = offset;
-  substring->child = rep;
-  return substring;
-}
-
-// TODO(b/192061034): consider making this a cord rep library function.
 inline CordRep* MakeSubstring(CordRep* rep, size_t offset, size_t n) {
   if (n == rep->length) return rep;
   if (n == 0) return CordRep::Unref(rep), nullptr;
-  return CreateSubstring(rep, offset, n);
+  return CordRepSubstring::SubstringAdopt(rep, offset, n);
 }
 
-// TODO(b/192061034): consider making this a cord rep library function.
 inline CordRep* MakeSubstring(CordRep* rep, size_t offset) {
   if (offset == 0) return rep;
-  return CreateSubstring(rep, offset, rep->length - offset);
+  return CordRepSubstring::SubstringAdopt(rep, offset, rep->length - offset);
 }
 
 // Resizes `edge` to the provided `length`. Adopts a reference on `edge`.
 // This method directly returns `edge` if `length` equals `edge->length`.
 // If `is_mutable` is set to true, this function may return `edge` with
 // `edge->length` set to the new length depending on the type and size of
-// `edge`. Otherwise, this function returns a new CordRepSubstring value.
+// `edge`. Otherwise, this function returns a new CordRepSubstring or copied
+// CordRepFlat value.
 // Requires `length > 0 && length <= edge->length`.
 CordRep* ResizeEdge(CordRep* edge, size_t length, bool is_mutable) {
   assert(length > 0);
@@ -160,11 +136,15 @@ CordRep* ResizeEdge(CordRep* edge, size_t length, bool is_mutable) {
   if (length >= edge->length) return edge;
 
   if (is_mutable && (edge->tag >= FLAT || edge->tag == SUBSTRING)) {
-    edge->length = length;
-    return edge;
+    const CordRep* child =
+        edge->IsSubstring() ? edge->substring()->child : edge;
+    if (!CordRepSubstring::ShouldCopy(child, length)) {
+      edge->length = length;
+      return edge;
+    }
   }
 
-  return CreateSubstring(edge, 0, length);
+  return CordRepSubstring::SubstringAdopt(edge, 0, length);
 }
 
 template <EdgeType edge_type>

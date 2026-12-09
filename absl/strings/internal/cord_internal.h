@@ -65,7 +65,13 @@ inline void enable_shallow_subcords(bool enable) {
 
 enum Constants {
   // Prefer copying blocks of at most this size, otherwise reference count.
-  kMaxBytesToCopy = 511
+  kMaxBytesToCopy = 511,
+  // Minimum external rep size before sparse substring copy-out triggers, so
+  // small external buffers (< 4 KiB) keep zero-copy sharing.
+  kMinExternalBytesToCopyOut = 4096,
+  // Max slice length copied out of an external rep when utilization is <= 1/8
+  // (equals kMaxFlatLength = 4096 - 16 so the copy fits in one standard flat).
+  kMaxExternalSubstringBytesToCopy = 4080,
 };
 
 // Emits a fatal error "Unexpected node type: xyz" and aborts the program.
@@ -313,13 +319,23 @@ struct CordRepSubstring : public CordRep {
   // `n > 0 && n < length && n + pos <= length`
   static inline CordRepSubstring* Create(CordRep* child, size_t pos, size_t n);
 
-  // Creates a substring of `rep`. Does not adopt a reference on `rep`.
+  // Returns true if taking a substring of length `n` from unwrapped flat or
+  // external node `child` should copy into a fresh flat rather than creating a
+  // CordRepSubstring that pins a much larger external buffer.
+  static inline bool ShouldCopy(const CordRep* child, size_t n);
+
+  // Copies `[pos, pos + n)` from external node `child` into a fresh flat.
+  ABSL_ATTRIBUTE_NOINLINE static CordRep* CopyExternal(const CordRep* child,
+                                                       size_t pos, size_t n);
+
+  // Creates a substring of `rep` (or copies into a new flat when `ShouldCopy`
+  // holds). Does not adopt a reference on `rep`.
   // Requires `IsDataEdge(rep) && n > 0 && pos + n <= rep->length`.
-  // If `n == rep->length` then this method returns `CordRep::Ref(rep)`
-  // If `rep` is a substring of a flat or external node, then this method will
-  // return a new substring of that flat or external node with `pos` adjusted
-  // with the original `start` position.
+  // If `n == rep->length` then this method returns `CordRep::Ref(rep)`.
   static inline CordRep* Substring(CordRep* rep, size_t pos, size_t n);
+
+  // Same as `Substring`, except adopts a reference on `rep`.
+  static inline CordRep* SubstringAdopt(CordRep* rep, size_t pos, size_t n);
 };
 
 // Type for function pointer that will invoke the releaser function and also
@@ -406,6 +422,15 @@ inline CordRepSubstring* CordRepSubstring::Create(CordRep* child, size_t pos,
   return rep;
 }
 
+inline bool CordRepSubstring::ShouldCopy(const CordRep* child, size_t n) {
+  assert(child != nullptr);
+  assert(child->IsExternal() || child->IsFlat());
+  return ABSL_PREDICT_FALSE(child->IsExternal() &&
+                            child->length >= kMinExternalBytesToCopyOut &&
+                            n <= kMaxExternalSubstringBytesToCopy &&
+                            n <= child->length / 8);
+}
+
 inline CordRep* CordRepSubstring::Substring(CordRep* rep, size_t pos,
                                             size_t n) {
   assert(rep != nullptr);
@@ -417,11 +442,41 @@ inline CordRep* CordRepSubstring::Substring(CordRep* rep, size_t pos,
     pos += rep->substring()->start;
     rep = rep->substring()->child;
   }
+  if (ShouldCopy(rep, n)) {
+    return CopyExternal(rep, pos, n);
+  }
   CordRepSubstring* substr = new CordRepSubstring();
   substr->length = n;
   substr->tag = SUBSTRING;
   substr->start = pos;
   substr->child = CordRep::Ref(rep);
+  return substr;
+}
+
+inline CordRep* CordRepSubstring::SubstringAdopt(CordRep* rep, size_t pos,
+                                                 size_t n) {
+  assert(rep != nullptr);
+  assert(n != 0);
+  assert(pos < rep->length);
+  assert(n <= rep->length - pos);
+  if (n == rep->length) return rep;
+  if (rep->IsSubstring()) {
+    CordRepSubstring* substring = rep->substring();
+    pos += substring->start;
+    rep = CordRep::Ref(substring->child);
+    CordRep::Unref(substring);
+  }
+  assert(rep->IsExternal() || rep->IsFlat());
+  if (ShouldCopy(rep, n)) {
+    CordRep* flat = CopyExternal(rep, pos, n);
+    CordRep::Unref(rep);
+    return flat;
+  }
+  CordRepSubstring* substr = new CordRepSubstring();
+  substr->length = n;
+  substr->tag = SUBSTRING;
+  substr->start = pos;
+  substr->child = rep;
   return substr;
 }
 

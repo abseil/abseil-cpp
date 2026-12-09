@@ -679,8 +679,16 @@ void Cord::RemovePrefix(size_t n) {
       tree = tree->btree()->SubTree(n, tree->length - n);
       CordRep::Unref(old);
     } else if (tree->IsSubstring() && tree->refcount.IsOne()) {
-      tree->substring()->start += n;
-      tree->length -= n;
+      const size_t new_len = tree->length - n;
+      if (CordRepSubstring::ShouldCopy(tree->substring()->child, new_len)) {
+        CordRep* rep = CordRepSubstring::CopyExternal(
+            tree->substring()->child, tree->substring()->start + n, new_len);
+        CordRep::Unref(tree);
+        tree = rep;
+      } else {
+        tree->substring()->start += n;
+        tree->length = new_len;
+      }
     } else {
       CordRep* rep = CordRepSubstring::Substring(tree, n, tree->length - n);
       CordRep::Unref(tree);
@@ -709,7 +717,16 @@ void Cord::RemoveSuffix(size_t n) {
       tree = CordRepBtree::RemoveSuffix(tree->btree(), n);
     } else if (!tree->IsExternal() && tree->refcount.IsOne()) {
       assert(tree->IsFlat() || tree->IsSubstring());
-      tree->length -= n;
+      const size_t new_len = tree->length - n;
+      if (tree->IsSubstring() &&
+          CordRepSubstring::ShouldCopy(tree->substring()->child, new_len)) {
+        CordRep* rep = CordRepSubstring::CopyExternal(
+            tree->substring()->child, tree->substring()->start, new_len);
+        CordRep::Unref(tree);
+        tree = rep;
+      } else {
+        tree->length = new_len;
+      }
     } else {
       CordRep* rep = CordRepSubstring::Substring(tree, 0, tree->length - n);
       CordRep::Unref(tree);
@@ -1231,12 +1248,34 @@ Cord Cord::ChunkIterator::AdvanceAndReadBytes(size_t n) {
 
   if (btree_reader_) {
     size_t chunk_size = current_chunk_.size();
-    if (n <= chunk_size && n <= kMaxBytesToCopy) {
-      subcord = Cord(current_chunk_.substr(0, n), method);
-      if (n < chunk_size) {
-        current_chunk_.remove_prefix(n);
+    if (n <= kMaxBytesToCopy) {
+      if (n <= chunk_size) {
+        subcord = Cord(current_chunk_.substr(0, n), method);
+        if (n < chunk_size) {
+          current_chunk_.remove_prefix(n);
+        } else {
+          current_chunk_ = btree_reader_.Next();
+        }
       } else {
-        current_chunk_ = btree_reader_.Next();
+        CordRepFlat* flat = CordRepFlat::New(n);
+        flat->length = n;
+        char* dst = flat->Data();
+        size_t rem = n;
+        while (rem > chunk_size) {
+          memcpy(dst, current_chunk_.data(), chunk_size);
+          dst += chunk_size;
+          rem -= chunk_size;
+          current_chunk_ = btree_reader_.Next();
+          chunk_size = current_chunk_.size();
+        }
+        memcpy(dst, current_chunk_.data(), rem);
+        if (rem < chunk_size) {
+          current_chunk_.remove_prefix(rem);
+        } else {
+          current_chunk_ = btree_reader_.Next();
+        }
+        VerifyTree(flat);
+        subcord.contents_.EmplaceTree(flat, method);
       }
     } else {
       CordRep* rep;
