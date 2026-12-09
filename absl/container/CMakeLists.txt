@@ -834,6 +834,7 @@ absl_cc_library(
     absl::hashtable_control_bytes
     absl::hashtable_debug_hooks
     absl::hashtablez_sampler
+    absl::int128
     absl::iterator_traits_internal
     absl::memory
     absl::meta
