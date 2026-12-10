@@ -32,10 +32,13 @@ absl_cc_library(
 # Internal-only target, do not depend on directly.
 absl_cc_library(
   NAME
-    errno_saver
+    base_cpu_detect
   HDRS
-    "internal/errno_saver.h"
+    "internal/cpu_detect.h"
+  SRCS
+    "internal/cpu_detect.cc"
   DEPS
+    absl::base
     absl::config
   COPTS
     ${ABSL_DEFAULT_COPTS}
@@ -44,18 +47,11 @@ absl_cc_library(
 # Internal-only target, do not depend on directly.
 absl_cc_library(
   NAME
-    base_cpu_detect
+    errno_saver
   HDRS
-    "internal/cpu_detect.h"
-    "internal/cpu_detect_internal.h"
-  SRCS
-    "internal/cpu_detect_arm.cc"
-    "internal/cpu_detect_other.cc"
-    "internal/cpu_detect_ppc.cc"
-    "internal/cpu_detect_x86.cc"
+    "internal/errno_saver.h"
   DEPS
     absl::config
-    absl::errno_saver
   COPTS
     ${ABSL_DEFAULT_COPTS}
 )
