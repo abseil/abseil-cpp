@@ -148,11 +148,13 @@ TEST(CpuDetectTest, MatchesCompilerBuiltinCpuSupportsOnLinuxX86) {
 
 TEST(CpuDetectTest, MatchesCompilerBuiltinCpuSupportsOnLinuxPpc) {
   // glibc 2.23 added PowerPC __builtin_cpu_supports() AT_HWCAP2 support.
-#if defined(ABSL_INTERNAL_CPU_DETECT_PPC) && defined(__linux__) &&        \
-    defined(__GLIBC__) &&                                                 \
-    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 23)) &&       \
-    ((defined(__clang__) && ABSL_HAVE_BUILTIN(__builtin_cpu_supports)) || \
-     defined(__BUILTIN_CPU_SUPPORTS__))
+  // Using Clang with glibc >= 2.23 and GNU ld >= 2.44 however causes
+  // a link error, see:
+  // https://github.com/llvm/llvm-project/issues/251206.
+#if defined(ABSL_INTERNAL_CPU_DETECT_PPC) && defined(__linux__) && \
+    defined(__GLIBC__) &&                                           \
+    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 23)) && \
+    defined(__BUILTIN_CPU_SUPPORTS__)
   const CpuFeatures f = GetCpuFeatures();
   const bool builtin_vsx = __builtin_cpu_supports("vsx") != 0;
   const bool builtin_vcrypto = builtin_vsx &&
