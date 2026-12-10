@@ -197,7 +197,10 @@ void VerifyMiddleSizeTableLayout(size_t capacity, size_t slot_size,
   RawHashSetLayout layout(capacity, slot_size,
                           /*slot_align_mask=*/slot_align - 1, has_infoz,
                           blocked_element_count);
-  EXPECT_EQ(layout.control_offset(), padding + NumGenerationBytes());
+  const size_t size_hi_bytes =
+      capacity >= kMinCapacityWithSizeHi ? sizeof(uint64_t) : 0;
+  EXPECT_EQ(layout.control_offset(),
+            padding + size_hi_bytes + NumGenerationBytes());
   size_t expected_slot_offset =
       layout.control_offset() + NumControlBytes(capacity);
   EXPECT_LT(padding, slot_align);
@@ -234,7 +237,7 @@ TEST(RawHashSetLayout, SmallWithInfoZ) {
     RawHashSetLayout layout(1, /*slot_size=*/1, /*slot_align_mask=*/0,
                             /*has_infoz=*/true, /*blocked_element_count=*/0);
     EXPECT_EQ(layout.control_offset(),
-              // growth_info is always 8 bytes for sampled tables.
+              // Packed growth_left_overflow and size_hi occupy 8 bytes total.
               8 + sizeof(HashtablezInfoHandle) + NumGenerationBytes());
     EXPECT_EQ(layout.slot_offset(), layout.control_offset());
     EXPECT_EQ(layout.alloc_size(), layout.slot_offset() + 1);
@@ -248,10 +251,10 @@ TEST(RawHashSetLayout, SmallWithInfoZ) {
                             /*has_infoz=*/true, /*blocked_element_count=*/0);
     size_t padding = NumGenerationBytes() == 0 ? 1 : 0;
     padding += sizeof(HashtablezInfoHandle) == 4 ? 0 : 4;
-    EXPECT_EQ(layout.control_offset(),
-              // growth_info is always 8 bytes for sampled tables.
-              /*growth*/ 8 + sizeof(HashtablezInfoHandle) + padding +
-                  NumGenerationBytes());
+    EXPECT_EQ(
+        layout.control_offset(),
+        // Packed growth_left_overflow and size_hi occupy 8 bytes total.
+        8 + sizeof(HashtablezInfoHandle) + padding + NumGenerationBytes());
     size_t expected_slot_offset =
         layout.control_offset() + NumControlBytes(kCapacity);
     EXPECT_EQ(expected_slot_offset % kAlignment, 0);
@@ -274,6 +277,7 @@ void VerifyLargeTableLayout(size_t capacity, size_t slot_size,
                           /*slot_align_mask=*/slot_align - 1, has_infoz,
                           blocked_element_count);
   size_t padding = NumGenerationBytes() == 0 ? 1 : 0;
+  // Packed growth_left_overflow and size_hi occupy 8 bytes total.
   EXPECT_EQ(layout.control_offset(),
             padding + (has_infoz ? 8 + sizeof(HashtablezInfoHandle) : 8) +
                 NumGenerationBytes());
@@ -438,7 +442,10 @@ class GrowthInfoAllocator {
  public:
   explicit GrowthInfoAllocator(size_t capacity) {
     if (capacity <= GrowthInfoLowerBound::kMaxGrowthLeftLowerBound) {
-      SanitizerPoisonMemoryRegion(control_.data(), 8);
+      SanitizerPoisonMemoryRegion(control_.data(), 4);
+    }
+    if (capacity < kMinCapacityWithSizeHi) {
+      SanitizerPoisonMemoryRegion(control_.data() + 4, 4);
     }
     SanitizerPoisonMemoryRegion(control_.data() + kControlStart, 1);
     if constexpr (NumGenerationBytes() > 0) {
@@ -622,6 +629,7 @@ TEST(GrowthInfoViewTest, HasDeletedAndGrowthLeft) {
 
 TEST(GrowthInfoViewTest, BigCapacityGrowthOverflow) {
   constexpr size_t kCapacity = 255;
+  constexpr size_t kOverflowUnit = 64;
   for (bool has_deleted : {true, false}) {
     SCOPED_TRACE(testing::Message() << "has_deleted: " << has_deleted);
     GrowthInfoAllocator growth_info(kCapacity);
@@ -644,11 +652,11 @@ TEST(GrowthInfoViewTest, BigCapacityGrowthOverflow) {
               GrowthInfoLowerBound::kMaxGrowthLeftLowerBound);
     EXPECT_EQ(growth_info->GetGrowthInfoLowerBound().HasNoDeleted(),
               !has_deleted);
-    for (size_t i = 1; i <= 10; ++i) {
+    for (size_t i = 1; i <= 70; ++i) {
       growth_info->OverwriteFullAsEmpty();
-      // LowerBound stayed the same, but total increased.
+      // Carrying at 127 resets lower bound to 64 and increments overflow by 1.
       ASSERT_EQ(growth_info->GetGrowthLeftLowerBound(),
-                GrowthInfoLowerBound::kMaxGrowthLeftLowerBound);
+                kOverflowUnit + ((i - 1) % kOverflowUnit));
       ASSERT_EQ(growth_info->GetGrowthLeftTotalSlow(kCapacity),
                 GrowthInfoLowerBound::kMaxGrowthLeftLowerBound + i);
       ASSERT_EQ(growth_info->GetGrowthInfoLowerBound().HasNoDeleted(),
@@ -659,7 +667,9 @@ TEST(GrowthInfoViewTest, BigCapacityGrowthOverflow) {
 
 TEST(GrowthInfoViewTest, RebalanceOnInsert) {
   constexpr size_t kCapacity = 511;
+  constexpr size_t kOverflowUnit = 64;
   constexpr size_t kOrigGrowthLeft = 260;
+  constexpr size_t kInitialLowerBound = 68;
   for (bool has_deleted : {false, true}) {
     SCOPED_TRACE(testing::Message() << "has_deleted: " << has_deleted);
     GrowthInfoAllocator growth_info(kCapacity);
@@ -684,46 +694,30 @@ TEST(GrowthInfoViewTest, RebalanceOnInsert) {
           }
         };
 
-    EXPECT_EQ(growth_info->GetGrowthLeftLowerBound(),
-              GrowthInfoLowerBound::kMaxGrowthLeftLowerBound);
+    EXPECT_EQ(growth_info->GetGrowthLeftLowerBound(), kInitialLowerBound);
     EXPECT_EQ(growth_info->GetGrowthLeftTotalSlow(kCapacity), kOrigGrowthLeft);
     EXPECT_EQ(growth_info->GetGrowthInfoLowerBound().HasNoDeleted(),
               !has_deleted);
-    for (size_t i = 0; i < GrowthInfoLowerBound::kMaxGrowthLeftLowerBound;
-         ++i) {
+    for (size_t i = 0; i < kInitialLowerBound; ++i) {
       growth_info->OverwriteEmptyAsFull();
       check_no_rebalance_if_growth_left_with_deleted(growth_info);
     }
     EXPECT_TRUE(has_no_growth(growth_info->GetGrowthInfoLowerBound()));
-    {
+    size_t remaining = kOrigGrowthLeft - kInitialLowerBound;
+    while (remaining > 0) {
       auto lower_bound = growth_info->RebalanceGrowthLeftLowerBound(kCapacity);
-      EXPECT_EQ(lower_bound.GetGrowthLeft(), 127);
+      EXPECT_EQ(lower_bound.GetGrowthLeft(), kOverflowUnit);
       EXPECT_EQ(lower_bound.HasNoDeleted(), !has_deleted);
+      EXPECT_FALSE(has_no_growth(growth_info->GetGrowthInfoLowerBound()));
+      EXPECT_EQ(growth_info->GetGrowthLeftLowerBound(), kOverflowUnit);
+      EXPECT_EQ(growth_info->GetGrowthLeftTotalSlow(kCapacity), remaining);
+      for (size_t i = 0; i < kOverflowUnit; ++i) {
+        growth_info->OverwriteEmptyAsFull();
+        check_no_rebalance_if_growth_left_with_deleted(growth_info);
+      }
+      remaining -= kOverflowUnit;
+      EXPECT_TRUE(has_no_growth(growth_info->GetGrowthInfoLowerBound()));
     }
-
-    EXPECT_EQ(growth_info->GetGrowthLeftLowerBound(), 127);
-    EXPECT_EQ(growth_info->GetGrowthLeftTotalSlow(kCapacity),
-              kOrigGrowthLeft - 127);
-    for (size_t i = 0; i < 127; ++i) {
-      growth_info->OverwriteEmptyAsFull();
-      check_no_rebalance_if_growth_left_with_deleted(growth_info);
-    }
-    EXPECT_TRUE(has_no_growth(growth_info->GetGrowthInfoLowerBound()));
-    constexpr size_t kSmallGrowthLeft = kOrigGrowthLeft - 127 * 2;
-    {
-      auto lower_bound = growth_info->RebalanceGrowthLeftLowerBound(kCapacity);
-      EXPECT_EQ(lower_bound.GetGrowthLeft(), kSmallGrowthLeft);
-      EXPECT_EQ(lower_bound.HasNoDeleted(), !has_deleted);
-    }
-    EXPECT_FALSE(has_no_growth(growth_info->GetGrowthInfoLowerBound()));
-
-    EXPECT_EQ(growth_info->GetGrowthLeftLowerBound(), kSmallGrowthLeft);
-    EXPECT_EQ(growth_info->GetGrowthLeftTotalSlow(kCapacity), kSmallGrowthLeft);
-    for (size_t i = 0; i < kSmallGrowthLeft; ++i) {
-      growth_info->OverwriteEmptyAsFull();
-      check_no_rebalance_if_growth_left_with_deleted(growth_info);
-    }
-    EXPECT_TRUE(has_no_growth(growth_info->GetGrowthInfoLowerBound()));
     {
       auto lower_bound = growth_info->RebalanceGrowthLeftLowerBound(kCapacity);
       EXPECT_EQ(lower_bound.GetGrowthLeft(), 0);
@@ -929,12 +923,27 @@ TEST(HashtableDataTest, RawData) {
 TEST(HashtableDataTest, HashtableInlineDataCapacity) {
   HashtableInlineData data(HashtableCapacity(0), no_seed_empty_tag_t{});
   EXPECT_EQ(data.capacity().capacity(), 0);
-  EXPECT_EQ(data.size(), 0);
+  EXPECT_EQ(data.size_lo(), 0);
   EXPECT_TRUE(data.empty());
 
   for (size_t i = 0, cap = 0; i < 20; ++i, cap = NextCapacity(cap)) {
     data.set_capacity(cap);
     ASSERT_EQ(data.capacity().capacity(), cap);
+    ASSERT_EQ(data.is_small(), IsSmallCapacity(cap));
+    ASSERT_EQ(data.has_size_hi(), cap >= kMinCapacityWithSizeHi);
+  }
+
+  if constexpr (sizeof(size_t) == 8) {
+    const size_t max_capacity = static_cast<size_t>(kMaxNumPositions - 1);
+    data.set_size_lo(HashtableInlineData::kMaxSizeLo);
+    data.init_blocked_element_count(
+        HashtableInlineData::kMaxBlockedElementCount);
+    data.set_capacity(max_capacity);
+    ASSERT_EQ(data.capacity().capacity(), max_capacity);
+    ASSERT_EQ(data.size_lo(), HashtableInlineData::kMaxSizeLo);
+    ASSERT_EQ(data.blocked_element_count(),
+              HashtableInlineData::kMaxBlockedElementCount);
+    data.set_blocked_element_count_to_zero();
   }
 
   // Test overload from `HashtableCapacity` object.
@@ -946,33 +955,100 @@ TEST(HashtableDataTest, HashtableInlineDataCapacity) {
   auto reentrance = HashtableCapacity::CreateReentrance();
   data.set_capacity(reentrance);
   EXPECT_TRUE(data.capacity().IsReentrance());
+  EXPECT_FALSE(HashtableCapacity::FromRawData(0).IsValid());
 }
 
 TEST(HashtableDataTest, HashtableInlineDataSize) {
   HashtableInlineData data(HashtableCapacity(0), no_seed_empty_tag_t{});
-  EXPECT_EQ(data.size(), 0);
-  data.increment_size();
-  EXPECT_EQ(data.size(), 1);
+  EXPECT_EQ(data.size_lo(), 0);
+  EXPECT_TRUE(data.empty());
+  data.increment_size_lo();
+  EXPECT_EQ(data.size_lo(), 1);
+  EXPECT_FALSE(data.empty());
+  EXPECT_FALSE(data.empty_when_small());
+
+  data.set_size_lo(HashtableInlineData::kMaxSizeLo);
+  EXPECT_EQ(data.size_lo(), HashtableInlineData::kMaxSizeLo);
   EXPECT_FALSE(data.empty());
 
-  data.increment_size(5);
-  EXPECT_EQ(data.size(), 6);
-
-  data.decrement_size();
-  EXPECT_EQ(data.size(), 5);
-
-  constexpr size_t kHugeIncrement =
-      (size_t(1) << (sizeof(size_t) == 4
-                         ? 31
-                         : HashtableInlineData::kSizeBitCount - 2));
-  data.increment_size(kHugeIncrement);
-  EXPECT_EQ(data.size(), kHugeIncrement + 5);
+  data.decrement_size_lo();
+  EXPECT_EQ(data.size_lo(), HashtableInlineData::kMaxSizeLo - 1);
 
   EXPECT_FALSE(data.has_infoz());
   data.set_has_infoz();
-  data.set_size(10);
-  EXPECT_EQ(data.size(), 10);
+  data.set_size_lo(10);
+  EXPECT_EQ(data.size_lo(), 10);
   EXPECT_TRUE(data.has_infoz());
+}
+
+TEST(HashtableDataTest, CommonFieldsSizeCarryAndBorrow) {
+  constexpr size_t kSizeHiUnit = size_t{1} << HashtableInlineData::kSizeHiShift;
+  for (size_t capacity : {size_t{7}, size_t{63}, size_t{127}, size_t{1023}}) {
+    GrowthInfoAllocator common(capacity);
+    common->set_size_to_zero();
+    EXPECT_TRUE(common->empty());
+    const size_t max_size = (std::min)(capacity, size_t{200});
+    for (size_t i = 1; i <= max_size; ++i) {
+      common->increment_size();
+      ASSERT_EQ(common->size(), i);
+      ASSERT_FALSE(common->empty());
+      ASSERT_GT(common->inline_data_for_testing().size_lo(), 0u);
+    }
+    for (size_t i = max_size; i > 0; --i) {
+      common->decrement_size();
+      ASSERT_EQ(common->size(), i - 1);
+      ASSERT_EQ(common->empty(), i == 1);
+      ASSERT_EQ(common->inline_data_for_testing().size_lo() == 0, i == 1);
+    }
+    EXPECT_TRUE(common->empty());
+  }
+
+  GrowthInfoAllocator common(/*capacity=*/1023);
+  const auto expect_size = [&](size_t size_hi, size_t size_lo) {
+    const size_t expected = size_hi * kSizeHiUnit + size_lo;
+    EXPECT_EQ(common->size(), expected);
+    EXPECT_EQ(common->size_hi_for_testing(), size_hi);
+    EXPECT_EQ(common->inline_data_for_testing().size_lo(), size_lo);
+    EXPECT_EQ(common->empty(), expected == 0);
+  };
+  common->set_size(0);
+  expect_size(0, 0);
+  common->set_size(kSizeHiUnit);
+  expect_size(0, kSizeHiUnit);
+  common->set_size(1);
+  expect_size(0, 1);
+  common->decrement_size();
+  expect_size(0, 0);
+
+  // Borrow from `size_hi`, carry back into `size_hi`, and verify hysteresis.
+  common->set_size(kSizeHiUnit + 1);
+  expect_size(1, 1);
+  common->decrement_size();
+  expect_size(0, kSizeHiUnit);
+  common->increment_size();
+  expect_size(0, kSizeHiUnit + 1);
+  for (size_t i = 0; i < kSizeHiUnit - 2; ++i) common->increment_size();
+  expect_size(0, HashtableInlineData::kMaxSizeLo);
+  common->increment_size();
+  expect_size(1, kSizeHiUnit);
+  common->decrement_size();
+  expect_size(1, kSizeHiUnit - 1);
+
+  // Exercise `IncrementSizeAndOverwriteEmptyAsFull` carries without corrupting
+  // adjacent inline fields.
+  common->set_size_to_zero();
+  common->generate_new_seed(/*has_infoz=*/true);
+  common->set_has_infoz();
+  common->InitGrowthLeftNoDeleted(CapacityToGrowth(1023), 1023);
+  for (size_t i = 1; i <= 200; ++i) {
+    if (common->GetGrowthLeftLowerBound() == 0) {
+      common->RebalanceGrowthLeftLowerBound(1023);
+    }
+    common->IncrementSizeAndOverwriteEmptyAsFull();
+    ASSERT_EQ(common->size(), i);
+    ASSERT_TRUE(common->has_infoz());
+    ASSERT_EQ(common->capacity(), 1023);
+  }
 }
 
 TEST(HashtableDataTest, BlockedElementCount) {
@@ -991,17 +1067,25 @@ TEST(HashtableDataTest, BlockedElementCount) {
 }
 
 TEST(HashtableDataTest, MaxStorableSize) {
-  HashtableInlineData data(HashtableCapacity(0), no_seed_empty_tag_t{});
-  constexpr uint64_t kMaxSize =
-      sizeof(size_t) == 4
-          ? ~uint32_t{}
-          : (uint64_t{1} << HashtableInlineData::kSizeBitCount) - 1;
-  data.init_blocked_element_count(3);
-  data.increment_size(kMaxSize);
-  EXPECT_EQ(data.size(), kMaxSize);
+  GrowthInfoAllocator common(/*capacity=*/1023);
+  constexpr size_t kMaxSize = MaxStorableSize();
+  common->init_blocked_element_count(3);
+  common->set_size(kMaxSize);
+  EXPECT_EQ(common->size(), kMaxSize);
+  EXPECT_EQ(common->size_hi_for_testing(),
+            (kMaxSize - 1) >> HashtableInlineData::kSizeHiShift);
+  EXPECT_EQ(common->inline_data_for_testing().size_lo(),
+            ((kMaxSize - 1) &
+             ((size_t{1} << HashtableInlineData::kSizeHiShift) - 1)) +
+                1);
   // We didn't overwrite other fields.
-  EXPECT_FALSE(data.has_infoz());
-  EXPECT_EQ(data.blocked_element_count(), 3);
+  EXPECT_FALSE(common->has_infoz());
+  EXPECT_EQ(common->blocked_element_count(), 3);
+  EXPECT_EQ(common->capacity(), 1023);
+  // growth_left_overflow handles MaxStorableSize() without disturbing size_hi.
+  common->InitGrowthLeftNoDeleted(kMaxSize, /*capacity=*/1023);
+  EXPECT_EQ(common->GetGrowthLeftTotalSlow(/*capacity=*/1023), kMaxSize);
+  EXPECT_EQ(common->size(), kMaxSize);
 }
 
 TEST(HashtableDataTest, HashtableInlineDataMetadata) {
@@ -1029,7 +1113,7 @@ TEST(HashtableDataTest, HashtableInlineDataFullSooConstructor) {
     HashtableInlineData data_soo(HashtableCapacity(1), full_soo_tag_t{},
                                  /*has_tried_sampling=*/true);
     EXPECT_EQ(data_soo.capacity().capacity(), 1);
-    EXPECT_EQ(data_soo.size(), 1);
+    EXPECT_EQ(data_soo.size_lo(), 1);
     EXPECT_TRUE(data_soo.soo_has_tried_sampling());
   }
 
@@ -1037,23 +1121,20 @@ TEST(HashtableDataTest, HashtableInlineDataFullSooConstructor) {
     HashtableInlineData data_soo(HashtableCapacity(1), full_soo_tag_t{},
                                  /*has_tried_sampling=*/false);
     EXPECT_EQ(data_soo.capacity().capacity(), 1);
-    EXPECT_EQ(data_soo.size(), 1);
+    EXPECT_EQ(data_soo.size_lo(), 1);
     EXPECT_FALSE(data_soo.soo_has_tried_sampling());
   }
 }
 
 TEST(HashtableDataTest, GenerateNewSeedDoesntChangeSize) {
-  size_t size = 1;
-  do {
+  for (size_t size = 0; size <= HashtableInlineData::kMaxSizeLo; ++size) {
     HashtableInlineData inline_data(HashtableCapacity(15),
                                     no_seed_empty_tag_t{});
-    inline_data.increment_size(size);
-    EXPECT_EQ(inline_data.size(), size);
+    inline_data.set_size_lo(size);
+    EXPECT_EQ(inline_data.size_lo(), size);
     inline_data.generate_new_seed();
-    EXPECT_EQ(inline_data.size(), size);
-    size = size * 2 + 1;
-  } while (size < std::min(MaxStorableSize(),
-                           MaxSizeAtMaxValidCapacity(/*slot_size=*/1)));
+    EXPECT_EQ(inline_data.size_lo(), size);
+  }
 }
 
 TEST(Batch, DropDeletes) {
@@ -5897,6 +5978,10 @@ TEST(Table, MovedFromCallsFail) {
     EXPECT_DEATH_IF_SUPPORTED(t1.end(), "moved-from");
     // NOLINTNEXTLINE(bugprone-use-after-move)
     EXPECT_DEATH_IF_SUPPORTED(t1.size(), "moved-from");
+    // NOLINTNEXTLINE(bugprone-use-after-move)
+    EXPECT_DEATH_IF_SUPPORTED(t1.reserve(10), "moved-from");
+    // NOLINTNEXTLINE(bugprone-use-after-move)
+    EXPECT_DEATH_IF_SUPPORTED(t1.rehash(10), "moved-from");
   }
   {
     [[maybe_unused]] IntTable t1;
@@ -5924,6 +6009,7 @@ TEST(Table, MaxValidSize) {
       MaxValidSize(sizeof(IntTable::key_type), sizeof(IntTable::value_type)),
       t.max_size());
   if constexpr (sizeof(size_t) == 8) {
+    EXPECT_EQ(SizeToCapacity(MaxStorableSize()), kMaxNumPositions - 1);
     for (size_t i = 0; i < 35; ++i) {
       SCOPED_TRACE(i);
       size_t slot_size = size_t{1} << i;
@@ -5934,12 +6020,11 @@ TEST(Table, MaxValidSize) {
       if (key_size <= 4) {
         ASSERT_EQ(max_size, uint64_t{1} << 8 * key_size);
       } else if (i <= 21) {
-        // Small slot sizes are limited only by the number of size bits.
-        ASSERT_GE(max_size,
-                  (uint64_t{1} << HashtableInlineData::kSizeBitCount) - 1);
+        // Small slot sizes are limited only by `MaxStorableSize()`.
+        ASSERT_EQ(max_size, MaxStorableSize());
       }
       ASSERT_LE(max_size, MaxSizeAtMaxValidCapacity(slot_size));
-      ASSERT_LE(max_size, uint64_t{1} << HashtableInlineData::kSizeBitCount);
+      ASSERT_LE(max_size, MaxStorableSize());
       ASSERT_LT(absl::uint128(max_size) * slot_size, uint64_t{1} << 63);
       ASSERT_LT(absl::uint128(max_capacity) * slot_size, uint64_t{1} << 63);
       if (max_capacity > 0) {
