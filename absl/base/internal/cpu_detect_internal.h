@@ -40,19 +40,6 @@
 #endif
 #endif
 
-#if defined(ABSL_INTERNAL_CPU_DETECT_HAVE_GETAUXVAL)
-#include <sys/auxv.h>
-#endif
-
-#if defined(__linux__) || defined(__ANDROID__)
-#include <fcntl.h>
-#include <unistd.h>
-
-#include <cerrno>
-
-#include "absl/base/internal/errno_saver.h"
-#endif
-
 namespace absl {
 ABSL_NAMESPACE_BEGIN
 namespace base_internal {
@@ -101,59 +88,18 @@ void ParseAuxvStream(ReadFn&& read_fn, Word* hwcap, Word* hwcap2) noexcept {
 #if defined(__linux__) || defined(__ANDROID__)
 // Reads AT_HWCAP and optionally AT_HWCAP2 directly from /proc/self/auxv.
 // Returns false if /proc/self/auxv could not be opened.
-inline bool ReadProcSelfAuxv(unsigned long* hwcap,   // NOLINT(runtime/int)
-                             unsigned long* hwcap2)  // NOLINT(runtime/int)
-    noexcept {
-  const ErrnoSaver errno_saver;
-  *hwcap = 0;
-  if (hwcap2 != nullptr) *hwcap2 = 0;
-#ifdef O_CLOEXEC
-  constexpr int kOpenFlags = O_RDONLY | O_CLOEXEC;
-#else
-  constexpr int kOpenFlags = O_RDONLY;
-#endif
-  int fd;
-  do {
-    fd = open("/proc/self/auxv", kOpenFlags);
-  } while (fd < 0 && errno == EINTR);
-  if (fd < 0) return false;
-  ParseAuxvStream<unsigned long>(  // NOLINT(runtime/int)
-      [fd](uint8_t* dst, size_t max_bytes) noexcept -> std::ptrdiff_t {
-        ssize_t n;
-        do {
-          n = read(fd, dst, max_bytes);
-        } while (n < 0 && errno == EINTR);
-        return static_cast<std::ptrdiff_t>(n);
-      },
-      hwcap, hwcap2);
-  close(fd);
-  return true;
-}
+bool ReadProcSelfAuxv(unsigned long* hwcap,   // NOLINT(runtime/int)
+                      unsigned long* hwcap2)  // NOLINT(runtime/int)
+    noexcept;
 
 // Queries Linux/Android ELF auxiliary vector entries AT_HWCAP (16) and
 // optionally AT_HWCAP2 (26), using in-memory getauxval() when available
 // (glibc >= 2.16, musl, Android API >= 18) and falling back to /proc/self/auxv
 // on older NDK/libc configurations (works in static binaries without
 // dlopen/libdl).
-inline void QueryLinuxAuxv(unsigned long* hwcap,   // NOLINT(runtime/int)
-                           unsigned long* hwcap2)  // NOLINT(runtime/int)
-    noexcept {
-#if defined(ABSL_INTERNAL_CPU_DETECT_HAVE_GETAUXVAL)
-  const ErrnoSaver errno_saver;
-  constexpr unsigned long kAtHwcap = 16;   // NOLINT(runtime/int)
-  constexpr unsigned long kAtHwcap2 = 26;  // NOLINT(runtime/int)
-#ifdef AT_HWCAP
-  static_assert(AT_HWCAP == kAtHwcap, "AT_HWCAP value mismatch");
-#endif
-#ifdef AT_HWCAP2
-  static_assert(AT_HWCAP2 == kAtHwcap2, "AT_HWCAP2 value mismatch");
-#endif
-  *hwcap = getauxval(kAtHwcap);
-  if (hwcap2 != nullptr) *hwcap2 = getauxval(kAtHwcap2);
-#else
-  (void)ReadProcSelfAuxv(hwcap, hwcap2);
-#endif
-}
+void QueryLinuxAuxv(unsigned long* hwcap,   // NOLINT(runtime/int)
+                    unsigned long* hwcap2)  // NOLINT(runtime/int)
+    noexcept;
 #endif  // defined(__linux__) || defined(__ANDROID__)
 
 inline bool HasCapBit(const uint8_t* caps, size_t caps_size,

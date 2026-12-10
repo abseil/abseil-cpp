@@ -15,6 +15,7 @@ set(ABSL_INTERNAL_DLL_FILES
   "base/internal/atomic_hook.h"
   "base/internal/cpu_detect.h"
   "base/internal/cpu_detect_arm.cc"
+  "base/internal/cpu_detect_internal.cc"
   "base/internal/cpu_detect_internal.h"
   "base/internal/cpu_detect_other.cc"
   "base/internal/cpu_detect_ppc.cc"

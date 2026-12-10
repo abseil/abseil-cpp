@@ -44,16 +44,29 @@ absl_cc_library(
 # Internal-only target, do not depend on directly.
 absl_cc_library(
   NAME
+    base_cpu_detect_internal
+  HDRS
+    "internal/cpu_detect_internal.h"
+  DEPS
+    absl::config
+  COPTS
+    ${ABSL_DEFAULT_COPTS}
+)
+
+# Internal-only target, do not depend on directly.
+absl_cc_library(
+  NAME
     base_cpu_detect
   HDRS
     "internal/cpu_detect.h"
-    "internal/cpu_detect_internal.h"
   SRCS
     "internal/cpu_detect_arm.cc"
+    "internal/cpu_detect_internal.cc"
     "internal/cpu_detect_other.cc"
     "internal/cpu_detect_ppc.cc"
     "internal/cpu_detect_x86.cc"
   DEPS
+    absl::base_cpu_detect_internal
     absl::config
     absl::errno_saver
   COPTS
@@ -665,6 +678,7 @@ absl_cc_test(
     ${ABSL_TEST_COPTS}
   DEPS
     absl::base_cpu_detect
+    absl::base_cpu_detect_internal
     absl::config
     GTest::gtest_main
 )
