@@ -197,7 +197,10 @@ void VerifyMiddleSizeTableLayout(size_t capacity, size_t slot_size,
   RawHashSetLayout layout(capacity, slot_size,
                           /*slot_align_mask=*/slot_align - 1, has_infoz,
                           blocked_element_count);
-  EXPECT_EQ(layout.control_offset(), padding + NumGenerationBytes());
+  const size_t size_hi_bytes =
+      capacity >= kMinCapacityWithSizeHi ? sizeof(uint64_t) : 0;
+  EXPECT_EQ(layout.control_offset(),
+            padding + size_hi_bytes + NumGenerationBytes());
   size_t expected_slot_offset =
       layout.control_offset() + NumControlBytes(capacity);
   EXPECT_LT(padding, slot_align);
@@ -234,8 +237,8 @@ TEST(RawHashSetLayout, SmallWithInfoZ) {
     RawHashSetLayout layout(1, /*slot_size=*/1, /*slot_align_mask=*/0,
                             /*has_infoz=*/true, /*blocked_element_count=*/0);
     EXPECT_EQ(layout.control_offset(),
-              // growth_info is always 8 bytes for sampled tables.
-              8 + sizeof(HashtablezInfoHandle) + NumGenerationBytes());
+              // growth_info and size_hi are each 8 bytes for sampled tables.
+              16 + sizeof(HashtablezInfoHandle) + NumGenerationBytes());
     EXPECT_EQ(layout.slot_offset(), layout.control_offset());
     EXPECT_EQ(layout.alloc_size(), layout.slot_offset() + 1);
   }
@@ -248,10 +251,10 @@ TEST(RawHashSetLayout, SmallWithInfoZ) {
                             /*has_infoz=*/true, /*blocked_element_count=*/0);
     size_t padding = NumGenerationBytes() == 0 ? 1 : 0;
     padding += sizeof(HashtablezInfoHandle) == 4 ? 0 : 4;
-    EXPECT_EQ(layout.control_offset(),
-              // growth_info is always 8 bytes for sampled tables.
-              /*growth*/ 8 + sizeof(HashtablezInfoHandle) + padding +
-                  NumGenerationBytes());
+    EXPECT_EQ(
+        layout.control_offset(),
+        // growth_info and size_hi are each 8 bytes for sampled tables.
+        16 + sizeof(HashtablezInfoHandle) + padding + NumGenerationBytes());
     size_t expected_slot_offset =
         layout.control_offset() + NumControlBytes(kCapacity);
     EXPECT_EQ(expected_slot_offset % kAlignment, 0);
@@ -274,8 +277,9 @@ void VerifyLargeTableLayout(size_t capacity, size_t slot_size,
                           /*slot_align_mask=*/slot_align - 1, has_infoz,
                           blocked_element_count);
   size_t padding = NumGenerationBytes() == 0 ? 1 : 0;
+  // growth_info and size_hi are each 8 bytes for sampled tables.
   EXPECT_EQ(layout.control_offset(),
-            padding + (has_infoz ? 8 + sizeof(HashtablezInfoHandle) : 8) +
+            padding + (has_infoz ? 16 + sizeof(HashtablezInfoHandle) : 16) +
                 NumGenerationBytes());
   size_t expected_slot_offset =
       layout.control_offset() + NumControlBytes(capacity);
@@ -355,9 +359,12 @@ class GrowthInfoAllocator {
     if (capacity <= GrowthInfoLowerBound::kMaxGrowthLeftLowerBound) {
       SanitizerPoisonMemoryRegion(control_.data(), 8);
     }
+    if (capacity < kMinCapacityWithSizeHi) {
+      SanitizerPoisonMemoryRegion(control_.data() + 8, 8);
+    }
     SanitizerPoisonMemoryRegion(control_.data() + kControlStart, 1);
     if constexpr (NumGenerationBytes() > 0) {
-      SanitizerPoisonMemoryRegion(control_.data() + 8, NumGenerationBytes());
+      SanitizerPoisonMemoryRegion(control_.data() + 16, NumGenerationBytes());
     }
     common_fields_.set_capacity(capacity);
     common_fields_.set_control(control_.data() + kControlStart);
@@ -371,11 +378,11 @@ class GrowthInfoAllocator {
   const CommonFields* operator->() const { return &common_fields_; }
 
  private:
-  static constexpr size_t kControlStart = 8 + NumGenerationBytes();
+  static constexpr size_t kControlStart = 16 + NumGenerationBytes();
   // We allocate on heap since ASAN fails to detect access to poisoned memory
   // on stack.
   std::vector<ctrl_t> control_ = std::vector<ctrl_t>(
-      9 + NumGenerationBytes(), /*garbage*/ ctrl_t::kSentinel);
+      17 + NumGenerationBytes(), /*garbage*/ ctrl_t::kSentinel);
   CommonFields common_fields_ = CommonFields(non_soo_tag_t{});
 };
 
@@ -770,18 +777,15 @@ TEST(Util, probe_seq) {
   offsets[0] = seq.offset();
   std::generate_n(offsets.begin() + 1, 7, gen);
   EXPECT_THAT(offsets, ElementsAre(0, 16, 48, 96, 32, 112, 80, 64));
-  seq = probe_seq<16>(capacity, capacity.H1ToOffset(H1(/*hash=*/128)));
-  offsets[0] = seq.offset();
-  std::generate_n(offsets.begin() + 1, 7, gen);
-  EXPECT_THAT(offsets, ElementsAre(0, 16, 48, 96, 32, 112, 80, 64));
-  EXPECT_EQ(probe(capacity, /*hash=*/128).offset(), 0);
 }
 
-TEST(Util, ProbeCapacity) {
-  for (size_t cap : {size_t{15}, size_t{31}, size_t{127}}) {
+TEST(Util, ProbeCapacityAndMultiplyHigh) {
+  for (size_t cap : {size_t{3}, size_t{15}, size_t{31}, size_t{127}}) {
     const ProbeCapacity pc{HashtableCapacity(cap)};
     EXPECT_EQ(pc.capacity(), cap);
     const size_t n = cap + 1;
+    EXPECT_EQ(pc.H1ToOffset(0), 0);
+    EXPECT_EQ(pc.H1ToOffset(H1(~size_t{})), n - 1);
     for (size_t pos = 0; pos < 2 * n; ++pos) {
       EXPECT_EQ(pc.Wrap(pos), pos % n);
     }
@@ -791,6 +795,49 @@ TEST(Util, ProbeCapacity) {
       }
     }
   }
+  constexpr int kBits = sizeof(size_t) * 8;
+  EXPECT_EQ(MultiplyHigh(0, 0), 0);
+  EXPECT_EQ(MultiplyHigh(~size_t{}, 1), 0);
+  EXPECT_EQ(MultiplyHigh(~size_t{}, 2), 1);
+  EXPECT_EQ(MultiplyHigh(~size_t{}, ~size_t{}), ~size_t{} - 1);
+  EXPECT_EQ(MultiplyHigh(size_t{1} << (kBits - 1), 6), 3);
+}
+
+TEST(Util, TryFindNewIndexInWindow) {
+  constexpr size_t kOldNumPositions = 8 * Group::kWidth;
+  const ProbeCapacity old_capacity(kOldNumPositions - 1);
+  std::vector<ctrl_t> new_ctrl(2 * kOldNumPositions + Group::kWidth,
+                               ctrl_t::kEmpty);
+  uint64_t occupied = 0;
+  auto try_find = [&](size_t new_offset, size_t old_index, size_t group_index) {
+    return TryFindNewIndexInWindow(new_offset, old_index, group_index,
+                                   old_capacity, new_ctrl.data(), occupied);
+  };
+
+  // Unprobed in first group, tracked in `occupied`.
+  const size_t group_index = 2 * Group::kWidth;
+  const size_t new_offset = 2 * (group_index + 1) + 1;
+  EXPECT_EQ(try_find(new_offset, group_index + 3, group_index), new_offset);
+  EXPECT_EQ(try_find(new_offset, group_index + 4, group_index), new_offset + 1);
+  occupied |= ((uint64_t{1} << Group::kWidth) - 1)
+              << (new_offset + 2 * Group::kWidth - 2 - 2 * group_index);
+  EXPECT_EQ(try_find(new_offset, group_index + 4, group_index),
+            kProbedElementIndexSentinel);
+
+  // Overflowed first group (`old_offset <= old_index`): checks `new_ctrl`.
+  occupied = 0;
+  const size_t overflow_offset = 2 * (4 * Group::kWidth - 1);
+  for (size_t i = 0; i < 4; ++i) new_ctrl[overflow_offset + i] = CtrlT(1);
+  EXPECT_EQ(try_find(overflow_offset, 5 * Group::kWidth - 1, 4 * Group::kWidth),
+            overflow_offset + 4);
+
+  // Wrapped around end of old table (`old_offset > old_index`).
+  const size_t wrap_offset = 2 * (kOldNumPositions - 1) + 1;
+  EXPECT_EQ(try_find(wrap_offset - 1, /*old_index=*/1, /*group_index=*/0), 2);
+  EXPECT_EQ(try_find(wrap_offset, /*old_index=*/1, /*group_index=*/0), 3);
+  EXPECT_EQ(
+      try_find(wrap_offset, /*old_index=*/Group::kWidth / 2, /*group_index=*/0),
+      kProbedElementIndexSentinel);
 }
 
 TEST(HashtableDataTest, HashtableCapacity) {
@@ -844,12 +891,27 @@ TEST(HashtableDataTest, RawData) {
 TEST(HashtableDataTest, HashtableInlineDataCapacity) {
   HashtableInlineData data(HashtableCapacity(0), no_seed_empty_tag_t{});
   EXPECT_EQ(data.capacity().capacity(), 0);
-  EXPECT_EQ(data.size(), 0);
+  EXPECT_EQ(data.size_lo(), 0);
   EXPECT_TRUE(data.empty());
 
   for (size_t i = 0, cap = 0; i < 20; ++i, cap = NextCapacity(cap)) {
     data.set_capacity(cap);
     ASSERT_EQ(data.capacity().capacity(), cap);
+    ASSERT_EQ(data.is_small(), IsSmallCapacity(cap));
+    ASSERT_EQ(data.has_size_hi(), cap >= kMinCapacityWithSizeHi);
+  }
+
+  if constexpr (sizeof(size_t) == 8) {
+    const size_t max_capacity = static_cast<size_t>(kMaxNumPositions - 1);
+    data.set_size_lo(HashtableInlineData::kMaxSizeLo);
+    data.init_blocked_element_count(
+        HashtableInlineData::kMaxBlockedElementCount);
+    data.set_capacity(max_capacity);
+    ASSERT_EQ(data.capacity().capacity(), max_capacity);
+    ASSERT_EQ(data.size_lo(), HashtableInlineData::kMaxSizeLo);
+    ASSERT_EQ(data.blocked_element_count(),
+              HashtableInlineData::kMaxBlockedElementCount);
+    data.set_blocked_element_count_to_zero();
   }
 
   // Test overload from `HashtableCapacity` object.
@@ -861,33 +923,100 @@ TEST(HashtableDataTest, HashtableInlineDataCapacity) {
   auto reentrance = HashtableCapacity::CreateReentrance();
   data.set_capacity(reentrance);
   EXPECT_TRUE(data.capacity().IsReentrance());
+  EXPECT_FALSE(HashtableCapacity::FromRawData(0).IsValid());
 }
 
 TEST(HashtableDataTest, HashtableInlineDataSize) {
   HashtableInlineData data(HashtableCapacity(0), no_seed_empty_tag_t{});
-  EXPECT_EQ(data.size(), 0);
-  data.increment_size();
-  EXPECT_EQ(data.size(), 1);
+  EXPECT_EQ(data.size_lo(), 0);
+  EXPECT_TRUE(data.empty());
+  data.increment_size_lo();
+  EXPECT_EQ(data.size_lo(), 1);
+  EXPECT_FALSE(data.empty());
+  EXPECT_FALSE(data.empty_when_small());
+
+  data.set_size_lo(HashtableInlineData::kMaxSizeLo);
+  EXPECT_EQ(data.size_lo(), HashtableInlineData::kMaxSizeLo);
   EXPECT_FALSE(data.empty());
 
-  data.increment_size(5);
-  EXPECT_EQ(data.size(), 6);
-
-  data.decrement_size();
-  EXPECT_EQ(data.size(), 5);
-
-  constexpr size_t kHugeIncrement =
-      (size_t(1) << (sizeof(size_t) == 4
-                         ? 31
-                         : HashtableInlineData::kSizeBitCount - 2));
-  data.increment_size(kHugeIncrement);
-  EXPECT_EQ(data.size(), kHugeIncrement + 5);
+  data.decrement_size_lo();
+  EXPECT_EQ(data.size_lo(), HashtableInlineData::kMaxSizeLo - 1);
 
   EXPECT_FALSE(data.has_infoz());
   data.set_has_infoz();
-  data.set_size(10);
-  EXPECT_EQ(data.size(), 10);
+  data.set_size_lo(10);
+  EXPECT_EQ(data.size_lo(), 10);
   EXPECT_TRUE(data.has_infoz());
+}
+
+TEST(HashtableDataTest, CommonFieldsSizeCarryAndBorrow) {
+  constexpr size_t kSizeHiUnit = size_t{1} << HashtableInlineData::kSizeHiShift;
+  for (size_t capacity : {size_t{7}, size_t{63}, size_t{127}, size_t{1023}}) {
+    GrowthInfoAllocator common(capacity);
+    common->set_size_to_zero();
+    EXPECT_TRUE(common->empty());
+    const size_t max_size = (std::min)(capacity, size_t{200});
+    for (size_t i = 1; i <= max_size; ++i) {
+      common->increment_size();
+      ASSERT_EQ(common->size(), i);
+      ASSERT_FALSE(common->empty());
+      ASSERT_GT(common->inline_data_for_testing().size_lo(), 0u);
+    }
+    for (size_t i = max_size; i > 0; --i) {
+      common->decrement_size();
+      ASSERT_EQ(common->size(), i - 1);
+      ASSERT_EQ(common->empty(), i == 1);
+      ASSERT_EQ(common->inline_data_for_testing().size_lo() == 0, i == 1);
+    }
+    EXPECT_TRUE(common->empty());
+  }
+
+  GrowthInfoAllocator common(/*capacity=*/1023);
+  const auto expect_size = [&](size_t size_hi, size_t size_lo) {
+    const size_t expected = size_hi * kSizeHiUnit + size_lo;
+    EXPECT_EQ(common->size(), expected);
+    EXPECT_EQ(common->size_hi_for_testing(), size_hi);
+    EXPECT_EQ(common->inline_data_for_testing().size_lo(), size_lo);
+    EXPECT_EQ(common->empty(), expected == 0);
+  };
+  common->set_size(0);
+  expect_size(0, 0);
+  common->set_size(kSizeHiUnit);
+  expect_size(0, kSizeHiUnit);
+  common->set_size(1);
+  expect_size(0, 1);
+  common->decrement_size();
+  expect_size(0, 0);
+
+  // Borrow from `size_hi`, carry back into `size_hi`, and verify hysteresis.
+  common->set_size(kSizeHiUnit + 1);
+  expect_size(1, 1);
+  common->decrement_size();
+  expect_size(0, kSizeHiUnit);
+  common->increment_size();
+  expect_size(0, kSizeHiUnit + 1);
+  for (size_t i = 0; i < kSizeHiUnit - 2; ++i) common->increment_size();
+  expect_size(0, HashtableInlineData::kMaxSizeLo);
+  common->increment_size();
+  expect_size(1, kSizeHiUnit);
+  common->decrement_size();
+  expect_size(1, kSizeHiUnit - 1);
+
+  // Exercise `IncrementSizeAndOverwriteEmptyAsFull` carries without corrupting
+  // adjacent inline fields.
+  common->set_size_to_zero();
+  common->generate_new_seed(/*has_infoz=*/true);
+  common->set_has_infoz();
+  common->InitGrowthLeftNoDeleted(CapacityToGrowth(1023), 1023);
+  for (size_t i = 1; i <= 200; ++i) {
+    if (common->GetGrowthLeftLowerBound() == 0) {
+      common->RebalanceGrowthLeftLowerBound(1023);
+    }
+    common->IncrementSizeAndOverwriteEmptyAsFull();
+    ASSERT_EQ(common->size(), i);
+    ASSERT_TRUE(common->has_infoz());
+    ASSERT_EQ(common->capacity(), 1023);
+  }
 }
 
 TEST(HashtableDataTest, BlockedElementCount) {
@@ -906,17 +1035,21 @@ TEST(HashtableDataTest, BlockedElementCount) {
 }
 
 TEST(HashtableDataTest, MaxStorableSize) {
-  HashtableInlineData data(HashtableCapacity(0), no_seed_empty_tag_t{});
-  constexpr uint64_t kMaxSize =
-      sizeof(size_t) == 4
-          ? ~uint32_t{}
-          : (uint64_t{1} << HashtableInlineData::kSizeBitCount) - 1;
-  data.init_blocked_element_count(3);
-  data.increment_size(kMaxSize);
-  EXPECT_EQ(data.size(), kMaxSize);
+  GrowthInfoAllocator common(/*capacity=*/1023);
+  constexpr size_t kMaxSize = MaxStorableSize();
+  common->init_blocked_element_count(3);
+  common->set_size(kMaxSize);
+  EXPECT_EQ(common->size(), kMaxSize);
+  EXPECT_EQ(common->size_hi_for_testing(),
+            (kMaxSize - 1) >> HashtableInlineData::kSizeHiShift);
+  EXPECT_EQ(common->inline_data_for_testing().size_lo(),
+            ((kMaxSize - 1) &
+             ((size_t{1} << HashtableInlineData::kSizeHiShift) - 1)) +
+                1);
   // We didn't overwrite other fields.
-  EXPECT_FALSE(data.has_infoz());
-  EXPECT_EQ(data.blocked_element_count(), 3);
+  EXPECT_FALSE(common->has_infoz());
+  EXPECT_EQ(common->blocked_element_count(), 3);
+  EXPECT_EQ(common->capacity(), 1023);
 }
 
 TEST(HashtableDataTest, HashtableInlineDataMetadata) {
@@ -929,6 +1062,16 @@ TEST(HashtableDataTest, HashtableInlineDataMetadata) {
 
   data.set_no_seed_for_testing();
   EXPECT_EQ(data.seed().seed(), 0);
+
+  constexpr size_t kSeedShift =
+      sizeof(size_t) * 8 - HashtableInlineData::kSeedBitCount;
+  std::set<size_t> seeds;
+  for (int i = 0; i < 512; ++i) {
+    data.generate_new_seed();
+    ASSERT_EQ(data.seed().seed() & ((size_t{1} << kSeedShift) - 1), 0);
+    seeds.insert(data.seed().seed() >> kSeedShift);
+  }
+  EXPECT_EQ(seeds.size(), size_t{1} << HashtableInlineData::kSeedBitCount);
 
   data.set_sampled_seed();
   EXPECT_TRUE(data.is_sampled_seed());
@@ -944,7 +1087,7 @@ TEST(HashtableDataTest, HashtableInlineDataFullSooConstructor) {
     HashtableInlineData data_soo(HashtableCapacity(1), full_soo_tag_t{},
                                  /*has_tried_sampling=*/true);
     EXPECT_EQ(data_soo.capacity().capacity(), 1);
-    EXPECT_EQ(data_soo.size(), 1);
+    EXPECT_EQ(data_soo.size_lo(), 1);
     EXPECT_TRUE(data_soo.soo_has_tried_sampling());
   }
 
@@ -952,23 +1095,20 @@ TEST(HashtableDataTest, HashtableInlineDataFullSooConstructor) {
     HashtableInlineData data_soo(HashtableCapacity(1), full_soo_tag_t{},
                                  /*has_tried_sampling=*/false);
     EXPECT_EQ(data_soo.capacity().capacity(), 1);
-    EXPECT_EQ(data_soo.size(), 1);
+    EXPECT_EQ(data_soo.size_lo(), 1);
     EXPECT_FALSE(data_soo.soo_has_tried_sampling());
   }
 }
 
 TEST(HashtableDataTest, GenerateNewSeedDoesntChangeSize) {
-  size_t size = 1;
-  do {
+  for (size_t size = 0; size <= HashtableInlineData::kMaxSizeLo; ++size) {
     HashtableInlineData inline_data(HashtableCapacity(15),
                                     no_seed_empty_tag_t{});
-    inline_data.increment_size(size);
-    EXPECT_EQ(inline_data.size(), size);
+    inline_data.set_size_lo(size);
+    EXPECT_EQ(inline_data.size_lo(), size);
     inline_data.generate_new_seed();
-    EXPECT_EQ(inline_data.size(), size);
-    size = size * 2 + 1;
-  } while (size < std::min(MaxStorableSize(),
-                           MaxSizeAtMaxValidCapacity(/*slot_size=*/1)));
+    EXPECT_EQ(inline_data.size_lo(), size);
+  }
 }
 
 TEST(Batch, DropDeletes) {
@@ -1585,6 +1725,20 @@ struct BadTwoValuesHashTable
   using Base::Base;
 };
 
+// Returns a hash value with `H2 == 0` whose initial probe offset for
+// `capacity` is `offset`. Used for BadTwoValuesHash::other_value.
+size_t FindBadTwoValuesOtherValue(size_t capacity, size_t offset) {
+  const absl::uint128 target = absl::uint128{offset} << (sizeof(size_t) * 8);
+  const size_t min_h =
+      static_cast<size_t>((target + capacity) / (capacity + 1));
+  // Round up to a multiple of 128 so `H2(res) == 0` (`H2` uses the low 7 bits).
+  constexpr size_t kH2Mask = 0x7f;
+  const size_t res = (min_h + kH2Mask) & ~kH2Mask;
+  EXPECT_EQ(H2(res), 0);
+  EXPECT_EQ(ProbeCapacity(capacity).H1ToOffset(H1(res)), offset);
+  return res;
+}
+
 TEST(Table, ReservedTableRehashWithoutGrowthWorksWell) {
   if (SwisstableGenerationsEnabled()) {
     GTEST_SKIP() << "Generations enabled, so rehash happening earlier.";
@@ -1604,10 +1758,9 @@ TEST(Table, ReservedTableRehashWithoutGrowthWorksWell) {
 
     BadTwoValuesHashTable t(
         0,
-        // Negative number goes to the end of the table.
-        // Positive numbers hash is 0, so the first Group::kWidth * 2 elements
-        // will be placed at the beginning of the table.
-        BadTwoValuesHash(static_cast<size_t>(reserve_size)));
+        // Negative numbers start probing at offset 16 so tombstones accumulate
+        // at the beginning of the table until it rehashes in place.
+        BadTwoValuesHash(FindBadTwoValuesOtherValue(capacity, 16)));
     // Remove seed to make table layout deterministic.
     t.reserve(static_cast<size_t>(reserve_size));
     RawHashSetTestOnlyAccess::GetCommon(t).set_no_seed_for_testing();
@@ -1678,9 +1831,10 @@ TEST(Table,
   constexpr size_t kReserveSize =
       CapacityToGrowth(kCapacity) - kMaxBlockedElementsForLargeTables;
 
-  BadTwoValuesHashTable t(0,
-                          // Negative number goes to the end of the table.
-                          BadTwoValuesHash(kReserveSize + 2));
+  BadTwoValuesHashTable t(
+      0,
+      // Negative number goes to the end of the table.
+      BadTwoValuesHash(FindBadTwoValuesOtherValue(kCapacity, kCapacity - 4)));
   t.reserve(kReserveSize);
   // Remove seed to make table layout deterministic.
   RawHashSetTestOnlyAccess::GetCommon(t).set_no_seed_for_testing();
@@ -2511,7 +2665,7 @@ TYPED_TEST_SUITE(IterationOrderTest, IterationOrderTypes);
 TYPED_TEST(IterationOrderTest, IterationOrderChangesByInstance) {
   DisableSampling();  // We do not want test to pass only because of sampling.
   for (bool do_reserve : {false, true}) {
-    for (size_t size : {2u, 6u, 12u, 20u}) {
+    for (size_t size : {2u, 6u, 12u, 20u, 200u}) {
       SCOPED_TRACE(absl::StrCat("size: ", size, " do_reserve: ", do_reserve));
       const auto reference_table = MakeSimpleTable<TypeParam>(size, do_reserve);
       const auto reference = OrderOfIteration(reference_table);
@@ -3174,26 +3328,28 @@ void TestDecomposeNonTransparent() {
   using Set = raw_hash_set<DecomposePolicy, Hash, Eq, std::allocator<int>>;
   Set set;
   set.insert(DecomposeType{0});
-  set.insert(DecomposeType{2});
+  // Use multiples of 128 so keys also collide on H2 (low 7 bits) under
+  // `DecomposeHash`.
+  set.insert(DecomposeType{256});
 
   decompose_constructed = 0;
   // Miss converts once for lookup and constructs once in the slot.
-  set.insert(1);
+  set.insert(128);
   EXPECT_EQ(decompose_constructed, 2);
 
-  const int one = 1;
+  const int key = 128;
   auto check_hit = [&](absl::FunctionRef<void(Set&, int)> fn) {
     decompose_constructed = 0;
-    fn(set, one);
+    fn(set, key);
     EXPECT_EQ(decompose_constructed, 1);
   };
-  check_hit([](Set& s, int) { s.insert(1); });
+  check_hit([](Set& s, int) { s.insert(128); });
   check_hit([](Set& s, int v) { s.insert(v); });
-  check_hit([](Set& s, int) { s.insert(s.begin(), 1); });
+  check_hit([](Set& s, int) { s.insert(s.begin(), 128); });
   check_hit([](Set& s, int v) { s.insert(s.begin(), v); });
-  check_hit([](Set& s, int) { s.emplace(1); });
+  check_hit([](Set& s, int) { s.emplace(128); });
   check_hit([](Set& s, int v) { s.emplace(v); });
-  check_hit([](Set& s, int) { s.emplace_hint(s.begin(), 1); });
+  check_hit([](Set& s, int) { s.emplace_hint(s.begin(), 128); });
   check_hit([](Set& s, int v) { s.emplace_hint(s.begin(), v); });
 }
 
@@ -5812,6 +5968,10 @@ TEST(Table, MovedFromCallsFail) {
     EXPECT_DEATH_IF_SUPPORTED(t1.end(), "moved-from");
     // NOLINTNEXTLINE(bugprone-use-after-move)
     EXPECT_DEATH_IF_SUPPORTED(t1.size(), "moved-from");
+    // NOLINTNEXTLINE(bugprone-use-after-move)
+    EXPECT_DEATH_IF_SUPPORTED(t1.reserve(10), "moved-from");
+    // NOLINTNEXTLINE(bugprone-use-after-move)
+    EXPECT_DEATH_IF_SUPPORTED(t1.rehash(10), "moved-from");
   }
   {
     [[maybe_unused]] IntTable t1;
@@ -5839,6 +5999,7 @@ TEST(Table, MaxValidSize) {
       MaxValidSize(sizeof(IntTable::key_type), sizeof(IntTable::value_type)),
       t.max_size());
   if constexpr (sizeof(size_t) == 8) {
+    EXPECT_EQ(SizeToCapacity(MaxStorableSize()), kMaxNumPositions - 1);
     for (size_t i = 0; i < 35; ++i) {
       SCOPED_TRACE(i);
       size_t slot_size = size_t{1} << i;
@@ -5849,12 +6010,11 @@ TEST(Table, MaxValidSize) {
       if (key_size <= 4) {
         ASSERT_EQ(max_size, uint64_t{1} << 8 * key_size);
       } else if (i <= 21) {
-        // Small slot sizes are limited only by the number of size bits.
-        ASSERT_GE(max_size,
-                  (uint64_t{1} << HashtableInlineData::kSizeBitCount) - 1);
+        // Small slot sizes are limited only by `MaxStorableSize()`.
+        ASSERT_EQ(max_size, MaxStorableSize());
       }
       ASSERT_LE(max_size, MaxSizeAtMaxValidCapacity(slot_size));
-      ASSERT_LE(max_size, uint64_t{1} << HashtableInlineData::kSizeBitCount);
+      ASSERT_LE(max_size, MaxStorableSize());
       ASSERT_LT(absl::uint128(max_size) * slot_size, uint64_t{1} << 63);
       ASSERT_LT(absl::uint128(max_capacity) * slot_size, uint64_t{1} << 63);
       if (max_capacity > 0) {
