@@ -126,6 +126,58 @@ TEST(MatchTest, ContainsNull) {
   EXPECT_TRUE(absl::StartsWith(cs, sv));
   EXPECT_TRUE(absl::StrContains(cs, sv));
   EXPECT_FALSE(absl::StrContains(cs, sv2));
+
+  const absl::string_view null_sv;
+  EXPECT_TRUE(absl::StrContains(null_sv, null_sv));
+  EXPECT_TRUE(absl::StrContains(null_sv, ""));
+  EXPECT_FALSE(absl::StrContains(null_sv, "a"));
+  EXPECT_FALSE(absl::StrContains(null_sv, "ab"));
+}
+
+TEST(MatchTest, ContainsLinearScaling) {
+  const std::string haystack(1 << 18, 'a');  // 256 KiB
+
+  // 1. Suffix mismatch: 'a' * 128 KiB + 'b'.
+  std::string suffix_mismatch(1 << 17, 'a');
+  suffix_mismatch.push_back('b');
+  EXPECT_FALSE(absl::StrContains(haystack, suffix_mismatch));
+
+  // 2. Prefix mismatch: 'b' + 'a' * 128 KiB.
+  std::string prefix_mismatch = "b" + std::string(1 << 17, 'a');
+  EXPECT_FALSE(absl::StrContains(haystack, prefix_mismatch));
+
+  // 3. Interior mismatch: 'a'*64K + 'b' + 'a'*64K.
+  std::string interior_mismatch =
+      std::string(1 << 16, 'a') + "b" + std::string(1 << 16, 'a');
+  EXPECT_FALSE(absl::StrContains(haystack, interior_mismatch));
+
+  // 4. Period-2 Two-Way adversarial case: ("ab")^k + "cc" + ("ab")^k.
+  constexpr size_t kAbSize = 1 << 19;  // 512 KiB
+  std::string ab_haystack;
+  ab_haystack.reserve(kAbSize);
+  while (ab_haystack.size() < kAbSize) {
+    ab_haystack.append("ab");
+  }
+  std::string ab_needle;
+  ab_needle.reserve(kAbSize / 2 + 2);
+  for (size_t i = 0; i < kAbSize / 8; ++i) {
+    ab_needle.append("ab");
+  }
+  ab_needle.append("cc");
+  for (size_t i = 0; i < kAbSize / 8; ++i) {
+    ab_needle.append("ab");
+  }
+  EXPECT_FALSE(absl::StrContains(ab_haystack, ab_needle));
+
+  std::string ab_with_match = ab_haystack;
+  ab_with_match.replace(kAbSize / 4, ab_needle.size(), ab_needle);
+  EXPECT_TRUE(absl::StrContains(ab_with_match, ab_needle));
+
+  // 5. Broken long periodic needle.
+  BrokenDcabCase dcab = BuildBrokenDcabCase();
+  EXPECT_FALSE(absl::StrContains(dcab.haystack, dcab.needle));
+  dcab.haystack.append(dcab.needle);
+  EXPECT_TRUE(absl::StrContains(dcab.haystack, dcab.needle));
 }
 
 TEST(MatchTest, FindSubstringEdgeCasesAndShortNeedles) {
