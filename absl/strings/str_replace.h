@@ -156,13 +156,10 @@ struct ViableSubstitution {
   }
 };
 
-// Build a vector of ViableSubstitutions based on the given list of
-// replacements. subs can be implemented as a priority_queue. However, it turns
-// out that most callers have small enough a list of substitutions that the
-// overhead of such a queue isn't worth it.
-template <typename StrToStrMapping>
-std::vector<ViableSubstitution> FindSubstitutions(
-    absl::string_view s, const StrToStrMapping& replacements) {
+template <bool kUseLinearTimeSearch, typename StrToStrMapping>
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline std::vector<ViableSubstitution>
+FindSubstitutionsImpl(absl::string_view s,
+                      const StrToStrMapping& replacements) {
   std::vector<ViableSubstitution> subs;
   subs.reserve(std::size(replacements));
 
@@ -170,7 +167,12 @@ std::vector<ViableSubstitution> FindSubstitutions(
     using std::get;
     absl::string_view old(get<0>(rep));
 
-    size_t pos = strings_internal::FindSubstring(s, old);
+    size_t pos;
+    if constexpr (kUseLinearTimeSearch) {
+      pos = strings_internal::FindSubstring(s, old);
+    } else {
+      pos = s.find(old);
+    }
     if (pos == s.npos) continue;
 
     // Ignore attempts to replace "". This condition is almost never true,
@@ -188,6 +190,31 @@ std::vector<ViableSubstitution> FindSubstitutions(
     }
   }
   return subs;
+}
+
+template <typename StrToStrMapping>
+ABSL_ATTRIBUTE_NOINLINE std::vector<ViableSubstitution> FindSubstitutionsLong(
+    absl::string_view s, const StrToStrMapping& replacements) {
+  return FindSubstitutionsImpl</*kUseLinearTimeSearch=*/true>(s, replacements);
+}
+
+// Build a vector of ViableSubstitutions based on the given list of
+// replacements. subs can be implemented as a priority_queue. However, it turns
+// out that most callers have small enough a list of substitutions that the
+// overhead of such a queue isn't worth it.
+template <typename StrToStrMapping>
+std::vector<ViableSubstitution> FindSubstitutions(
+    absl::string_view s, const StrToStrMapping& replacements) {
+  // For short haystacks, `s.find(old)` performs a bounded worst-case
+  // number of comparisons. Keeping the
+  // linear-time search path out-of-line avoids per-pattern `FindSubstring`
+  // branches and out-of-line call/stack-spill overhead in tight short-string
+  // loops.
+  constexpr size_t kShortHaystackLimit = 64;
+  if (s.size() > kShortHaystackLimit) {
+    return FindSubstitutionsLong(s, replacements);
+  }
+  return FindSubstitutionsImpl</*kUseLinearTimeSearch=*/false>(s, replacements);
 }
 
 int ApplySubstitutions(absl::string_view s,
