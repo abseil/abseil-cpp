@@ -63,13 +63,33 @@ namespace status_internal {
 class StatusPrivateAccessor;
 class StatusPrivateAccessorForStatusBuilder;
 
-// Container for status payloads.
+// Container for status payloads. Move operations are explicitly marked noexcept
+// because absl::Cord's move operations are not annotated noexcept (though they
+// never throw), and Payloads's internal storage relies on noexcept moves for
+// vector reallocation and exception safety.
 struct Payload {
   std::string type_url;
   absl::Cord payload;
+
+  Payload(std::string type_url_arg, absl::Cord payload_arg) noexcept
+      : type_url(std::move(type_url_arg)), payload(std::move(payload_arg)) {}
+  Payload(const Payload&) = default;
+  Payload& operator=(const Payload&) = default;
+  Payload(Payload&& other) noexcept
+      : type_url(std::move(other.type_url)),
+        payload(std::move(other.payload)) {}
+  Payload& operator=(Payload&& other) noexcept {
+    type_url = std::move(other.type_url);
+    payload.swap(other.payload);
+    return *this;
+  }
 };
 
-using Payloads = absl::InlinedVector<Payload, 1>;
+class Payloads;
+struct PayloadsDeleter {
+  void operator()(Payloads* absl_nullable p) const;
+};
+using PayloadsPtr = std::unique_ptr<Payloads, PayloadsDeleter>;
 
 template <typename T>
 using EnableIfString = std::enable_if_t<std::is_same_v<T, std::string>>;
@@ -78,7 +98,7 @@ using EnableIfString = std::enable_if_t<std::is_same_v<T, std::string>>;
 class StatusRep {
  public:
   StatusRep(absl::StatusCode code_arg, absl::string_view message_arg,
-            std::unique_ptr<status_internal::Payloads> payloads_arg)
+            PayloadsPtr payloads_arg)
       : ref_(int32_t{1}),
         code_(code_arg),
         message_(message_arg),
@@ -86,7 +106,7 @@ class StatusRep {
 
   template <typename String, typename = EnableIfString<String>>
   StatusRep(absl::StatusCode code_arg, String&& message_arg,
-            std::unique_ptr<status_internal::Payloads> payloads_arg)
+            PayloadsPtr payloads_arg)
       : ref_(int32_t{1}),
         code_(code_arg),
         message_(std::forward<String>(message_arg)),
@@ -112,10 +132,11 @@ class StatusRep {
       absl::FunctionRef<void(absl::string_view, const absl::Cord&)> visitor)
       const;
 
-  // Returns the raw payload list, or nullptr if there are none. Unlike
-  // `ForEachPayload`, this does not hide `kStackTraceUrl` payloads and does not
+  // Raw payload inspection helpers for the Rust FFI in status.cc. Unlike
+  // `ForEachPayload`, these do not hide `kStackTraceUrl` payloads and do not
   // invalidate `type_url` lifetimes in debug builds; callers must handle both.
-  const Payloads* absl_nullable payloads() const { return payloads_.get(); }
+  absl::Span<const Payload> RawPayloads() const;
+  const Payload* absl_nullable FindRawPayload(absl::string_view type_url) const;
 
   absl::Span<const SourceLocation> GetSourceLocations() const;
   void AddSourceLocation(absl::SourceLocation loc);
@@ -157,7 +178,7 @@ class StatusRep {
   std::string message_;
 
   absl::InlinedVector<absl::SourceLocation, 1> source_locations_;
-  std::unique_ptr<status_internal::Payloads> payloads_;
+  PayloadsPtr payloads_;
 };
 
 absl::StatusCode MapToLocalCode(int value);
