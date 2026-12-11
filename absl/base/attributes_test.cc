@@ -160,6 +160,44 @@ ABSL_INTERNAL_PRESERVE_MOST ABSL_ATTRIBUTE_PURE_FUNCTION ABSL_ATTRIBUTE_NOINLINE
   return (a ^ 0x55aa) + (b ^ 0xaa55);
 }
 
+}  // namespace
+
+namespace absl {
+ABSL_NAMESPACE_BEGIN
+
+ABSL_INTERNAL_PRESERVE_MOST ABSL_ATTRIBUTE_NOINLINE int
+PreserveMostExternalCallee(int a, int b);
+
+ABSL_INTERNAL_PRESERVE_MOST ABSL_INTERNAL_VISIBILITY(protected)
+    ABSL_ATTRIBUTE_NOINLINE int
+    PreserveMostExternalCallee(int a, int b) {
+  return (a ^ 0x33cc) + (b ^ 0xcc33);
+}
+
+ABSL_INTERNAL_VISIBILITY(default) int VisibilityDefaultTestFn(int x);
+ABSL_INTERNAL_VISIBILITY(default) int VisibilityDefaultTestFn(int x) {
+  return x + 1;
+}
+
+ABSL_INTERNAL_VISIBILITY(hidden) int VisibilityHiddenTestFn(int x);
+ABSL_INTERNAL_VISIBILITY(hidden) int VisibilityHiddenTestFn(int x) {
+  return x + 2;
+}
+
+int VisibilityProtectedTestFn(int x);
+ABSL_INTERNAL_VISIBILITY(protected) int VisibilityProtectedTestFn(int x) {
+  return x + 3;
+}
+
+struct ABSL_INTERNAL_VISIBILITY(hidden) VisibilityHiddenTestStruct {
+  static int Value() { return 4; }
+};
+
+ABSL_NAMESPACE_END
+}  // namespace absl
+
+namespace {
+
 TEST(Attributes, PreserveMost) {
   volatile int init = 20;
   int a = init;
@@ -168,5 +206,15 @@ TEST(Attributes, PreserveMost) {
   PreserveMostVoidCaller(&out, a);
   EXPECT_EQ(PreserveMostCallee(a, b) + a + b + out,
             (20 ^ 0x55aa) + (22 ^ 0xaa55) + 20 + 22 + 22);
+  EXPECT_EQ(absl::PreserveMostExternalCallee(a, b) + a + b,
+            (20 ^ 0x33cc) + (22 ^ 0xcc33) + 20 + 22);
 }
+
+TEST(Attributes, InternalVisibility) {
+  EXPECT_EQ(absl::VisibilityDefaultTestFn(10), 11);
+  EXPECT_EQ(absl::VisibilityHiddenTestFn(10), 12);
+  EXPECT_EQ(absl::VisibilityProtectedTestFn(10), 13);
+  EXPECT_EQ(absl::VisibilityHiddenTestStruct::Value(), 4);
+}
+
 }  // namespace
