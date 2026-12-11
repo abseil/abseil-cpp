@@ -218,19 +218,24 @@ typename zipf_distribution<IntType>::result_type
 zipf_distribution<IntType>::operator()(
     URBG& g, const param_type& p) {  // NOLINT(runtime/references)
   absl::uniform_real_distribution<double> uniform_double;
+  // Converting `k()` to `double` rounds to nearest, so `kd` may be greater
+  // than `k()`; for `int64_t`, `max()` rounds up to 2^63. A variate which
+  // reaches `kd` is clamped rather than converted, as converting it back to
+  // `result_type` would be out of range.
+  const double kd = static_cast<double>(p.k());
   double k;
   for (;;) {
     const double v = uniform_double(g);
     const double u = p.hxm_ + v * p.hx0_minus_hxm_;
     const double x = p.hinv(u);
-    k = rint(x);                                   // std::floor(x + 0.5);
-    if (k > static_cast<double>(p.k())) continue;  // reject k > max_k
+    k = rint(x);           // std::floor(x + 0.5);
+    if (k > kd) continue;  // reject k > max_k
     if (k - x <= p.s_) break;
     const double h = p.h(k + 0.5);
     const double r = p.pow_negative_q(p.v_ + k);
     if (u >= h - r) break;
   }
-  IntType ki = static_cast<IntType>(k);
+  IntType ki = k >= kd ? p.k() : static_cast<IntType>(k);
   assert(ki <= p.k_);
   return ki;
 }
