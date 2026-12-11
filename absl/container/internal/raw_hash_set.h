@@ -3114,9 +3114,13 @@ class raw_hash_set_base {
 template <class Policy, class... Params>
 class raw_hash_set : public raw_hash_set_base {
   using PolicyTraits = hash_policy_traits<Policy>;
+
+ protected:
   using Hash = GetFromListOr<typename Policy::DefaultHash, 0, Params...>;
   using Eq = GetFromListOr<typename Policy::DefaultEq, 1, Params...>;
   using Alloc = GetFromListOr<typename Policy::DefaultAlloc, 2, Params...>;
+
+ private:
   using KeyArgImpl =
       KeyArg<IsTransparent<Eq>::value && IsTransparent<Hash>::value>;
 
