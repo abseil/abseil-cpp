@@ -34,6 +34,10 @@
 #include <mutex>
 #include <type_traits>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 #include "absl/base/attributes.h"
 #include "absl/base/config.h"
 #include "absl/base/const_init.h"
@@ -308,6 +312,29 @@ void RegisterSpinLockLockProfiler(void (*absl_nonnull fn)(
 // `target_ns` nanoseconds, clamped to a safe range.
 int CalibrateSpinIterations(void (*absl_nonnull probe_fn)(int iterations),
                             int64_t target_ns);
+
+// Pauses briefly between spin-loop polls so loop timing is predictable under
+// cache-line contention and spinning uses fewer execution resources and less
+// power. Uses PAUSE on x86 and ISB on AArch64 (YIELD is a 1-cycle NOP on many
+// server cores).
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline void SpinLoopPause() {
+#if (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || \
+     defined(_M_IX86)) &&                                           \
+    ABSL_HAVE_BUILTIN(__builtin_ia32_pause)
+  __builtin_ia32_pause();
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+  _mm_pause();
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && \
+    ABSL_HAVE_BUILTIN(__builtin_arm_isb)
+  __builtin_arm_isb(0xf);
+#elif defined(__aarch64__) && defined(__GNUC__)
+  __asm__ __volatile__("isb" ::: "memory");
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+  __isb(0xf);
+#else
+  // No-op on other architectures; spin counts still cap at kMaxSpinIterations.
+#endif
+}
 //------------------------------------------------------------------------------
 // Public interface ends here.
 //------------------------------------------------------------------------------
