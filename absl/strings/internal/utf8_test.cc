@@ -78,6 +78,14 @@ TEST(EncodeUTF8Char, BasicFunction) {
 #endif
 #endif  // !defined(__cpp_char8_t)
 
+#if GTEST_HAS_DEATH_TEST
+TEST(EncodeUTF8Char, SurrogatesAssert) {
+  char buf[kMaxEncodedUTF8Size];
+  EXPECT_DEBUG_DEATH(absl::strings_internal::EncodeUTF8Char(buf, 0xD800), ".*");
+  EXPECT_DEBUG_DEATH(absl::strings_internal::EncodeUTF8Char(buf, 0xDFFF), ".*");
+}
+#endif  // GTEST_HAS_DEATH_TEST
+
 struct WideToUtf8TestCase {
   std::string description;
   wchar_t input;
