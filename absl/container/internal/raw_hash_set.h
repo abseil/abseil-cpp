@@ -2353,7 +2353,7 @@ struct PolicyFunctions {
   HashSlotFn hash_slot;
 
   // Transfers the contents of `count` slots from src_slot to dst_slot.
-  // We use ability to transfer several slots in single group table growth.
+  // `nullptr` when slots are trivially relocatable (`memcpy` is used directly).
   TransferNFn transfer_n;
 
   const AllocPolicy* alloc_policy;
@@ -2630,18 +2630,6 @@ void AssertHashEqConsistentImpl(CommonFields& common, const void* hash_fn,
 void EraseMetaOnlySmall(CommonFields& c, bool soo_enabled, size_t slot_size);
 void EraseMetaOnlyLarge(CommonFields& c, size_t index, size_t slot_size);
 
-// For trivially relocatable types we use memcpy directly. This allows us to
-// share the same function body for raw_hash_set instantiations that have the
-// same slot size as long as they are relocatable.
-// Separate function for relocating single slot cause significant binary bloat.
-template <size_t SizeOfSlot>
-ABSL_ATTRIBUTE_NOINLINE void TransferNRelocatable(void*, void* dst, void* src,
-                                                  size_t count) {
-  // TODO(b/382423690): Experiment with making specialization for power of 2 and
-  // non power of 2. This would require passing the size of the slot.
-  memcpy(dst, src, SizeOfSlot * count);
-}
-
 // Implementation of
 // `PolicyFunctions::transfer_unprobed_elements_to_next_capacity`.
 // `Traits` describes the slot layout and operations:
@@ -2727,7 +2715,7 @@ struct PolicyFunctions::P {
       kSlotSize,
       kHasherOffset,
       kHashSlot,
-      &TransferNRelocatable<kSlotSize>,
+      /*transfer_n=*/nullptr,
       kAllocPolicy,
       &TransferUnprobedElementsToNextCapacity<
           RelocatableSlotTransferTraits<kSlotSize, kHasherOffset, kHashSlot>>,
@@ -4737,7 +4725,7 @@ class raw_hash_set : public raw_hash_set_base {
   // `if constexpr` avoids instantiating the unused function.
   static constexpr TransferNFn get_transfer_n_slots_fn() {
     if constexpr (PolicyTraits::transfer_uses_memcpy()) {
-      return &TransferNRelocatable<sizeof(slot_type)>;
+      return nullptr;
     } else {
       return &raw_hash_set::transfer_n_slots_fn;
     }

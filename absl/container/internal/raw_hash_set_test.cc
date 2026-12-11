@@ -2996,8 +2996,12 @@ using SmallTableTypes = ::testing::Types<
     ValueTable<int8_t, /*kTransferable=*/false>,
     // int16
     ValueTable<int16_t, /*kTransferable=*/true>,
+    // int32
+    ValueTable<int32_t, /*kTransferable=*/true>,
     // int128
     ValueTable<SizedValue<16>, /*kTransferable=*/true>,
+    ValueTable<SizedValue<24>, /*kTransferable=*/true>,
+    ValueTable<SizedValue<32>, /*kTransferable=*/true>,
     // Special tables.
     MinimumAlignmentUint8Table, CustomAllocIntTable, ChangingSizeAllocIntTable,
     BadTable,
