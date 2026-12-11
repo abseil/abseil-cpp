@@ -33,6 +33,7 @@
 #include <system_error>  // NOLINT(build/c++11)
 #include <utility>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
 #include "absl/base/config.h"
 #include "absl/base/internal/endian.h"
@@ -444,11 +445,11 @@ char* absl_nonnull numbers_internal::RoundTripDoubleToBuffer(
     // Avoid snprintf/to_chars for NaNs because they can output "-nan" when
     // given a NaN with the sign bit set.
     if (std::isnan(d)) {
-      std::memcpy(buffer, "nan", sizeof("nan"));
+      absl::c_copy("nan", buffer);
     } else if (std::signbit(d)) {
-      std::memcpy(buffer, "-inf", sizeof("-inf"));
+      absl::c_copy("-inf", buffer);
     } else {
-      std::memcpy(buffer, "inf", sizeof("inf"));
+      absl::c_copy("inf", buffer);
     }
     return buffer;
   }
@@ -784,14 +785,14 @@ char* absl_nonnull numbers_internal::RoundTripFloatToBuffer(
   char* out = buffer;
 
   if (std::isnan(f)) {
-    strcpy(out, "nan");  // NOLINT(runtime/printf)
+    absl::c_copy("nan", out);
     return buffer;
   }
   if (f == 0) {  // +0 and -0 are handled here
     if (std::signbit(f)) {
-      strcpy(out, "-0");  // NOLINT(runtime/printf)
+      absl::c_copy("-0", out);
     } else {
-      strcpy(out, "0");  // NOLINT(runtime/printf)
+      absl::c_copy("0", out);
     }
     return buffer;
   }
@@ -800,7 +801,7 @@ char* absl_nonnull numbers_internal::RoundTripFloatToBuffer(
     f = -f;
   }
   if (f > std::numeric_limits<float>::max()) {
-    strcpy(out, "inf");  // NOLINT(runtime/printf)
+    absl::c_copy("inf", out);
     return buffer;
   }
 
@@ -884,8 +885,7 @@ char* absl_nonnull numbers_internal::RoundTripFloatToBuffer(
   if (out == &start[2]) --out;
 
   // Now add the "e+NN" part.
-  memcpy(out, spec->expstr, 4);
-  out[4] = '\0';
+  absl::c_copy(spec->expstr, out);
   return buffer;
 }
 
@@ -1107,7 +1107,7 @@ size_t numbers_internal::SixDigitsToBuffer(double d,
                        // passed in.
 
   if (std::isnan(d)) {
-    strcpy(out, "nan");  // NOLINT(runtime/printf)
+    absl::c_copy("nan", out);
     return 3;
   }
   if (d == 0) {  // +0 and -0 are handled here
@@ -1121,22 +1121,22 @@ size_t numbers_internal::SixDigitsToBuffer(double d,
     d = -d;
   }
   if (d > std::numeric_limits<double>::max()) {
-    strcpy(out, "inf");  // NOLINT(runtime/printf)
+    absl::c_copy("inf", out);
     return static_cast<size_t>(out + 3 - buffer);
   }
 
   auto exp_dig = SplitToSix(d);
   int exp = exp_dig.exponent;
-  const char* digits = exp_dig.digits;
+  const absl::string_view digits(exp_dig.digits, sizeof(exp_dig.digits));
   out[0] = '0';
   out[1] = '.';
   switch (exp) {
     case 5:
-      memcpy(out, &digits[0], 6), out += 6;
+      out = absl::c_copy(digits, out);
       *out = 0;
       return static_cast<size_t>(out - buffer);
     case 4:
-      memcpy(out, &digits[0], 5), out += 5;
+      out = absl::c_copy(digits.substr(0, 5), out);
       if (digits[5] != '0') {
         *out++ = '.';
         *out++ = digits[5];
@@ -1144,7 +1144,7 @@ size_t numbers_internal::SixDigitsToBuffer(double d,
       *out = 0;
       return static_cast<size_t>(out - buffer);
     case 3:
-      memcpy(out, &digits[0], 4), out += 4;
+      out = absl::c_copy(digits.substr(0, 4), out);
       if ((digits[5] | digits[4]) != '0') {
         *out++ = '.';
         *out++ = digits[4];
@@ -1153,28 +1153,25 @@ size_t numbers_internal::SixDigitsToBuffer(double d,
       *out = 0;
       return static_cast<size_t>(out - buffer);
     case 2:
-      memcpy(out, &digits[0], 3), out += 3;
+      out = absl::c_copy(digits.substr(0, 3), out);
       *out++ = '.';
-      memcpy(out, &digits[3], 3);
-      out += 3;
+      out = absl::c_copy(digits.substr(3, 3), out);
       while (out[-1] == '0') --out;
       if (out[-1] == '.') --out;
       *out = 0;
       return static_cast<size_t>(out - buffer);
     case 1:
-      memcpy(out, &digits[0], 2), out += 2;
+      out = absl::c_copy(digits.substr(0, 2), out);
       *out++ = '.';
-      memcpy(out, &digits[2], 4);
-      out += 4;
+      out = absl::c_copy(digits.substr(2, 4), out);
       while (out[-1] == '0') --out;
       if (out[-1] == '.') --out;
       *out = 0;
       return static_cast<size_t>(out - buffer);
     case 0:
-      memcpy(out, &digits[0], 1), out += 1;
+      out = absl::c_copy(digits.substr(0, 1), out);
       *out++ = '.';
-      memcpy(out, &digits[1], 5);
-      out += 5;
+      out = absl::c_copy(digits.substr(1, 5), out);
       while (out[-1] == '0') --out;
       if (out[-1] == '.') --out;
       *out = 0;
@@ -1193,8 +1190,7 @@ size_t numbers_internal::SixDigitsToBuffer(double d,
       [[fallthrough]];
     case -1:
       out += 2;
-      memcpy(out, &digits[0], 6);
-      out += 6;
+      out = absl::c_copy(digits, out);
       while (out[-1] == '0') --out;
       *out = 0;
       return static_cast<size_t>(out - buffer);
@@ -1203,7 +1199,7 @@ size_t numbers_internal::SixDigitsToBuffer(double d,
   out[0] = digits[0];
   assert(out[1] == '.');
   out += 2;
-  memcpy(out, &digits[1], 5), out += 5;
+  out = absl::c_copy(digits.substr(1, 5), out);
   while (out[-1] == '0') --out;
   if (out[-1] == '.') --out;
   *out++ = 'e';
@@ -1253,28 +1249,27 @@ inline bool safe_parse_sign_and_base(
     return false;
   }
 
-  const char* start = text->data();
-  const char* end = start + text->size();
+  absl::string_view view = *text;
   int base = *base_ptr;
 
   // Consume whitespace.
-  while (start < end &&
-         absl::ascii_isspace(static_cast<unsigned char>(start[0]))) {
-    ++start;
+  while (!view.empty() &&
+         absl::ascii_isspace(static_cast<unsigned char>(view.front()))) {
+    view.remove_prefix(1);
   }
-  while (start < end &&
-         absl::ascii_isspace(static_cast<unsigned char>(end[-1]))) {
-    --end;
+  while (!view.empty() &&
+         absl::ascii_isspace(static_cast<unsigned char>(view.back()))) {
+    view.remove_suffix(1);
   }
-  if (start >= end) {
+  if (view.empty()) {
     return false;
   }
 
   // Consume sign.
-  *negative_ptr = (start[0] == '-');
-  if (*negative_ptr || start[0] == '+') {
-    ++start;
-    if (start >= end) {
+  *negative_ptr = (view.front() == '-');
+  if (*negative_ptr || view.front() == '+') {
+    view.remove_prefix(1);
+    if (view.empty()) {
       return false;
     }
   }
@@ -1284,25 +1279,25 @@ inline bool safe_parse_sign_and_base(
   //  base 16: "0x" -> base 16
   // Also validate the base.
   if (base == 0) {
-    if (end - start >= 2 && start[0] == '0' &&
-        (start[1] == 'x' || start[1] == 'X')) {
+    if (view.size() >= 2 && view[0] == '0' &&
+        (view[1] == 'x' || view[1] == 'X')) {
       base = 16;
-      start += 2;
-      if (start >= end) {
+      view.remove_prefix(2);
+      if (view.empty()) {
         // "0x" with no digits after is invalid.
         return false;
       }
-    } else if (end - start >= 1 && start[0] == '0') {
+    } else if (!view.empty() && view[0] == '0') {
       base = 8;
-      start += 1;
+      view.remove_prefix(1);
     } else {
       base = 10;
     }
   } else if (base == 16) {
-    if (end - start >= 2 && start[0] == '0' &&
-        (start[1] == 'x' || start[1] == 'X')) {
-      start += 2;
-      if (start >= end) {
+    if (view.size() >= 2 && view[0] == '0' &&
+        (view[1] == 'x' || view[1] == 'X')) {
+      view.remove_prefix(2);
+      if (view.empty()) {
         // "0x" with no digits after is invalid.
         return false;
       }
@@ -1312,7 +1307,7 @@ inline bool safe_parse_sign_and_base(
   } else {
     return false;
   }
-  *text = absl::string_view(start, static_cast<size_t>(end - start));
+  *text = view;
   *base_ptr = base;
   return true;
 }
@@ -1348,8 +1343,8 @@ inline bool safe_parse_sign_and_base(
 // commonly used bases.
 template <typename IntType>
 struct LookupTables {
-  ABSL_CONST_INIT static const IntType kVmaxOverBase[];
-  ABSL_CONST_INIT static const IntType kVminOverBase[];
+  ABSL_CONST_INIT static const std::array<IntType, 37> kVmaxOverBase;
+  ABSL_CONST_INIT static const std::array<IntType, 37> kVminOverBase;
 };
 
 // An array initializer macro for X/base where base in [0, 36].
@@ -1376,7 +1371,8 @@ struct LookupTables {
 // uint128& operator/=(uint128) is not constexpr, so hardcode the resulting
 // array to avoid a static initializer.
 template <>
-ABSL_CONST_INIT const uint128 LookupTables<uint128>::kVmaxOverBase[] = {
+ABSL_CONST_INIT const std::array<uint128, 37>
+    LookupTables<uint128>::kVmaxOverBase = {
     0,
     0,
     MakeUint128(9223372036854775807u, 18446744073709551615u),
@@ -1428,7 +1424,8 @@ ABSL_CONST_INIT const uint128 LookupTables<uint128>::kVmaxOverBase[] = {
 // int128& operator/=(int128) is not constexpr, so hardcode the resulting array
 // to avoid a static initializer.
 template <>
-ABSL_CONST_INIT const int128 LookupTables<int128>::kVmaxOverBase[] = {
+ABSL_CONST_INIT const std::array<int128, 37>
+    LookupTables<int128>::kVmaxOverBase = {
     0,
     0,
     MakeInt128(4611686018427387903, 18446744073709551615u),
@@ -1481,7 +1478,8 @@ ABSL_CONST_INIT const int128 LookupTables<int128>::kVmaxOverBase[] = {
 // int128& operator/=(int128) is not constexpr, so hardcode the resulting array
 // to avoid a static initializer.
 template <>
-ABSL_CONST_INIT const int128 LookupTables<int128>::kVminOverBase[] = {
+ABSL_CONST_INIT const std::array<int128, 37>
+    LookupTables<int128>::kVminOverBase = {
     0,
     0,
     MakeInt128(-4611686018427387904, 0u),
@@ -1522,12 +1520,14 @@ ABSL_CONST_INIT const int128 LookupTables<int128>::kVminOverBase[] = {
 };
 
 template <typename IntType>
-ABSL_CONST_INIT const IntType LookupTables<IntType>::kVmaxOverBase[] =
-    X_OVER_BASE_INITIALIZER(std::numeric_limits<IntType>::max());
+ABSL_CONST_INIT const std::array<IntType, 37>
+    LookupTables<IntType>::kVmaxOverBase =
+        X_OVER_BASE_INITIALIZER(std::numeric_limits<IntType>::max());
 
 template <typename IntType>
-ABSL_CONST_INIT const IntType LookupTables<IntType>::kVminOverBase[] =
-    X_OVER_BASE_INITIALIZER(std::numeric_limits<IntType>::min());
+ABSL_CONST_INIT const std::array<IntType, 37>
+    LookupTables<IntType>::kVminOverBase =
+        X_OVER_BASE_INITIALIZER(std::numeric_limits<IntType>::min());
 
 #undef X_OVER_BASE_INITIALIZER
 
@@ -1540,14 +1540,13 @@ inline bool safe_parse_positive_int(absl::string_view text, int base,
   assert(base >= 0);
   const IntType base_inttype = static_cast<IntType>(base);
   assert(vmax >= base_inttype);
-  const IntType vmax_over_base = LookupTables<IntType>::kVmaxOverBase[base];
+  const IntType vmax_over_base =
+      LookupTables<IntType>::kVmaxOverBase[static_cast<size_t>(base)];
   assert(base < 2 ||
          std::numeric_limits<IntType>::max() / base_inttype == vmax_over_base);
-  const char* start = text.data();
-  const char* end = start + text.size();
   // loop over digits
-  for (; start < end; ++start) {
-    unsigned char c = static_cast<unsigned char>(start[0]);
+  for (char ch : text) {
+    unsigned char c = static_cast<unsigned char>(ch);
     IntType digit = static_cast<IntType>(kAsciiToInt[c]);
     if (digit >= base_inttype) {
       *value_p = value;
@@ -1575,7 +1574,8 @@ inline bool safe_parse_negative_int(absl::string_view text, int base,
   const IntType vmin = std::numeric_limits<IntType>::min();
   assert(vmin < 0);
   assert(vmin <= 0 - base);
-  IntType vmin_over_base = LookupTables<IntType>::kVminOverBase[base];
+  IntType vmin_over_base =
+      LookupTables<IntType>::kVminOverBase[static_cast<size_t>(base)];
   assert(base < 2 ||
          std::numeric_limits<IntType>::min() / base == vmin_over_base);
   // 2003 c++ standard [expr.mul]
@@ -1586,11 +1586,9 @@ inline bool safe_parse_negative_int(absl::string_view text, int base,
   if (vmin % base > 0) {
     vmin_over_base += 1;
   }
-  const char* start = text.data();
-  const char* end = start + text.size();
   // loop over digits
-  for (; start < end; ++start) {
-    unsigned char c = static_cast<unsigned char>(start[0]);
+  for (char ch : text) {
+    unsigned char c = static_cast<unsigned char>(ch);
     int digit = kAsciiToInt[c];
     if (digit >= base) {
       *value_p = value;
