@@ -238,15 +238,12 @@
 // See: https://clang.llvm.org/docs/AttributeReference.html#preserve-most
 #if defined(ABSL_INTERNAL_PRESERVE_MOST)
 #error "ABSL_INTERNAL_PRESERVE_MOST cannot be directly set."
-#elif ABSL_HAVE_CPP_ATTRIBUTE(clang::preserve_most) &&                        \
-    /* Clang <= 16 clobbered return registers in epilogues (D143425). */      \
-    defined(__clang__) && __clang_major__ >= 17 &&                            \
-    /* AArch64 lazy PLT resolver clobbers X10-X15. */                         \
-    defined(__x86_64__) &&                                                    \
-    /* Unsupported on Windows PE/COFF and across DLL boundaries. */           \
-    !defined(_WIN32) && !defined(ABSL_BUILD_DLL) &&                           \
-    !defined(ABSL_CONSUME_DLL) &&                                             \
-    /* Require GRTE for a single Clang toolchain ABI and PLT-safe R10. */     \
+#elif ABSL_HAVE_CPP_ATTRIBUTE(clang::preserve_most) && defined(__clang__) && \
+    __clang_major__ >= 17 /* Clang <= 16 workaround (llvm.org/D143425) */ && \
+    defined(__x86_64__) /* AArch64 lazy PLT resolver clobbers X10-X15 */ &&  \
+    !defined(_WIN32) /* Unsupported on Windows and across DLLs */ &&         \
+    !defined(ABSL_BUILD_DLL) &&                                              \
+    !defined(ABSL_CONSUME_DLL) /* Need GRTE for one ABI & PLT-safe R10 */ && \
     defined(__GOOGLE_GRTE_VERSION__) && __GOOGLE_GRTE_VERSION__ >= 20180301L
 #define ABSL_INTERNAL_PRESERVE_MOST [[clang::preserve_most]]
 #else
