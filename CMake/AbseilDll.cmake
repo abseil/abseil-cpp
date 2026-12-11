@@ -37,6 +37,7 @@ set(ABSL_INTERNAL_DLL_FILES
   "base/internal/per_thread_tls.h"
   "base/internal/poison.cc"
   "base/internal/poison.h"
+  "base/internal/preprocessor.h"
   "base/internal/pretty_function.h"
   "base/internal/raw_logging.cc"
   "base/internal/raw_logging.h"

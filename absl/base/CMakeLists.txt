@@ -365,6 +365,16 @@ absl_cc_library(
 # Internal-only target, do not depend on directly.
 absl_cc_library(
   NAME
+    preprocessor
+  HDRS
+    "internal/preprocessor.h"
+  COPTS
+    ${ABSL_DEFAULT_COPTS}
+)
+
+# Internal-only target, do not depend on directly.
+absl_cc_library(
+  NAME
     pretty_function
   HDRS
     "internal/pretty_function.h"
