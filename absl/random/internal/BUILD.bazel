@@ -681,7 +681,9 @@ cc_test(
     linkopts = ABSL_DEFAULT_LINKOPTS,
     deps = [
         ":entropy_pool",
+        "//absl/base:config",
         "//absl/container:flat_hash_set",
+        "//absl/random:seed_gen_exception",
         "//absl/synchronization",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
