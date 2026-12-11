@@ -1301,7 +1301,7 @@ class ABSL_DLL MixingHashState : public HashStateBase<MixingHashState> {
   }
 
  private:
-  friend class MixingHashState::HashStateBase;
+  friend class HashStateBase<MixingHashState>;
   friend struct HashSelect;
   // Allow the HashState type-erasure implementation to invoke
   // RunCombinedUnordered() directly.
