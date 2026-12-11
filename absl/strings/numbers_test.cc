@@ -1682,6 +1682,52 @@ TEST(stringtest, safe_strtou64_base_length_delimited) {
   }
 }
 
+TEST(stringtest, safe_strtou64_base_max_digits) {
+  static constexpr absl::string_view kDigits =
+      "0123456789abcdefghijklmnopqrstuvwxyz";
+  for (int base = 2; base <= 36; ++base) {
+    const char top = kDigits[static_cast<size_t>(base - 1)];
+    absl::uint128 expected = 0;  // `n` copies of the largest digit.
+    for (size_t n = 1; n <= 65; ++n) {
+      expected = expected * static_cast<uint32_t>(base) +
+                 static_cast<uint32_t>(base - 1);
+      const bool fits = expected <= std::numeric_limits<uint64_t>::max();
+      uint64_t value = 0;
+      EXPECT_EQ(safe_strtou64_base(std::string(n, top), &value, base), fits)
+          << "base=" << base << " n=" << n;
+      EXPECT_EQ(value, fits ? static_cast<uint64_t>(expected)
+                            : std::numeric_limits<uint64_t>::max())
+          << "base=" << base << " n=" << n;
+      if (!fits) break;
+    }
+  }
+}
+
+TEST(stringtest, safe_strto_base_invalid_base) {
+  for (int base : {std::numeric_limits<int>::min(), -1, 1, 37,
+                   std::numeric_limits<int>::max()}) {
+    for (absl::string_view input : {"", "0", "1", "123", "!"}) {
+      SCOPED_TRACE(absl::StrCat("input=\"", input, "\" base=", base));
+      int8_t i8 = 0;
+      int16_t i16 = 0;
+      int32_t i32 = 0;
+      int64_t i64 = 0;
+      uint8_t u8 = 0;
+      uint16_t u16 = 0;
+      uint32_t u32 = 0;
+      uint64_t u64 = 0;
+      EXPECT_FALSE(safe_strto8_base(input, &i8, base));
+      EXPECT_FALSE(safe_strto16_base(input, &i16, base));
+      EXPECT_FALSE(safe_strto32_base(input, &i32, base));
+      EXPECT_FALSE(safe_strto64_base(input, &i64, base));
+      EXPECT_FALSE(safe_strtou8_base(input, &u8, base));
+      EXPECT_FALSE(safe_strtou16_base(input, &u16, base));
+      EXPECT_FALSE(safe_strtou32_base(input, &u32, base));
+      EXPECT_FALSE(safe_strtou64_base(input, &u64, base));
+    }
+  }
+}
+
 // feenableexcept() and fedisableexcept() are extensions supported by some libc
 // implementations.
 #if defined(__GLIBC__) || defined(__BIONIC__)

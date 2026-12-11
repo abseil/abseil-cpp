@@ -24,6 +24,7 @@
 #include <charconv>
 #include <clocale>  // for localeconv
 #include <cmath>   // for HUGE_VAL
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1611,11 +1612,96 @@ inline bool safe_parse_negative_int(absl::string_view text, int base,
   return true;
 }
 
+// Largest `n` such that any `n`-digit base-`b` value fits in uint64_t;
+// base 0 (auto-detection) and base 1 yield 0 and fall back.
+constexpr std::array<uint8_t, 37> MakeMaxDigits() {
+  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+  std::array<uint8_t, 37> table{};
+  for (size_t base = 2; base < table.size(); ++base) {
+    const uint64_t max_digit = base - 1;
+    const uint64_t limit = (kMax - max_digit) / base;
+    uint64_t v = 0;
+    uint8_t count = 0;
+    while (v <= limit) {
+      v = v * base + max_digit;
+      ++count;
+    }
+    table[base] = count;
+  }
+  return table;
+}
+
+[[maybe_unused]] constexpr std::array<uint8_t, 37> kMaxDigits = MakeMaxDigits();
+
+// Fast path for unspaced non-negative input whose length fits unconditionally
+// in uint64_t: skips whitespace/sign/prefix dispatch and per-digit overflow
+// guards.  Restricted to 64-bit targets because the uint64_t accumulator would
+// need multi-word multiplies on 32-bit.  Falls back on anything else so
+// trimming, overflow saturation, and partial `*value_p` on malformed input are
+// unchanged.
+template <typename IntType>
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline bool try_fast_parse(
+    absl::string_view text, int base, IntType* absl_nonnull value_p) {
+  if constexpr (sizeof(IntType) <= 8 && sizeof(void*) >= 8) {
+    uint64_t v = 0;
+    if (ABSL_PREDICT_TRUE(base == 10)) {
+      if (ABSL_PREDICT_FALSE(text.empty() || text.size() > kMaxDigits[10])) {
+        return false;
+      }
+      for (const char c : text) {
+        const uint32_t d = static_cast<uint32_t>(static_cast<uint8_t>(c)) - '0';
+        if (ABSL_PREDICT_FALSE(d > 9)) return false;
+        v = v * 10 + d;
+      }
+    } else if (base == 16) {
+      if (text.size() >= 3 && text[0] == '0' &&
+          (static_cast<uint8_t>(text[1]) | 0x20u) == 'x') {
+        text.remove_prefix(2);
+      }
+      if (ABSL_PREDICT_FALSE(text.empty() || text.size() > kMaxDigits[16])) {
+        return false;
+      }
+      for (const char c : text) {
+        const uint32_t d =
+            static_cast<uint8_t>(kAsciiToInt[static_cast<uint8_t>(c)]);
+        if (ABSL_PREDICT_FALSE(d >= 16)) return false;
+        v = (v << 4) | d;
+      }
+    } else {
+      const uint32_t ubase = static_cast<uint32_t>(base);
+      if (ubase >= kMaxDigits.size() || text.empty() ||
+          text.size() > kMaxDigits[ubase]) {
+        return false;
+      }
+      for (const char c : text) {
+        const uint32_t d =
+            static_cast<uint8_t>(kAsciiToInt[static_cast<uint8_t>(c)]);
+        if (ABSL_PREDICT_FALSE(d >= ubase)) return false;
+        v = v * ubase + d;
+      }
+    }
+
+    constexpr uint64_t kMax =
+        static_cast<uint64_t>(std::numeric_limits<IntType>::max());
+    if constexpr (kMax < std::numeric_limits<uint64_t>::max()) {
+      if (ABSL_PREDICT_FALSE(v > kMax)) return false;
+    }
+    *value_p = static_cast<IntType>(v);
+    return true;
+  } else {
+    (void)text;
+    (void)base;
+    (void)value_p;
+    return false;
+  }
+}
+
 // Input format based on POSIX.1-2008 strtol
 // http://pubs.opengroup.org/onlinepubs/9699919799/functions/strtol.html
 template <typename IntType>
 inline bool safe_int_internal(absl::string_view text,
                               IntType* absl_nonnull value_p, int base) {
+  if (try_fast_parse(text, base, value_p)) return true;
   *value_p = 0;
   bool negative;
   if (!safe_parse_sign_and_base(&text, &base, &negative)) {
@@ -1631,6 +1717,7 @@ inline bool safe_int_internal(absl::string_view text,
 template <typename IntType>
 inline bool safe_uint_internal(absl::string_view text,
                                IntType* absl_nonnull value_p, int base) {
+  if (try_fast_parse(text, base, value_p)) return true;
   *value_p = 0;
   bool negative;
   if (!safe_parse_sign_and_base(&text, &base, &negative) || negative) {
