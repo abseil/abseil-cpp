@@ -246,7 +246,7 @@ class ABSL_LOCKABLE ABSL_ATTRIBUTE_WARN_UNUSED SpinLock {
   static void ProbeSpinLockLoop(int iterations);
 
   // Target duration of SpinLoop() on multi-CPU hosts.
-  static constexpr int64_t kSpinNanoseconds = 500;
+  static constexpr int64_t kSpinNanoseconds = 700;
 
   inline bool TryLockImpl() {
     uint32_t lock_value = lockword_.load(std::memory_order_relaxed);
