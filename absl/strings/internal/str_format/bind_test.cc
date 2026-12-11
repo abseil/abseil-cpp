@@ -33,8 +33,8 @@ namespace {
 class FormatBindTest : public ::testing::Test {
  public:
   bool Extract(const char *s, UnboundConversion *props, int *next) const {
-    return ConsumeUnboundConversion(s, s + strlen(s), props, next) ==
-           s + strlen(s);
+    string_view src = s;
+    return ConsumeUnboundConversion(src, props, next) && src.empty();
   }
 };
 
