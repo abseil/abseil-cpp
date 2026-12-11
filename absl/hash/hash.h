@@ -474,7 +474,7 @@ class HashState : public hash_internal::HashStateBase<HashState> {
  private:
   HashState() = default;
 
-  friend class HashState::HashStateBase;
+  friend class hash_internal::HashStateBase<HashState>;
   friend struct hash_internal::CombineRaw;
 
   template <typename T>
