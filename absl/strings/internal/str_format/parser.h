@@ -19,7 +19,6 @@
 #include <stdlib.h>
 
 #include <cassert>
-#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -39,9 +38,8 @@ namespace str_format_internal {
 
 std::string LengthModToString(LengthMod v);
 
-const char* ConsumeUnboundConversionNoInline(const char* p, const char* end,
-                                             UnboundConversion* conv,
-                                             int* next_arg);
+bool ConsumeUnboundConversionNoInline(string_view& src, UnboundConversion* conv,
+                                      int* next_arg);
 
 // Parse the format string provided in 'src' and pass the identified items into
 // 'consumer'.
@@ -56,23 +54,20 @@ const char* ConsumeUnboundConversionNoInline(const char* p, const char* end,
 template <typename Consumer>
 bool ParseFormatString(string_view src, Consumer consumer) {
   int next_arg = 0;
-  const char* p = src.data();
-  const char* const end = p + src.size();
-  while (p != end) {
-    const char* percent =
-        static_cast<const char*>(memchr(p, '%', static_cast<size_t>(end - p)));
-    if (!percent) {
+  while (!src.empty()) {
+    size_t percent = src.find('%');
+    if (percent == string_view::npos) {
       // We found the last substring.
-      return consumer.Append(string_view(p, static_cast<size_t>(end - p)));
+      return consumer.Append(src);
     }
     // We found a percent, so push the text run then process the percent.
-    if (ABSL_PREDICT_FALSE(!consumer.Append(
-            string_view(p, static_cast<size_t>(percent - p))))) {
+    if (ABSL_PREDICT_FALSE(!consumer.Append(src.substr(0, percent)))) {
       return false;
     }
-    if (ABSL_PREDICT_FALSE(percent + 1 >= end)) return false;
+    src.remove_prefix(percent + 1);
+    if (ABSL_PREDICT_FALSE(src.empty())) return false;
 
-    auto tag = GetTagForChar(percent[1]);
+    auto tag = GetTagForChar(src.front());
     if (tag.is_conv()) {
       if (ABSL_PREDICT_FALSE(next_arg < 0)) {
         // This indicates an error in the format string.
@@ -81,7 +76,8 @@ bool ParseFormatString(string_view src, Consumer consumer) {
         // argument.
         return false;
       }
-      p = percent + 2;
+      string_view conv_text = src.substr(0, 1);
+      src.remove_prefix(1);
 
       // Keep this case separate from the one below.
       // ConvertOne is more efficient when the compiler can see that the `basic`
@@ -89,22 +85,23 @@ bool ParseFormatString(string_view src, Consumer consumer) {
       UnboundConversion conv;
       conv.conv = tag.as_conv();
       conv.arg_position = ++next_arg;
-      if (ABSL_PREDICT_FALSE(
-              !consumer.ConvertOne(conv, string_view(percent + 1, 1)))) {
+      if (ABSL_PREDICT_FALSE(!consumer.ConvertOne(conv, conv_text))) {
         return false;
       }
-    } else if (percent[1] != '%') {
+    } else if (src.front() != '%') {
       UnboundConversion conv;
-      p = ConsumeUnboundConversionNoInline(percent + 1, end, &conv, &next_arg);
-      if (ABSL_PREDICT_FALSE(p == nullptr)) return false;
+      string_view conv_src = src;
+      if (ABSL_PREDICT_FALSE(
+              !ConsumeUnboundConversionNoInline(src, &conv, &next_arg))) {
+        return false;
+      }
       if (ABSL_PREDICT_FALSE(!consumer.ConvertOne(
-              conv, string_view(percent + 1,
-                                static_cast<size_t>(p - (percent + 1)))))) {
+              conv, conv_src.substr(0, conv_src.size() - src.size())))) {
         return false;
       }
     } else {
       if (ABSL_PREDICT_FALSE(!consumer.Append("%"))) return false;
-      p = percent + 2;
+      src.remove_prefix(1);
       continue;
     }
   }
@@ -133,12 +130,11 @@ class ParsedFormatBase {
 
   template <typename Consumer>
   bool ProcessFormat(Consumer consumer) const {
-    const char* const base = data_.get();
-    string_view text(base, 0);
+    string_view data(data_);
+    size_t text_start = 0;
     for (const auto& item : items_) {
-      const char* const end = text.data() + text.size();
-      text =
-          string_view(end, static_cast<size_t>((base + item.text_end) - end));
+      string_view text = data.substr(text_start, item.text_end - text_start);
+      text_start = item.text_end;
       if (item.is_conversion) {
         if (!consumer.ConvertOne(item.conv, text)) return false;
       } else {
@@ -161,13 +157,13 @@ class ParsedFormatBase {
 
   struct ConversionItem {
     bool is_conversion;
-    // Points to the past-the-end location of this element in the data_ array.
+    // Points to the past-the-end location of this element in the data_ buffer.
     size_t text_end;
     UnboundConversion conv;
   };
 
   bool has_error_;
-  std::unique_ptr<char[]> data_;
+  std::string data_;
   std::vector<ConversionItem> items_;
 };
 
