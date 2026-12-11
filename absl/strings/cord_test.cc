@@ -81,6 +81,7 @@ using absl::cord_internal::CordRepSubstring;
 using absl::cord_internal::CordzUpdateTracker;
 using absl::cord_internal::kFlatOverhead;
 using absl::cord_internal::kMaxFlatLength;
+using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::Le;
 
@@ -3410,6 +3411,227 @@ TEST_P(CordTest, CordMemoryUsageTotalMorePreciseModeWithSubstring) {
             sizeof(CordRepBtree) +
             2 * sizeof(CordRepSubstring) +
             2 * flat_internal_usage);
+}
+
+TEST_P(CordTest, CordMemoryUsageSharedSubstringAllModes) {
+  constexpr size_t kChunkSize = 2000;
+  absl::Cord flat = MakeCord(kChunkSize, 'x');
+  const CordRep* flat_rep = absl::CordTestPeer::Tree(flat);
+  ASSERT_NE(flat_rep, nullptr);
+  ASSERT_TRUE(flat_rep->IsFlat());
+  const size_t flat_size = flat_rep->flat()->AllocatedSize();
+
+  absl::Cord sub = flat.Subcord(1, kChunkSize - 2);
+  const CordRep* sub_rep = absl::CordTestPeer::Tree(sub);
+  ASSERT_NE(sub_rep, nullptr);
+  ASSERT_TRUE(sub_rep->IsSubstring());
+  // Release external ref so `cord` exclusively owns `flat` for kFairShare.
+  flat.Clear();
+
+  // Reference the exact same CordRepSubstring node twice.
+  absl::Cord cord(sub);
+  cord.Append(std::move(sub));
+  const CordRep* root = absl::CordTestPeer::Tree(cord);
+  ASSERT_NE(root, nullptr);
+  ASSERT_TRUE(root->IsBtree());
+  ASSERT_EQ(root->btree()->height(), 0);
+  ASSERT_THAT(root->btree()->Edges(), ElementsAre(sub_rep, sub_rep));
+  MaybeHarden(cord);
+
+  const size_t crc_size = UseCrc() ? sizeof(CordRepCrc) : 0;
+  EXPECT_EQ(cord.EstimatedMemoryUsage(kTotalMorePrecise),
+            sizeof(absl::Cord) + crc_size + sizeof(CordRepBtree) +
+                sizeof(CordRepSubstring) + flat_size);
+  EXPECT_EQ(cord.EstimatedMemoryUsage(),
+            sizeof(absl::Cord) + crc_size + sizeof(CordRepBtree) +
+                2 * sizeof(CordRepSubstring) + 2 * flat_size);
+  EXPECT_EQ(cord.EstimatedMemoryUsage(kFairShare),
+            sizeof(absl::Cord) + crc_size + sizeof(CordRepBtree) +
+                sizeof(CordRepSubstring) + flat_size);
+}
+
+TEST_P(CordTest, CordMemoryUsageSharedBtreeAllModes) {
+  constexpr size_t kCap = CordRepBtree::kMaxCapacity;
+  constexpr size_t kChunkSize = 600;
+
+  absl::Cord leaf;
+  size_t flats_size = 0;
+  for (size_t i = 0; i < kCap; ++i) {
+    absl::Cord flat = MakeCord(kChunkSize, static_cast<char>('a' + (i % 26)));
+    const CordRep* flat_rep = absl::CordTestPeer::Tree(flat);
+    ASSERT_NE(flat_rep, nullptr) << "at index " << i;
+    ASSERT_TRUE(flat_rep->IsFlat()) << "at index " << i;
+    flats_size += flat_rep->flat()->AllocatedSize();
+    leaf.Append(std::move(flat));
+  }
+  const CordRep* leaf_rep = absl::CordTestPeer::Tree(leaf);
+  ASSERT_NE(leaf_rep, nullptr);
+  ASSERT_TRUE(leaf_rep->IsBtree());
+  ASSERT_EQ(leaf_rep->btree()->height(), 0);
+
+  // Reference the same full leaf node twice from a height-1 root.
+  absl::Cord cord(leaf);
+  cord.Append(std::move(leaf));
+  const CordRep* root = absl::CordTestPeer::Tree(cord);
+  ASSERT_NE(root, nullptr);
+  ASSERT_TRUE(root->IsBtree());
+  ASSERT_EQ(root->btree()->height(), 1);
+  ASSERT_THAT(root->btree()->Edges(), ElementsAre(leaf_rep, leaf_rep));
+  MaybeHarden(cord);
+
+  const size_t crc_size = UseCrc() ? sizeof(CordRepCrc) : 0;
+  EXPECT_EQ(cord.EstimatedMemoryUsage(kTotalMorePrecise),
+            sizeof(absl::Cord) + crc_size + 2 * sizeof(CordRepBtree) +
+                flats_size);
+  EXPECT_EQ(cord.EstimatedMemoryUsage(),
+            sizeof(absl::Cord) + crc_size + 3 * sizeof(CordRepBtree) +
+                2 * flats_size);
+  EXPECT_EQ(cord.EstimatedMemoryUsage(kFairShare),
+            sizeof(absl::Cord) + crc_size + 2 * sizeof(CordRepBtree) +
+                flats_size);
+}
+
+TEST_P(CordTest, CordMemoryUsageTotalMorePreciseModeAsymmetricSharing) {
+  constexpr size_t kCap = CordRepBtree::kMaxCapacity;
+  constexpr size_t kChunkSize = 600;
+  static_assert(kCap >= 3, "Expected at least 3 edges per B-tree leaf");
+
+  absl::Cord shared_ext;
+  AddExternalMemory(std::string(kChunkSize, 'e'), &shared_ext);
+  const CordRep* ext_rep = absl::CordTestPeer::Tree(shared_ext);
+  ASSERT_NE(ext_rep, nullptr);
+  ASSERT_TRUE(ext_rep->IsExternal());
+  const size_t ext_size =
+      kChunkSize + sizeof(CordRepExternal) + sizeof(intptr_t);
+
+  absl::Cord shared_flat = MakeCord(kChunkSize, 'f');
+  const CordRep* shared_flat_rep = absl::CordTestPeer::Tree(shared_flat);
+  ASSERT_NE(shared_flat_rep, nullptr);
+  ASSERT_TRUE(shared_flat_rep->IsFlat());
+  const size_t shared_flat_size = shared_flat_rep->flat()->AllocatedSize();
+
+  // Build two full height-0 leaves that both reference `shared_ext` (directly
+  // vs. via a substring) and `shared_flat`, alongside their own unique flats.
+  absl::Cord shared_leaf;
+  shared_leaf.Append(shared_ext);
+  shared_leaf.Append(shared_flat);
+  size_t unique_flats_size = 0;
+  for (size_t i = 2; i < kCap; ++i) {
+    absl::Cord flat = MakeCord(kChunkSize, static_cast<char>('a' + (i % 26)));
+    const CordRep* flat_rep = absl::CordTestPeer::Tree(flat);
+    ASSERT_NE(flat_rep, nullptr) << "at index " << i;
+    ASSERT_TRUE(flat_rep->IsFlat()) << "at index " << i;
+    unique_flats_size += flat_rep->flat()->AllocatedSize();
+    shared_leaf.Append(std::move(flat));
+  }
+  const CordRep* shared_leaf_rep = absl::CordTestPeer::Tree(shared_leaf);
+  ASSERT_NE(shared_leaf_rep, nullptr);
+  ASSERT_TRUE(shared_leaf_rep->IsBtree());
+  ASSERT_EQ(shared_leaf_rep->btree()->height(), 0);
+
+  absl::Cord other_leaf;
+  other_leaf.Append(shared_ext.Subcord(1, kChunkSize - 2));
+  other_leaf.Append(shared_flat);
+  for (size_t i = 2; i < kCap; ++i) {
+    absl::Cord flat = MakeCord(kChunkSize, static_cast<char>('A' + (i % 26)));
+    const CordRep* flat_rep = absl::CordTestPeer::Tree(flat);
+    ASSERT_NE(flat_rep, nullptr) << "at index " << i;
+    ASSERT_TRUE(flat_rep->IsFlat()) << "at index " << i;
+    unique_flats_size += flat_rep->flat()->AllocatedSize();
+    other_leaf.Append(std::move(flat));
+  }
+  const CordRep* other_leaf_rep = absl::CordTestPeer::Tree(other_leaf);
+  ASSERT_NE(other_leaf_rep, nullptr);
+  ASSERT_TRUE(other_leaf_rep->IsBtree());
+  ASSERT_EQ(other_leaf_rep->btree()->height(), 0);
+  ASSERT_TRUE(other_leaf_rep->btree()->Edges()[0]->IsSubstring());
+
+  const size_t crc_size = UseCrc() ? sizeof(CordRepCrc) : 0;
+  const size_t expected_usage =
+      sizeof(absl::Cord) + crc_size + 3 * sizeof(CordRepBtree) +
+      sizeof(CordRepSubstring) + ext_size + shared_flat_size +
+      unique_flats_size;
+
+  // Order 1: shared data edges are counted in `other_leaf` before visiting the
+  // duplicated `shared_leaf` subtree.
+  absl::Cord other_before_shared(other_leaf);
+  other_before_shared.Append(shared_leaf);
+  other_before_shared.Append(shared_leaf);
+  const CordRep* root1 = absl::CordTestPeer::Tree(other_before_shared);
+  ASSERT_NE(root1, nullptr);
+  ASSERT_TRUE(root1->IsBtree());
+  ASSERT_EQ(root1->btree()->height(), 1);
+  ASSERT_THAT(root1->btree()->Edges(),
+              ElementsAre(other_leaf_rep, shared_leaf_rep, shared_leaf_rep));
+  MaybeHarden(other_before_shared);
+  EXPECT_EQ(other_before_shared.EstimatedMemoryUsage(kTotalMorePrecise),
+            expected_usage);
+
+  // Order 2: duplicated `shared_leaf` is visited and pruned before reaching
+  // `other_leaf` (which shares `shared_ext` via substring and `shared_flat`).
+  absl::Cord shared_before_other(shared_leaf);
+  shared_before_other.Append(shared_leaf);
+  shared_before_other.Append(other_leaf);
+  const CordRep* root2 = absl::CordTestPeer::Tree(shared_before_other);
+  ASSERT_NE(root2, nullptr);
+  ASSERT_TRUE(root2->IsBtree());
+  ASSERT_EQ(root2->btree()->height(), 1);
+  ASSERT_THAT(root2->btree()->Edges(),
+              ElementsAre(shared_leaf_rep, shared_leaf_rep, other_leaf_rep));
+  MaybeHarden(shared_before_other);
+  EXPECT_EQ(shared_before_other.EstimatedMemoryUsage(kTotalMorePrecise),
+            expected_usage);
+}
+
+TEST_P(CordTest, CordMemoryUsageTotalMorePreciseModeSharedBtreeDag) {
+  constexpr size_t kCap = CordRepBtree::kMaxCapacity;
+  constexpr size_t kChunkSize = 600;
+
+  absl::Cord level;
+  size_t flats_size = 0;
+  for (size_t i = 0; i < kCap; ++i) {
+    absl::Cord flat = MakeCord(kChunkSize, static_cast<char>('a' + (i % 26)));
+    const CordRep* flat_rep = absl::CordTestPeer::Tree(flat);
+    ASSERT_NE(flat_rep, nullptr) << "at index " << i;
+    ASSERT_TRUE(flat_rep->IsFlat()) << "at index " << i;
+    flats_size += flat_rep->flat()->AllocatedSize();
+    level.Append(std::move(flat));
+  }
+
+  // Build a DAG where each level references the previous level `kCap` times.
+  // Without pruning already-visited nodes, kTotalMorePrecise traverses
+  // kCap^(height + 1) edges instead of O(height) distinct nodes.
+  int height = 0;
+  while (height < CordRepBtree::kMaxHeight &&
+         level.size() <= std::numeric_limits<size_t>::max() / kCap) {
+    absl::Cord next;
+    for (size_t i = 0; i < kCap; ++i) {
+      next.Append(level);
+    }
+    level = std::move(next);
+    ++height;
+  }
+  ASSERT_GT(height, 1);
+  const CordRep* node = absl::CordTestPeer::Tree(level);
+  ASSERT_NE(node, nullptr);
+  ASSERT_TRUE(node->IsBtree());
+  ASSERT_EQ(node->btree()->height(), height);
+  for (int h = height; h > 0; --h) {
+    const auto edges = node->btree()->Edges();
+    ASSERT_EQ(edges.size(), kCap) << "at height " << h;
+    ASSERT_THAT(edges, Each(edges.front())) << "at height " << h;
+    node = edges.front();
+    ASSERT_NE(node, nullptr) << "at height " << h;
+    ASSERT_TRUE(node->IsBtree()) << "at height " << h;
+    ASSERT_EQ(node->btree()->height(), h - 1) << "at height " << h;
+  }
+  MaybeHarden(level);
+
+  const size_t crc_size = UseCrc() ? sizeof(CordRepCrc) : 0;
+  const size_t num_btree_nodes = static_cast<size_t>(height) + 1;
+  EXPECT_EQ(level.EstimatedMemoryUsage(kTotalMorePrecise),
+            sizeof(absl::Cord) + crc_size +
+                num_btree_nodes * sizeof(CordRepBtree) + flats_size);
 }
 }  // namespace
 

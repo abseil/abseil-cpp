@@ -56,7 +56,11 @@ struct RawUsage {
   size_t total = 0;
 
   // Add 'size' to total, ignoring the CordRepRef argument.
-  void Add(size_t size, CordRepRef<mode>) { total += size; }
+  // Returns true if the caller should continue traversing children.
+  bool Add(size_t size, CordRepRef<mode>) {
+    total += size;
+    return true;
+  }
 };
 
 // Overloaded representation of RawUsage that tracks the set of objects
@@ -68,10 +72,14 @@ struct RawUsage<Mode::kTotalMorePrecise> {
   // TODO(b/289250880): Replace this with a flat_hash_set.
   std::unordered_set<const CordRep* absl_nonnull> counted;
 
-  void Add(size_t size, CordRepRef<Mode::kTotalMorePrecise> repref) {
+  // Adds `size` if `repref.rep` has not been counted yet. Returns true if the
+  // node was newly counted and the caller should traverse its children.
+  bool Add(size_t size, CordRepRef<Mode::kTotalMorePrecise> repref) {
     if (counted.insert(repref.rep).second) {
       total += size;
+      return true;
     }
+    return false;
   }
 };
 
@@ -108,8 +116,10 @@ struct RawUsage<Mode::kFairShare> {
   double total = 0;
 
   // Adds `size` multiplied by `rep.fraction` to the total size.
-  void Add(size_t size, CordRepRef<Mode::kFairShare> rep) {
+  // Returns true so the caller always traverses all paths.
+  bool Add(size_t size, CordRepRef<Mode::kFairShare> rep) {
     total += static_cast<double>(size) * rep.fraction;
+    return true;
   }
 };
 
@@ -121,7 +131,7 @@ void AnalyzeDataEdge(CordRepRef<mode> rep, RawUsage<mode>& raw_usage) {
 
   // Consume all substrings
   if (rep.rep->tag == SUBSTRING) {
-    raw_usage.Add(sizeof(CordRepSubstring), rep);
+    if (!raw_usage.Add(sizeof(CordRepSubstring), rep)) return;
     rep = rep.Child(rep.rep->substring()->child);
   }
 
@@ -136,7 +146,7 @@ void AnalyzeDataEdge(CordRepRef<mode> rep, RawUsage<mode>& raw_usage) {
 // Computes the memory size of the provided Btree tree.
 template <Mode mode>
 void AnalyzeBtree(CordRepRef<mode> rep, RawUsage<mode>& raw_usage) {
-  raw_usage.Add(sizeof(CordRepBtree), rep);
+  if (!raw_usage.Add(sizeof(CordRepBtree), rep)) return;
   const CordRepBtree* tree = rep.rep->btree();
   if (tree->height() > 0) {
     for (CordRep* edge : tree->Edges()) {
