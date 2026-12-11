@@ -16,6 +16,7 @@
 
 #include "absl/strings/internal/utf8.h"
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -36,6 +37,8 @@ size_t EncodeUTF8Char(char* buffer, char32_t utf8_char) {
     buffer[0] = static_cast<char>(0xC0 | utf8_char);
     return 2;
   } else if (utf8_char <= 0xFFFF) {
+    // A surrogate code point cannot be represented in well-formed UTF-8.
+    assert(utf8_char < 0xD800 || 0xDFFF < utf8_char);
     buffer[2] = static_cast<char>(0x80 | (utf8_char & 0x3F));
     utf8_char >>= 6;
     buffer[1] = static_cast<char>(0x80 | (utf8_char & 0x3F));
