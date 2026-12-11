@@ -60,16 +60,6 @@
 #include "absl/types/variant.h"
 #include "absl/utility/utility.h"
 
-#if defined(_MSC_VER) && !defined(__NVCC__)
-// absl::StatusOr<T> has several empty base classes. By default the Microsoft
-// C++ ABI allocates storage for some of them, which makes
-// sizeof(absl::StatusOr<T>) larger than under every other ABI. This declspec
-// makes the empty base classes take up no storage
-#define ABSL_INTERNAL_STATUSOR_DECLSPEC __declspec(empty_bases)
-#else
-#define ABSL_INTERNAL_STATUSOR_DECLSPEC
-#endif
-
 namespace absl {
 ABSL_NAMESPACE_BEGIN
 #ifndef SWIG
@@ -207,7 +197,7 @@ class ABSL_MUST_USE_RESULT StatusOr;
 //    return Foo(arg);
 //  }
 template <typename T>
-class ABSL_INTERNAL_STATUSOR_DECLSPEC StatusOr
+class ABSL_ATTRIBUTE_EMPTY_BASES StatusOr
     : private internal_statusor::OperatorBase<T>,
       private internal_statusor::StatusOrData<T>,
       private internal_statusor::CopyCtorBase<T>,
@@ -818,7 +808,5 @@ void StatusOr<T>::IgnoreError() const {
 
 ABSL_NAMESPACE_END
 }  // namespace absl
-
-#undef ABSL_INTERNAL_STATUSOR_DECLSPEC
 
 #endif  // ABSL_STATUS_STATUSOR_H_
