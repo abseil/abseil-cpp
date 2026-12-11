@@ -203,6 +203,41 @@
 #define ABSL_INTERNAL_MUSTTAIL
 #endif
 
+// ABSL_INTERNAL_VISIBILITY(mode)
+//
+// Applies ELF/Mach-O symbol visibility (default, hidden, or protected) when
+// supported by the compiler and target object format.
+//
+// Because this macro expands to a C++11 standard-style attribute, place it
+// before GNU-style attribute macros and decl-specifiers (such as constinit,
+// ABSL_CONST_INIT, or static).
+//
+// Note: protected visibility is only supported on ELF targets and expands to
+// nothing on Mach-O (Apple) and Windows platforms.
+//
+// This macro is strictly for internal Abseil use and must not be exposed as a
+// public Abseil API.
+#if defined(ABSL_INTERNAL_VISIBILITY) ||            \
+    defined(ABSL_INTERNAL_VISIBILITY_default) ||    \
+    defined(ABSL_INTERNAL_VISIBILITY_hidden) ||     \
+    defined(ABSL_INTERNAL_VISIBILITY_protected)
+#error "ABSL_INTERNAL_VISIBILITY macros cannot be directly set."
+#endif
+#if ABSL_HAVE_CPP_ATTRIBUTE(gnu::visibility) && !defined(_WIN32)
+#define ABSL_INTERNAL_VISIBILITY_default [[gnu::visibility("default")]]
+#define ABSL_INTERNAL_VISIBILITY_hidden [[gnu::visibility("hidden")]]
+#if defined(__ELF__)
+#define ABSL_INTERNAL_VISIBILITY_protected [[gnu::visibility("protected")]]
+#else
+#define ABSL_INTERNAL_VISIBILITY_protected
+#endif
+#else
+#define ABSL_INTERNAL_VISIBILITY_default
+#define ABSL_INTERNAL_VISIBILITY_hidden
+#define ABSL_INTERNAL_VISIBILITY_protected
+#endif
+#define ABSL_INTERNAL_VISIBILITY(mode) ABSL_INTERNAL_VISIBILITY_##mode
+
 // ABSL_INTERNAL_PRESERVE_MOST
 //
 // Tells the compiler to use the `preserve_most` calling convention for a
@@ -229,9 +264,19 @@
 //   without changing C++ name mangling. Linking callers and callees built
 //   with mismatched conventions (for example, Clang >= 17 against GCC or
 //   Clang <= 16) links silently and corrupts registers at runtime. Because of
-//   this cross-TU ABI hazard (and lazy PLT R10 clobbers on older linkers),
-//   this macro is gated on `__GOOGLE_GRTE_VERSION__`, where all linked TUs
-//   use a single homogeneous Clang toolchain and GRTE runtime.
+//   this cross-TU ABI hazard, this macro is gated on `__GOOGLE_GRTE_VERSION__`,
+//   where all linked TUs use a single homogeneous Clang toolchain.
+// * Dynamic linking: On ELF targets, also apply
+//   `ABSL_INTERNAL_VISIBILITY(protected)` on external-linkage out-of-line
+//   function definitions (while keeping header declarations at default
+//   visibility). Protected visibility binds intra-DSO calls directly without a
+//   PLT stub, even when a GRTE-built shared library is loaded with lazy
+//   binding by a non-GRTE host process whose dynamic linker clobbers R10 on
+//   x86-64. Keeping protected visibility off header declarations allows
+//   dynamic-linking builds where callers and callees reside in separate shared
+//   libraries (ELF linkers reject undefined protected symbols). Cross-DSO
+//   calls into another shared library still require eager binding or a GRTE
+//   dynamic linker.
 // * This macro is strictly for internal Abseil use and must not be exposed as a
 //   public Abseil API.
 //
