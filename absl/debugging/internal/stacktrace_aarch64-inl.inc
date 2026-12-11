@@ -72,13 +72,21 @@ static const unsigned char* GetKernelRtSigreturnAddress() {
 
 // Compute the size of a stack frame in [low..high).  We assume that
 // low < high.  Return size of kUnknownFrameSize.
+//
+// The distance is computed from the addresses rather than by subtracting the
+// pointers.  low and high come from a frame pointer chain that may be corrupt,
+// so they need not point into the same object, and a distance above
+// PTRDIFF_MAX is not representable as a ptrdiff_t.  Either makes the pointer
+// subtraction undefined, and the compiler is then free to assume the result is
+// non-negative and compare it as a signed value, which lets a bogus frame size
+// pass the frame size check in NextStackFrame().
 template<typename T>
 static size_t ComputeStackFrameSize(const T* low,
                                            const T* high) {
-  const char* low_char_ptr = reinterpret_cast<const char *>(low);
-  const char* high_char_ptr = reinterpret_cast<const char *>(high);
-  return low < high ? static_cast<size_t>(high_char_ptr - low_char_ptr)
-                    : kUnknownFrameSize;
+  const uintptr_t low_addr = reinterpret_cast<uintptr_t>(low);
+  const uintptr_t high_addr = reinterpret_cast<uintptr_t>(high);
+  return low_addr < high_addr ? static_cast<size_t>(high_addr - low_addr)
+                              : kUnknownFrameSize;
 }
 
 // Saves stack info that is expensive to calculate to avoid recalculating per frame.
