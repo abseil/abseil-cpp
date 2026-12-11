@@ -52,6 +52,7 @@
 #include "absl/strings/cord_test_helpers.h"
 #include "absl/strings/cordz_test_helpers.h"
 #include "absl/strings/internal/cord_internal.h"
+#include "absl/strings/internal/cord_rep_btree.h"
 #include "absl/strings/internal/cord_rep_crc.h"
 #include "absl/strings/internal/cord_rep_flat.h"
 #include "absl/strings/internal/cordz_statistics.h"
@@ -1893,6 +1894,77 @@ TEST_P(CordAppendBufferTest, GetAppendBufferOnSharedCord) {
   buffer = GetAppendBuffer(cord, 6);
   EXPECT_EQ(buffer.length(), 0);
   EXPECT_EQ(cord, "Abcdef");
+}
+
+TEST_P(CordAppendBufferTest, GetAppendBufferWithSharedLeftSubtree) {
+  constexpr size_t kCap = CordRepBtree::kMaxCapacity;
+  static constexpr size_t kChunkLen = 10;
+  static constexpr size_t kCapacity = 500;
+  auto make_buffer = [](char ch) {
+    absl::CordBuffer buffer =
+        absl::CordBuffer::CreateWithDefaultLimit(kCapacity);
+    buffer.SetLength(kChunkLen);
+    memset(buffer.data(), ch, kChunkLen);
+    return buffer;
+  };
+
+  for (size_t num_chunks : {kCap, kCap * kCap}) {
+    SCOPED_TRACE(num_chunks);
+
+    // Build a height-1 (kCap) or height-2 (kCap * kCap) btree whose left and
+    // right subtrees each collapse to a single-edge chain, with the rightmost
+    // flat having spare capacity.
+    absl::Cord cord;
+    for (size_t i = 0; i < num_chunks; ++i) {
+      cord.Append(make_buffer(i == 0 ? 'a' : 'b'));
+    }
+    cord.Prepend(make_buffer('0'));
+    cord.RemoveSuffix((num_chunks - 1) * kChunkLen);
+
+    // Share the left child with `other` while keeping `cord`'s root and right
+    // subtree privately owned.
+    absl::Cord other = cord;
+    absl::Cord full_subtree;
+    for (size_t i = 0; i < num_chunks; ++i) {
+      full_subtree.Append(make_buffer('x'));
+    }
+    other.Prepend(full_subtree);
+    other.RemoveSuffix(kChunkLen);
+
+    CordRep* root = absl::CordTestPeer::Tree(cord);
+    ASSERT_NE(root, nullptr);
+    ASSERT_TRUE(root->IsBtree());
+    ASSERT_EQ(root->btree()->height(), num_chunks == kCap ? 1 : 2);
+    ASSERT_TRUE(root->refcount.IsOne());
+    ASSERT_EQ(root->btree()->size(), 2u);
+    CordRep* front = root->btree()->Edge(CordRepBtree::kFront);
+    ASSERT_TRUE(front->IsBtree());
+    ASSERT_FALSE(front->refcount.IsOne());
+    ASSERT_EQ(front->btree()->size(), 1u);
+    ASSERT_TRUE(root->btree()->Edge(CordRepBtree::kBack)->refcount.IsOne());
+
+    const std::string zero(kChunkLen, '0');
+    const std::string other_expected =
+        std::string(num_chunks * kChunkLen, 'x') + zero;
+
+    absl::CordBuffer buffer = GetAppendBuffer(cord, 100);
+    ASSERT_GE(buffer.capacity(), kCapacity);
+    ASSERT_EQ(buffer.length(), kChunkLen);
+    EXPECT_EQ(absl::string_view(buffer.data(), buffer.length()),
+              std::string(kChunkLen, 'a'));
+    EXPECT_EQ(cord.TryFlat(), zero);
+    EXPECT_EQ(other, other_expected);
+
+    // The remaining flat in `cord` is still shared with `other`, so a second
+    // GetAppendBuffer must not extract it and further appends must not affect
+    // `other`.
+    EXPECT_EQ(GetAppendBuffer(cord, 100).length(), 0u);
+    memcpy(buffer.data() + buffer.length(), "1234", 4);
+    buffer.SetLength(buffer.length() + 4);
+    cord.Append(std::move(buffer));
+    EXPECT_EQ(cord, zero + std::string(kChunkLen, 'a') + "1234");
+    EXPECT_EQ(other, other_expected);
+  }
 }
 
 TEST_P(CordTest, TryFlatEmpty) {
