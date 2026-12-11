@@ -3944,6 +3944,35 @@ TEST_P(CordTest, StreamingOutput) {
 }
 
 TEST_P(CordTest, ForEachChunk) {
+  {
+    absl::Cord c;
+    MaybeHarden(c);
+    std::vector<std::string> iterated_chunks;
+    absl::CordTestPeer::ForEachChunk(c,
+                                     [&iterated_chunks](absl::string_view sv) {
+                                       iterated_chunks.emplace_back(sv);
+                                     });
+    if (UseCrc()) {
+      EXPECT_EQ(iterated_chunks, std::vector<std::string>{});
+    } else {
+      EXPECT_FALSE(absl::CordTestPeer::IsTree(c));
+      EXPECT_EQ(iterated_chunks, std::vector<std::string>{""});
+    }
+  }
+  for (absl::string_view s : {"a", "small buff cord"}) {
+    SCOPED_TRACE(s);
+    absl::Cord c(s);
+    MaybeHarden(c);
+    if (!UseCrc()) {
+      EXPECT_FALSE(absl::CordTestPeer::IsTree(c));
+    }
+    std::vector<std::string> iterated_chunks;
+    absl::CordTestPeer::ForEachChunk(c,
+                                     [&iterated_chunks](absl::string_view sv) {
+                                       iterated_chunks.emplace_back(sv);
+                                     });
+    EXPECT_EQ(iterated_chunks, std::vector<std::string>{std::string(s)});
+  }
   for (int num_elements : {1, 10, 200}) {
     SCOPED_TRACE(num_elements);
     std::vector<std::string> cord_chunks;

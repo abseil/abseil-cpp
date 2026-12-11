@@ -34,6 +34,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
 #include "absl/base/config.h"
 #include "absl/base/internal/endian.h"
@@ -89,34 +90,26 @@ static inline CordRep* absl_nullable VerifyTree(CordRep* absl_nullable node) {
   return node;
 }
 
-static CordRepFlat* absl_nonnull CreateFlat(const char* absl_nonnull data,
-                                            size_t length, size_t alloc_hint) {
-  CordRepFlat* flat = CordRepFlat::New(length + alloc_hint);
-  flat->length = length;
-  memcpy(flat->Data(), data, length);
+static CordRepFlat* absl_nonnull CreateFlat(absl::string_view data,
+                                            size_t alloc_hint) {
+  CordRepFlat* flat = CordRepFlat::New(data.size() + alloc_hint);
+  flat->length = data.size();
+  absl::c_copy(data, absl::Span<char>(flat->Data(), flat->Capacity()));
   return flat;
 }
 
 // Creates a new flat or Btree out of the specified array.
 // The returned node has a refcount of 1.
-static CordRep* absl_nonnull NewBtree(const char* absl_nonnull data,
-                                      size_t length, size_t alloc_hint) {
-  if (length <= kMaxFlatLength) {
-    return CreateFlat(data, length, alloc_hint);
+static CordRep* absl_nonnull NewBtree(absl::string_view data,
+                                      size_t alloc_hint) {
+  assert(!data.empty());
+  if (data.size() <= kMaxFlatLength) {
+    return CreateFlat(data, alloc_hint);
   }
-  CordRepFlat* flat = CreateFlat(data, kMaxFlatLength, 0);
-  data += kMaxFlatLength;
-  length -= kMaxFlatLength;
+  CordRepFlat* flat = CreateFlat(data.substr(0, kMaxFlatLength), 0);
+  data.remove_prefix(kMaxFlatLength);
   auto* root = CordRepBtree::Create(flat);
-  return CordRepBtree::Append(root, {data, length}, alloc_hint);
-}
-
-// Create a new tree out of the specified array.
-// The returned node has a refcount of 1.
-static CordRep* absl_nullable NewTree(const char* absl_nullable data,
-                                      size_t length, size_t alloc_hint) {
-  if (length == 0) return nullptr;
-  return NewBtree(data, length, alloc_hint);
+  return CordRepBtree::Append(root, data, alloc_hint);
 }
 
 namespace cord_internal {
@@ -149,7 +142,7 @@ static CordRep* absl_nonnull CordRepFromString(std::string&& src) {
       // String is wasteful: copy data to avoid pinning too much unused memory.
       src.size() < src.capacity() / 2
   ) {
-    return NewTree(src.data(), src.size(), 0);
+    return NewBtree(src, 0);
   }
 
   struct StringReleaser {
@@ -239,42 +232,33 @@ void Cord::InlineRep::PrependTree(CordRep* absl_nonnull tree,
 
 // Searches for a non-full flat node at the rightmost leaf of the tree. If a
 // suitable leaf is found, the function will update the length field for all
-// nodes to account for the size increase. The append region address will be
-// written to region and the actual size increase will be written to size.
-static inline bool PrepareAppendRegion(CordRep* absl_nonnull root,
-                                       char* absl_nullable* absl_nonnull region,
-                                       size_t* absl_nonnull size,
-                                       size_t max_length) {
+// nodes to account for the size increase and return the append region span;
+// otherwise it returns an empty span.
+static inline absl::Span<char> PrepareAppendRegion(CordRep* absl_nonnull root,
+                                                   size_t max_length) {
   if (root->IsBtree() && root->refcount.IsOne()) {
     Span<char> span = root->btree()->GetAppendBuffer(max_length);
     if (!span.empty()) {
-      *region = span.data();
-      *size = span.size();
-      return true;
+      return span;
     }
   }
 
   CordRep* dst = root;
   if (!dst->IsFlat() || !dst->refcount.IsOne()) {
-    *region = nullptr;
-    *size = 0;
-    return false;
+    return {};
   }
 
   const size_t in_use = dst->length;
   const size_t capacity = dst->flat()->Capacity();
   if (in_use == capacity) {
-    *region = nullptr;
-    *size = 0;
-    return false;
+    return {};
   }
 
   const size_t size_increase = std::min(capacity - in_use, max_length);
   dst->length += size_increase;
 
-  *region = dst->flat()->Data() + in_use;
-  *size = size_increase;
-  return true;
+  return absl::Span<char>(dst->flat()->Data(), capacity)
+      .subspan(in_use, size_increase);
 }
 
 void Cord::InlineRep::AssignSlow(const Cord::InlineRep& src) {
@@ -320,7 +304,7 @@ Cord::Cord(absl::string_view src, MethodIdentifier method) {
   if (n <= InlineRep::kMaxInline) {
     contents_.set_data(src.data(), n);
   } else {
-    CordRep* rep = NewTree(src.data(), n, 0);
+    CordRep* rep = NewBtree(src, 0);
     contents_.EmplaceTree(rep, method);
   }
 }
@@ -393,10 +377,10 @@ Cord& Cord::operator=(absl::string_view src) {
       VerifyTree(tree);
       return *this;
     }
-    contents_.SetTree(NewTree(data, length, 0), scope);
+    contents_.SetTree(NewBtree(src, 0), scope);
     CordRep::Unref(tree);
   } else {
-    contents_.EmplaceTree(NewTree(data, length, 0), method);
+    contents_.EmplaceTree(NewBtree(src, 0), method);
   }
   return *this;
 }
@@ -414,9 +398,10 @@ void Cord::InlineRep::AppendArray(absl::string_view src,
   CordzUpdateScope scope(root ? cordz_info() : nullptr, method);
   if (root != nullptr) {
     rep = cord_internal::RemoveCrcNode(rep);
-    char* region;
-    if (PrepareAppendRegion(rep, &region, &appended, src.size())) {
-      memcpy(region, src.data(), appended);
+    if (absl::Span<char> region = PrepareAppendRegion(rep, src.size());
+        !region.empty()) {
+      appended = region.size();
+      absl::c_copy(src.substr(0, appended), region);
     }
   } else {
     // Try to fit in the inline buffer if possible.
@@ -424,7 +409,7 @@ void Cord::InlineRep::AppendArray(absl::string_view src,
     if (src.size() <= kMaxInline - inline_length) {
       // Append new data to embedded array
       set_inline_size(inline_length + src.size());
-      memcpy(data_.as_chars() + inline_length, src.data(), src.size());
+      absl::c_copy(src, as_chars_span().subspan(inline_length));
       return;
     }
 
@@ -433,8 +418,9 @@ void Cord::InlineRep::AppendArray(absl::string_view src,
     // size.
     rep = CordRepFlat::New(inline_length + src.size());
     appended = std::min(src.size(), rep->flat()->Capacity() - inline_length);
-    memcpy(rep->flat()->Data(), data_.as_chars(), inline_length);
-    memcpy(rep->flat()->Data() + inline_length, src.data(), appended);
+    absl::Span<char> flat_data(rep->flat()->Data(), rep->flat()->Capacity());
+    absl::c_copy(as_string_view(), flat_data);
+    absl::c_copy(src.substr(0, appended), flat_data.subspan(inline_length));
     rep->length = inline_length + appended;
   }
 
@@ -492,7 +478,7 @@ inline void Cord::AppendImpl(C&& src) {
     CordRep* src_tree = src.contents_.tree();
     if (src_tree == nullptr) {
       // src has embedded data.
-      contents_.AppendArray({src.contents_.data(), src_size}, method);
+      contents_.AppendArray(src.contents_.as_string_view(), method);
       return;
     }
     if (src_tree->IsFlat()) {
@@ -596,8 +582,21 @@ void Cord::Prepend(const Cord& src) {
   }
 
   // `src` cord is inlined.
-  absl::string_view src_contents(src.contents_.data(), src.contents_.size());
+  absl::string_view src_contents = src.contents_.as_string_view();
   return Prepend(src_contents);
+}
+
+static InlineData PrependInline(const InlineData& current,
+                                absl::string_view src) {
+  assert(!current.is_tree());
+  const size_t cur_size = current.inline_size();
+  assert(cur_size + src.size() <= cord_internal::kMaxInline);
+  InlineData data{};
+  data.set_inline_size(cur_size + src.size());
+  absl::Span<char> dst(data.as_chars(), cord_internal::kMaxInline);
+  absl::c_copy(src, dst);
+  absl::c_copy(current.as_string_view(), dst.subspan(src.size()));
+  return data;
 }
 
 void Cord::PrependArray(absl::string_view src, MethodIdentifier method) {
@@ -608,15 +607,11 @@ void Cord::PrependArray(absl::string_view src, MethodIdentifier method) {
     size_t cur_size = contents_.inline_size();
     if (cur_size + src.size() <= InlineRep::kMaxInline) {
       // Use embedded storage.
-      InlineData data{};
-      data.set_inline_size(cur_size + src.size());
-      memcpy(data.as_chars(), src.data(), src.size());
-      memcpy(data.as_chars() + src.size(), contents_.data(), cur_size);
-      contents_.data_ = data;
+      contents_.data_ = PrependInline(contents_.data_, src);
       return;
     }
   }
-  CordRep* rep = NewTree(src.data(), src.size(), 0);
+  CordRep* rep = NewBtree(src, 0);
   contents_.PrependTree(rep, method);
 }
 
@@ -626,7 +621,7 @@ void Cord::AppendPrecise(absl::string_view src, MethodIdentifier method) {
   if (contents_.remaining_inline_capacity() >= src.size()) {
     const size_t inline_length = contents_.inline_size();
     contents_.set_inline_size(inline_length + src.size());
-    memcpy(contents_.data_.as_chars() + inline_length, src.data(), src.size());
+    absl::c_copy(src, contents_.as_chars_span().subspan(inline_length));
   } else {
     contents_.AppendTree(CordRepFlat::Create(src), method);
   }
@@ -636,12 +631,7 @@ void Cord::PrependPrecise(absl::string_view src, MethodIdentifier method) {
   assert(!src.empty());
   assert(src.size() <= cord_internal::kMaxFlatLength);
   if (contents_.remaining_inline_capacity() >= src.size()) {
-    const size_t cur_size = contents_.inline_size();
-    InlineData data{};
-    data.set_inline_size(cur_size + src.size());
-    memcpy(data.as_chars(), src.data(), src.size());
-    memcpy(data.as_chars() + src.size(), contents_.data(), cur_size);
-    contents_.data_ = data;
+    contents_.data_ = PrependInline(contents_.data_, src);
   } else {
     contents_.PrependTree(CordRepFlat::Create(src), method);
   }
@@ -729,23 +719,22 @@ Cord Cord::Subcord(size_t pos, size_t new_size) const {
 
   CordRep* tree = contents_.tree();
   if (tree == nullptr) {
-    sub_cord.contents_.set_data(contents_.data() + pos, new_size);
+    absl::string_view sub = contents_.as_string_view().substr(pos, new_size);
+    sub_cord.contents_.set_data(sub.data(), sub.size());
     return sub_cord;
   }
 
   if (new_size <= InlineRep::kMaxInline) {
     sub_cord.contents_.set_inline_size(new_size);
-    char* dest = sub_cord.contents_.data_.as_chars();
+    absl::Span<char> dest = sub_cord.contents_.as_chars_span().first(new_size);
     Cord::ChunkIterator it = chunk_begin();
     it.AdvanceBytes(pos);
-    size_t remaining_size = new_size;
-    while (remaining_size > it->size()) {
-      cord_internal::SmallMemmove(dest, it->data(), it->size());
-      remaining_size -= it->size();
-      dest += it->size();
+    while (dest.size() > it->size()) {
+      cord_internal::SmallMemmove(dest.data(), it->data(), it->size());
+      dest.remove_prefix(it->size());
       ++it;
     }
-    cord_internal::SmallMemmove(dest, it->data(), remaining_size);
+    cord_internal::SmallMemmove(dest.data(), it->data(), dest.size());
     return sub_cord;
   }
 
@@ -776,7 +765,8 @@ int CompareChunks(absl::string_view* absl_nonnull lhs,
   assert(*size_to_compare >= compared_size);
   *size_to_compare -= compared_size;
 
-  int memcmp_res = ::memcmp(lhs->data(), rhs->data(), compared_size);
+  int memcmp_res =
+      lhs->substr(0, compared_size).compare(rhs->substr(0, compared_size));
   if (memcmp_res != 0) return memcmp_res;
 
   lhs->remove_prefix(compared_size);
@@ -804,7 +794,7 @@ bool ComputeCompareResult<bool>(int memcmp_res) {
 // initializing the iterator, and returns a string_view referencing the data.
 inline absl::string_view Cord::InlineRep::FindFlatStartPiece() const {
   if (!is_tree()) {
-    return absl::string_view(data_.as_chars(), data_.inline_size());
+    return as_string_view();
   }
 
   CordRep* node = cord_internal::SkipCrcNode(tree());
@@ -836,12 +826,14 @@ inline absl::string_view Cord::InlineRep::FindFlatStartPiece() const {
   }
 
   if (node->IsFlat()) {
-    return absl::string_view(node->flat()->Data() + offset, length);
+    return absl::string_view(node->flat()->Data(), node->length)
+        .substr(offset, length);
   }
 
   assert(node->IsExternal() && "Expect FLAT or EXTERNAL node here");
 
-  return absl::string_view(node->external()->base + offset, length);
+  return absl::string_view(node->external()->base, node->length)
+      .substr(offset, length);
 }
 
 void Cord::SetCrcCordState(crc_internal::CrcCordState state) {
@@ -969,9 +961,8 @@ ResultType GenericCompare(const Cord& lhs, const RHS& rhs,
 
   size_t compared_size = std::min(lhs_chunk.size(), rhs_chunk.size());
   assert(size_to_compare >= compared_size);
-  int memcmp_res = compared_size > 0 ? ::memcmp(lhs_chunk.data(),
-                                                rhs_chunk.data(), compared_size)
-                                     : 0;
+  int memcmp_res = lhs_chunk.substr(0, compared_size)
+                       .compare(rhs_chunk.substr(0, compared_size));
   if (compared_size == size_to_compare || memcmp_res != 0) {
     return ComputeCompareResult<ResultType>(memcmp_res);
   }
@@ -1079,7 +1070,7 @@ ABSL_ATTRIBUTE_NOINLINE bool BtreeEndsWith(CordRepBtree* absl_nonnull lhs,
 // Returns an empty string_view if the Cord is empty.
 inline absl::string_view Cord::InlineRep::FindFlatEndPiece() const {
   if (!is_tree()) {
-    return absl::string_view(data_.as_chars(), data_.inline_size());
+    return as_string_view();
   }
 
   CordRep* node = cord_internal::SkipCrcNode(tree());
@@ -1179,12 +1170,11 @@ void Cord::CopyToArraySlowPath(char* absl_nonnull dst) const {
   assert(contents_.is_tree());
   absl::string_view fragment;
   if (GetFlatAux(contents_.tree(), &fragment) && !fragment.empty()) {
-    memcpy(dst, fragment.data(), fragment.size());
+    absl::c_copy(fragment, dst);
     return;
   }
   for (absl::string_view chunk : Chunks()) {
-    memcpy(dst, chunk.data(), chunk.size());
-    dst += chunk.size();
+    dst = absl::c_copy(chunk, dst);
   }
 }
 
@@ -1200,7 +1190,7 @@ size_t CopyCordToSpan(const Cord& src, absl::Span<char> dst) {
     if (n == 0) {
       break;
     }
-    memcpy(dst.data(), chunk.data(), n);
+    absl::c_copy(chunk.substr(0, n), dst);
     dst.remove_prefix(n);
   }
   return result;
@@ -1214,14 +1204,15 @@ Cord Cord::ChunkIterator::AdvanceAndReadBytes(size_t n) {
 
   if (n <= InlineRep::kMaxInline) {
     // Range to read fits in inline data. Flatten it.
-    char* data = subcord.contents_.set_data(n);
+    subcord.contents_.set_data(n);
+    absl::Span<char> data = subcord.contents_.as_chars_span().first(n);
     while (n > current_chunk_.size()) {
-      memcpy(data, current_chunk_.data(), current_chunk_.size());
-      data += current_chunk_.size();
+      absl::c_copy(current_chunk_, data);
+      data.remove_prefix(current_chunk_.size());
       n -= current_chunk_.size();
       ++*this;
     }
-    memcpy(data, current_chunk_.data(), n);
+    absl::c_copy(current_chunk_.substr(0, n), data);
     if (n < current_chunk_.size()) {
       RemoveChunkPrefix(n);
     } else if (n > 0) {
@@ -1280,7 +1271,7 @@ char Cord::operator[](size_t i) const {
   size_t offset = i;
   const CordRep* rep = contents_.tree();
   if (rep == nullptr) {
-    return contents_.data()[i];
+    return contents_.as_string_view()[i];
   }
   rep = cord_internal::SkipCrcNode(rep);
   while (true) {
@@ -1288,12 +1279,12 @@ char Cord::operator[](size_t i) const {
     assert(offset < rep->length);
     if (rep->IsFlat()) {
       // Get the "i"th character directly from the flat array.
-      return rep->flat()->Data()[offset];
+      return absl::string_view(rep->flat()->Data(), rep->length)[offset];
     } else if (rep->IsBtree()) {
       return rep->btree()->GetCharacter(offset);
     } else if (rep->IsExternal()) {
       // Get the "i"th character from the external array.
-      return rep->external()->base[offset];
+      return absl::string_view(rep->external()->base, rep->length)[offset];
     } else {
       // This must be a substring a node, so bypass it to get to the child.
       assert(rep->IsSubstring());
@@ -1924,12 +1915,12 @@ absl::string_view Cord::FlattenSlowPath() {
   } else if (rep->IsSubstring()) {
     CordRep* child = rep->substring()->child;
     if (child->IsFlat()) {
-      *fragment = absl::string_view(
-          child->flat()->Data() + rep->substring()->start, rep->length);
+      *fragment = absl::string_view(child->flat()->Data(), child->length)
+                      .substr(rep->substring()->start, rep->length);
       return true;
     } else if (child->IsExternal()) {
-      *fragment = absl::string_view(
-          child->external()->base + rep->substring()->start, rep->length);
+      *fragment = absl::string_view(child->external()->base, child->length)
+                      .substr(rep->substring()->start, rep->length);
       return true;
     } else if (child->IsBtree()) {
       return child->btree()->IsFlat(rep->substring()->start, rep->length,
