@@ -228,6 +228,7 @@
 #include "absl/memory/memory.h"
 #include "absl/meta/type_traits.h"
 #include "absl/numeric/bits.h"
+#include "absl/numeric/int128.h"
 #include "absl/strings/string_view.h"
 #include "absl/utility/utility.h"
 
@@ -427,8 +428,17 @@ struct no_seed_empty_tag_t {};
 
 // Returns whether `n` is a valid capacity (i.e., number of slots).
 //
-// A valid capacity is a non-zero integer `2^m - 1`.
-constexpr bool IsValidCapacity(size_t n) { return ((n + 1) & n) == 0 && n > 0; }
+// A valid capacity is a non-zero integer `n` such that `num_positions = n + 1`
+// (the slots plus the sentinel) is either a power of two, or a multiple of 16.
+// For `num_positions >= Group::kWidth`, the control bytes plus sentinel form
+// whole groups on both 8-wide and 16-wide platforms. Non-power-of-two
+// capacities are only used for reserved/rehashed tables above
+// `kNonPowerOfTwoReserveThreshold`.
+constexpr bool IsValidCapacity(size_t n) {
+  const size_t num = n + 1;
+  return num > 1 &&
+         (absl::has_single_bit(num) || (num >= 32 && (num & 15) == 0));
+}
 
 // Whether a table is small enough that we don't need to hash any keys.
 constexpr bool IsSmallCapacity(size_t capacity) {
@@ -517,13 +527,48 @@ constexpr size_t SizeToCapacity(size_t size) {
   return (~size_t{}) >> leading_zeros;
 }
 
+// Reserved/rehashed tables can have a non-power-of-two capacity only if the
+// required capacity exceeds this threshold (matching
+// kMaxCapacityForLoadFactorOne on 16-wide platforms). Non-reserved tables
+// always have `2^k - 1` capacities.
+inline constexpr size_t kNonPowerOfTwoReserveThreshold = 63;
+
+// Rounds `n` up to the smallest valid capacity `>= n`.
+constexpr size_t RoundUpToValidCapacity(size_t n) {
+  ABSL_SWISSTABLE_ASSERT(n > 15);
+  return ((n + 16) & ~size_t{15}) - 1;
+}
+
+// Returns the smallest valid capacity `>= n` if larger than
+// `kNonPowerOfTwoReserveThreshold`, and `NormalizeCapacity(n)` otherwise.
+constexpr size_t NormalizeReservedCapacity(size_t n) {
+  if (n <= kNonPowerOfTwoReserveThreshold) return NormalizeCapacity(n);
+  return RoundUpToValidCapacity(n);
+}
+
+// Given the `size` a table is reserved for, returns the target capacity.
+// Above `kNonPowerOfTwoReserveThreshold`, targets a slightly-below-max load
+// factor (~16/19 ~= 84.2% with 1 slot of headroom, capped at
+// `SizeToCapacity(size)`) to keep probing short and avoid immediate growth on
+// slight reservation overshoot.
+constexpr size_t ReservedSizeToCapacity(size_t size) {
+  const size_t pow2_cap = SizeToCapacity(size);
+  if (pow2_cap <= kNonPowerOfTwoReserveThreshold) return pow2_cap;
+  // 19/16 = 1 + 1/8 + 1/16 > 8/7, so this avoids runtime division while always
+  // satisfying `CapacityToGrowth(cap) >= size`.
+  const size_t target_size = size + 1;
+  const size_t target_cap =
+      target_size + (target_size >> 3) + (target_size >> 4);
+  if (target_cap >= pow2_cap) return pow2_cap;
+  return RoundUpToValidCapacity(target_cap);
+}
+
 // The largest valid `num_positions` (`capacity + 1`). Larger values are debug
 // sentinels of `HashtableCapacity`. `num_positions` occupies the top 38 bits
 // of `HashtableInlineData`.
 inline constexpr uint64_t kMaxNumPositions = uint64_t{1} << 37;
 
-// The number of slots in the backing array. Currently, this is a power of 2
-// minus 1.
+// The number of slots in the backing array.
 class HashtableCapacity {
  public:
   static constexpr HashtableCapacity CreateDestroyed() {
@@ -599,20 +644,19 @@ class HashtableCapacity {
 // Returns next per-table seed.
 uint8_t NextHashTableSeed();
 
-// Per table hash salt. This gets mixed into H1 to randomize iteration order
-// per-table.
-// The seed is needed to ensure non-determinism of iteration order.
+// Per-table hash salt XORed into the top bits of H1 (above H2) to randomize
+// iteration order per table without re-running the hash function on growth.
 class PerTableSeed {
  public:
-  // Returns the seed for the table.
+  // Returns the pre-shifted seed word (occupying the top `kSeedBitCount` bits).
   size_t seed() const { return seed_; }
 
  private:
   friend class HashtableInlineData;
 
-  explicit PerTableSeed(uint64_t seed) : seed_(static_cast<uint8_t>(seed)) {}
+  explicit PerTableSeed(size_t seed) : seed_(seed) {}
 
-  const uint8_t seed_;
+  const size_t seed_;
 };
 
 // Represents blocked elements info: log2_period and tail_blocked.
@@ -753,8 +797,8 @@ inline constexpr size_t kMinCapacityWithSizeHi = 64;
 // single `uint64_t`.
 class HashtableInlineData {
  public:
-  // The seed occupies the lowest 8 bits of `data_`. Keeping the seed within
-  // byte 0 allows `gbswap_64` in `absl::Hash` to simplify to a single shift.
+  // The seed occupies the lowest 8 bits of `data_` and is shifted into the top
+  // 8 bits of `size_t` when returned by `seed()`.
   static constexpr size_t kSeedBitCount = 8;
   static constexpr size_t kGrowthInfoLowerBoundBitCount = 8;
   static constexpr size_t kBlockedElementBitCount = 3;
@@ -844,7 +888,11 @@ class HashtableInlineData {
   // Records that an empty SOO table has tried sampling.
   void set_soo_has_tried_sampling() { data_ |= kSooHasTriedSamplingMask; }
 
-  PerTableSeed seed() const { return PerTableSeed(data_ & kSeedMask); }
+  // Returns the seed shifted into the top `kSeedBitCount` bits of `size_t`.
+  PerTableSeed seed() const {
+    return PerTableSeed(static_cast<size_t>(data_)
+                        << (sizeof(size_t) * 8 - kSeedBitCount));
+  }
 
   void generate_new_seed() { set_seed(NextHashTableSeed()); }
 
@@ -852,7 +900,7 @@ class HashtableInlineData {
   // hashes use the same seed and can e.g. identify stuck bits accurately.
   void set_sampled_seed() { set_seed(kSampledSeed); }
 
-  bool is_sampled_seed() const { return seed().seed() == kSampledSeed; }
+  bool is_sampled_seed() const { return (data_ & kSeedMask) == kSampledSeed; }
 
   // Returns true if the table has infoz.
   bool has_infoz() const {
@@ -953,7 +1001,7 @@ class HashtableInlineData {
   // (1 bit)        : has_infoz
   // (6 bits)       : size_lo (`size_hi` is in the backing array for
   //                  capacity >= kMinCapacityWithSizeHi)
-  // (8 bits)       : seed (in byte 0)
+  // (8 bits)       : seed (in the lowest bits so `seed()` is a single shift)
   static constexpr uint64_t kSeedMask = (uint64_t{1} << kSeedBitCount) - 1;
   static constexpr uint64_t kSizeLoOne = uint64_t{1} << kSizeLoShift;
   static constexpr uint64_t kHasInfozMask = uint64_t{1} << kHasInfozShift;
@@ -1016,13 +1064,23 @@ constexpr size_t kMaxBlockedElementsForLargeTables = 5;
 static_assert(kMaxBlockedElementsForLargeTables <=
               HashtableInlineData::kMaxBlockedElementCount);
 
-// H1 is just the low bits of the hash.
+// H1 determines the initial probe offset via `ProbeCapacity::H1ToOffset` (using
+// the high bits of H1, where the per-table seed is XORed).
 inline size_t H1(size_t hash) { return hash; }
 
-// Extracts the H2 portion of a hash: the 7 most significant bits.
+// Returns the high `sizeof(size_t) * 8` bits of the full product `a * b`.
+inline size_t MultiplyHigh(size_t a, size_t b) {
+  if constexpr (sizeof(size_t) == 8) {
+    return static_cast<size_t>(absl::Uint128High64(absl::uint128{a} * b));
+  } else {
+    return static_cast<size_t>((uint64_t{a} * b) >> 32);
+  }
+}
+
+// Extracts the H2 portion of a hash: the 7 least significant bits.
 //
 // These are used as an occupied control byte.
-inline h2_t H2(size_t hash) { return hash >> (sizeof(size_t) * 8 - 7); }
+inline h2_t H2(size_t hash) { return hash & 0x7f; }
 
 // Returns a bitmask of the hash bits used by H2(). For testing only.
 size_t TestOnlyH2Mask();
@@ -2059,84 +2117,89 @@ struct FindInfo {
   size_t probe_length;
 };
 
+// Returns `pos % num_positions` for `pos < 2 * num_positions`.
+inline size_t WrapOnce(size_t pos, size_t num_positions) {
+  ABSL_SWISSTABLE_ASSERT(pos < 2 * num_positions);
+#if ABSL_HAVE_BUILTIN(__builtin_sub_overflow)
+  size_t wrapped;
+  return __builtin_sub_overflow(pos, num_positions, &wrapped) ? pos : wrapped;
+#else
+  return pos >= num_positions ? pos - num_positions : pos;
+#endif
+}
+
 // Encapsulates capacity-dependent probe indexing operations: initial probe
 // offset, modular wrap, and probe distance.
 class ProbeCapacity {
  public:
-  explicit constexpr ProbeCapacity(size_t capacity) : mask_(capacity) {}
+  explicit constexpr ProbeCapacity(size_t capacity)
+      : num_positions_(capacity + 1) {}
   explicit constexpr ProbeCapacity(HashtableCapacity c)
-      : mask_(c.capacity()) {}
+      : num_positions_(c.num_positions()) {}
 
-  constexpr size_t capacity() const { return mask_; }
+  constexpr size_t num_positions() const { return num_positions_; }
+  constexpr size_t capacity() const { return num_positions_ - 1; }
 
-  // Maps `h1` to an initial probe offset in `[0, capacity()]`.
-  constexpr size_t H1ToOffset(size_t h1) const { return h1 & mask_; }
-
-  // Wraps `pos < 2 * (capacity() + 1)` into `[0, capacity()]`.
-  constexpr size_t Wrap(size_t pos) const {
-    ABSL_SWISSTABLE_ASSERT(pos < 2 * (mask_ + 1));
-    return pos & mask_;
+  // Maps `h1` to the initial probe offset in `[0, num_positions)` via the high
+  // word of `h1 * num_positions`.
+  size_t H1ToOffset(size_t h1) const {
+    return MultiplyHigh(h1, num_positions_);
   }
 
-  // Probe distance from `from` to `pos` around the table.
-  constexpr size_t Distance(size_t from, size_t pos) const {
-    ABSL_SWISSTABLE_ASSERT(from <= mask_ && pos <= mask_);
-    return (pos - from) & mask_;
+  // Wraps `pos < 2 * num_positions` into `[0, num_positions)`.
+  size_t Wrap(size_t pos) const { return WrapOnce(pos, num_positions_); }
+
+  // Returns `(pos - from) % num_positions` for `pos, from < num_positions`.
+  size_t Distance(size_t from, size_t pos) const {
+    ABSL_SWISSTABLE_ASSERT(from < num_positions_ && pos < num_positions_);
+    return pos >= from ? pos - from : pos + num_positions_ - from;
   }
 
  private:
-  size_t mask_;
+  size_t num_positions_;
 };
 
-// The state for a probe sequence.
-//
-// Currently, the sequence is a triangular progression of the form
-//
-//   p(i) := Width * (i^2 + i)/2 + offset (mod capacity + 1)
-//
-// The use of `Width` ensures that each probe step does not overlap groups;
-// the sequence effectively outputs the addresses of *groups* (although not
-// necessarily aligned to any boundary). The `Group` machinery allows us
-// to check an entire group with minimal branching.
-//
-// Wrapping around at `capacity + 1` is important, but not for the obvious
-// reason. As described above, the first few entries of the control byte array
-// are mirrored at the end of the array, which `Group` will find and use
-// for selecting candidates. However, when those candidates' slots are
-// actually inspected, there are no corresponding slots for the cloned bytes,
-// so we need to make sure we've treated those offsets as "wrapping around".
-//
-// It turns out that this probe sequence visits every group exactly once if the
-// number of groups is a power of two, since (i^2+i)/2 is a bijection in
-// Z/(2^m). See https://en.wikipedia.org/wiki/Quadratic_probing
+// The state for a probe sequence:
+//   p(0) := H1ToOffset(h1)
+//   p(i) := (p(i - 1) + step(i)) mod num_positions
+// where step(i) = min(i * Width, num_positions - Width). While
+// i * Width < num_positions, this is standard triangular probing (which visits
+// every group for power-of-two num_positions). Once step reaches
+// num_positions - Width (congruent to -Width mod num_positions), it falls back
+// to reverse linear probing so non-power-of-two num_positions (always a
+// multiple of 16 >= Width) visits every group in at most
+// 2 * num_positions / Width steps.
 template <size_t Width>
 class probe_seq {
  public:
   // Creates a new probe sequence starting at initial probe offset `offset`.
   probe_seq(ProbeCapacity capacity, size_t offset)
       : capacity_(capacity), offset_(offset) {
-    ABSL_SWISSTABLE_ASSERT(offset <= capacity.capacity());
+    ABSL_SWISSTABLE_ASSERT(offset < capacity_.num_positions());
   }
 
   // The offset within the table, i.e., the value `p(i)` above.
   size_t offset() const { return offset_; }
   size_t offset(size_t i) const { return capacity_.Wrap(offset_ + i); }
 
-  void next() {
-    ABSL_SWISSTABLE_ASSERT(next_index_ <= capacity_.capacity() &&
+  ABSL_ATTRIBUTE_ALWAYS_INLINE void next() {
+    ABSL_SWISSTABLE_ASSERT(index_ < 2 * capacity_.num_positions() &&
                            "full table!");
-    offset_ = capacity_.Wrap(offset_ + next_index_);
-    next_index_ += Width;
+    offset_ = capacity_.Wrap(offset_ + step_);
+    const size_t next_step = step_ + Width;
+    // In bad probing cases, step_ reaches `num_positions - Width` and then
+    // stops increasing. At that point, we do reverse linear probing.
+    if (next_step < capacity_.num_positions()) step_ = next_step;
+    index_ += Width;
   }
   // 0-based probe index, a multiple of `Width`.
-  size_t index() const { return next_index_ - Width; }
+  size_t index() const { return index_; }
 
  private:
   ProbeCapacity capacity_;
   size_t offset_;
-  // We keep track of the next index rather than the current index to get better
-  // generated code. See e.g. https://godbolt.org/z/6jvWd135G.
-  size_t next_index_ = Width;
+  size_t step_ = Width;
+  size_t index_ = 0;
 };
 
 // Begins a probing operation on `common.control`, starting at `offset` (see
@@ -2156,29 +2219,48 @@ inline probe_seq<Group::kWidth> probe(const CommonFields& common, size_t hash) {
 constexpr size_t kProbedElementIndexSentinel = ~size_t{};
 
 // Implementation detail of TransferUnprobedElementsToNextCapacity.
-// Tries to find the new index for an element with `hash` for growth to the next
-// capacity.
-// Returns kProbedElementIndexSentinel if element was probed in the table before
-// growth.
-//
-// If element is located in the first probing group in the table before growth,
-// returns one of two positions: `old_index` or `old_index + old_capacity + 1`.
+// Finds the new index of the element at `old_index` during growth that doubles
+// the number of probe positions (`new_offset == 2 * old_offset + b`, where `b`
+// is 0 or 1), tracking occupied slots around the current group in `occupied`
+// (used as a bitset) so unprobed elements do not read newly written control
+// bytes. Returns `kProbedElementIndexSentinel` if full probing is required.
 template <typename = void>
-inline size_t TryFindNewIndexWithoutProbing(size_t hash, size_t old_index,
-                                            size_t old_capacity,
-                                            size_t new_capacity) {
-  size_t h1 = H1(hash);
-  // The first probe group starts with h1 & capacity.
-  // All following groups start at (h1 + Group::kWidth * K) & capacity.
-  // If old_index is in the first probe group, (old_index - h1) & old_capacity
-  // is the index within the floating group (< Group::kWidth).
-  size_t index_diff = (old_index - h1) & old_capacity;
-  if (ABSL_PREDICT_TRUE(index_diff < Group::kWidth)) {
-    size_t new_index = (h1 + index_diff) & new_capacity;
-    ABSL_ASSUME(new_index != kProbedElementIndexSentinel);
-    return new_index;
+inline size_t TryFindNewIndexInWindow(size_t new_offset, size_t old_index,
+                                      size_t group_index,
+                                      const ctrl_t* new_ctrl,
+                                      uint64_t& occupied) {
+  constexpr size_t kGrowthWindowOffset = 2 * Group::kWidth - 2;
+  static_assert(4 * Group::kWidth - 3 < 63,
+                "the window must fit in occupied, without bit 63");
+  const size_t max_new_index = 2 * old_index + 1;
+  if (ABSL_PREDICT_TRUE(max_new_index - new_offset < 2 * Group::kWidth)) {
+    const size_t shift = new_offset + kGrowthWindowOffset - 2 * group_index;
+    ABSL_SWISSTABLE_ASSERT(shift < 64);
+    const uint64_t not_occupied = ~(occupied >> shift);
+    ABSL_ASSUME(not_occupied != 0);
+    const size_t i = static_cast<size_t>(absl::countr_zero(not_occupied));
+    if (ABSL_PREDICT_FALSE(i >= Group::kWidth)) {
+      return kProbedElementIndexSentinel;
+    }
+    occupied |= uint64_t{1} << (shift + i);
+    const size_t result = new_offset + i;
+    ABSL_SWISSTABLE_ASSERT(result <= max_new_index);
+    ABSL_ASSUME(result != kProbedElementIndexSentinel);
+    return result;
   }
-  return kProbedElementIndexSentinel;
+  if (new_offset > max_new_index) {
+    return kProbedElementIndexSentinel;
+  }
+  ABSL_SWISSTABLE_ASSERT(new_offset + Group::kWidth <=
+                         max_new_index - Group::kWidth);
+  const auto mask = Group(new_ctrl + new_offset).MaskNonFull();
+  if (!mask) return kProbedElementIndexSentinel;
+  const size_t result = new_offset + mask.LowestBitSet();
+  const size_t bit = result + kGrowthWindowOffset - 2 * group_index;
+  if (bit < 64) occupied |= uint64_t{1} << bit;
+  ABSL_SWISSTABLE_ASSERT(result <= max_new_index);
+  ABSL_ASSUME(result != kProbedElementIndexSentinel);
+  return result;
 }
 
 // The HashtablezInfoHandle is stored before the control bytes.
@@ -2330,12 +2412,12 @@ using TransferNFn = void (*)(void* set, void* dst_slot, void* src_slot,
 // the hot loop while sharing one outlined stub across all instantiations.
 struct ProbedElementEncoderRef {
   void* probed_storage;
-  void (*encode_probed_element)(void* probed_storage, size_t hash,
-                                size_t source_offset);
+  void (*encode_probed_element)(void* probed_storage, h2_t h2,
+                                size_t source_offset, size_t new_offset);
 
-  ABSL_ATTRIBUTE_NOINLINE void operator()(size_t hash,
-                                          size_t source_offset) const {
-    encode_probed_element(probed_storage, hash, source_offset);
+  ABSL_ATTRIBUTE_NOINLINE void operator()(h2_t h2, size_t source_offset,
+                                          size_t new_offset) const {
+    encode_probed_element(probed_storage, h2, source_offset, new_offset);
   }
 };
 
@@ -2664,43 +2746,46 @@ void TransferUnprobedElementsToNextCapacity(
   const size_t new_capacity = NextCapacity(old_capacity);
   ABSL_ASSUME(new_capacity > kMaxSmallCapacity);
   ABSL_SWISSTABLE_ASSERT(common.capacity() == new_capacity);
+  const ProbeCapacity new_probe_cap(new_capacity);
+  ABSL_SWISSTABLE_ASSERT(new_probe_cap.num_positions() ==
+                         2 * (old_capacity + 1));
 
   const size_t seed = common.seed().seed();
   ctrl_t* new_ctrl = common.control();
   char* new_slots = static_cast<char*>(common.slot_array(new_capacity));
   char* old_slots_ptr = static_cast<char*>(old_slots);
+  uint64_t occupied = 0;
 
   for (size_t group_index = 0; group_index < old_capacity;
        group_index += Group::kWidth) {
     GroupFullEmptyOrDeleted old_g(old_ctrl + group_index);
-    std::memset(new_ctrl + group_index, static_cast<int8_t>(ctrl_t::kEmpty),
-                Group::kWidth);
-    std::memset(new_ctrl + group_index + old_capacity + 1,
-                static_cast<int8_t>(ctrl_t::kEmpty), Group::kWidth);
+    std::memset(new_ctrl + 2 * group_index, static_cast<int8_t>(ctrl_t::kEmpty),
+                2 * Group::kWidth);
     // TODO(b/382423690): try to type erase everything outside of the loop.
     // We will share a lot of code in expense of one function call per group.
     for (auto in_fixed_group_index : old_g.MaskFull()) {
       size_t old_index = group_index + in_fixed_group_index;
       char* old_slot = old_slots_ptr + old_index * kSlotSize;
-      // TODO(b/382423690): try to avoid entire hash calculation since we need
-      // only one new bit of h1.
-      size_t hash = Traits::HashSlot(common, old_slot, seed);
-      size_t new_index = TryFindNewIndexWithoutProbing(
-          hash, old_index, old_capacity, new_capacity);
+      const size_t hash = Traits::HashSlot(common, old_slot, seed);
+      const h2_t h2 = H2(hash);
+      const size_t new_offset = new_probe_cap.H1ToOffset(H1(hash));
+      const size_t new_index = TryFindNewIndexInWindow(
+          new_offset, old_index, group_index, new_ctrl, occupied);
       // Note that encode_probed_element is allowed to use old_ctrl buffer
       // till and included the old_index.
       if (ABSL_PREDICT_FALSE(new_index == kProbedElementIndexSentinel)) {
-        encode_probed_element(hash, old_index);
+        encode_probed_element(h2, old_index, new_offset);
         continue;
       }
-      ABSL_SWISSTABLE_ASSERT((new_index & old_capacity) <= old_index);
+      ABSL_SWISSTABLE_ASSERT(new_index < 2 * group_index + 2 * Group::kWidth);
       ABSL_SWISSTABLE_ASSERT(IsEmpty(new_ctrl[new_index]));
-      new_ctrl[new_index] = static_cast<ctrl_t>(H2(hash));
+      new_ctrl[new_index] = static_cast<ctrl_t>(h2);
       char* new_slot = new_slots + new_index * kSlotSize;
       SanitizerUnpoisonMemoryRegion(new_slot, kSlotSize);
       Traits::TransferSlot(common, new_slot, old_slot);
       SanitizerPoisonMemoryRegion(old_slot, kSlotSize);
     }
+    occupied >>= 2 * Group::kWidth;
   }
 }
 
@@ -2981,8 +3066,11 @@ class raw_hash_set_base {
   template <class Hash, class SlotKey>
   struct HashParams {
     static constexpr bool kIsAbsl = IsAbslHash<Hash, SlotKey>();
-    // The seed occupies the lowest byte of HashtableInlineData::data_, so
-    // no shift is needed for either absl::Hash or custom hashers.
+    // `PerTableSeed::seed()` is already shifted into the top `kSeedBitCount`
+    // bits of H1 (above H2), and is XORed into the hash output for both
+    // `absl::Hash` (invoked with seed 0) and custom hashers.
+    static_assert(sizeof(size_t) * 8 - HashtableInlineData::kSeedBitCount >= 7,
+                  "Seed bits must not overlap H2");
     // TODO(b/187512498): clean up kSeedShift.
     static constexpr size_t kSeedShift = 0;
     // When `kIsAbsl` is true, `Hash` hashes `SlotKey` identically to
@@ -3001,8 +3089,13 @@ class raw_hash_set_base {
     using Params = HashParams<Hash, SlotKey>;
     const Hash& hash_ref = *reinterpret_cast<const Hash*>(
         reinterpret_cast<const char*>(this) + kHasherOffset);
-    return HashElement<Hash, Params::kIsAbsl, Params::kSeedShift>{
-        hash_ref, common().seed().seed()}(key);
+    // Compute the unseeded hash before loading `common().seed()` so the seed is
+    // not kept live across out-of-line hash calls and shares the `inline_data_`
+    // load with `capacity_impl()`.
+    const size_t unseeded =
+        HashElement<Hash, Params::kIsAbsl, Params::kSeedShift>{hash_ref,
+                                                               0}(key);
+    return unseeded ^ common().seed().seed();
   }
 
   template <class Key, size_t kSlotSize, bool kIsDefaultAlloc, class Hash,
@@ -5045,10 +5138,11 @@ extern template void Destruct</*kSooEnabled=*/false>(CommonFields& c,
 // Extern template for inline function keeps possibility of inlining.
 // When compiler decided to not inline, no symbols will be added to the
 // corresponding translation unit.
-extern template size_t TryFindNewIndexWithoutProbing(size_t hash,
-                                                     size_t old_index,
-                                                     size_t old_capacity,
-                                                     size_t new_capacity);
+extern template size_t TryFindNewIndexInWindow(size_t new_offset,
+                                               size_t old_index,
+                                               size_t group_index,
+                                               const ctrl_t* new_ctrl,
+                                               uint64_t& occupied);
 extern template void AssertIsFull(const ctrl_t* const& ctrl, const void* slot,
                                   GenerationType generation,
                                   const GenerationType* generation_ptr,
