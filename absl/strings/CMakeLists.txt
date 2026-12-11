@@ -1189,6 +1189,8 @@ absl_cc_test(
     absl::cord_test_helpers
     absl::cordz_test_helpers
     absl::core_headers
+    absl::crc32c
+    absl::crc_cord_state
     absl::endian
     absl::fixed_array
     absl::function_ref

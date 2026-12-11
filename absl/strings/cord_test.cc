@@ -42,6 +42,8 @@
 #include "absl/base/no_destructor.h"
 #include "absl/base/options.h"
 #include "absl/container/fixed_array.h"
+#include "absl/crc/crc32c.h"
+#include "absl/crc/internal/crc_cord_state.h"
 #include "absl/functional/function_ref.h"
 #include "absl/hash/hash.h"
 #include "absl/hash/hash_testing.h"
@@ -230,6 +232,10 @@ class CordTestPeer {
 
   static cord_internal::CordzInfo* GetCordzInfo(const Cord& c) {
     return c.contents_.cordz_info();
+  }
+
+  static std::optional<crc_internal::CrcCordState> TakeCrcCordState(Cord& c) {
+    return c.TakeCrcCordState();
   }
 
   static Cord MakeSubstring(Cord src, size_t offset, size_t length) {
@@ -4593,6 +4599,136 @@ TEST(CrcCordTest, ChecksummedEmptyCordEstimateMemoryUsage) {
   cord.SetExpectedChecksum(0);
   EXPECT_NE(cord.EstimatedMemoryUsage(), 0);
 }
+
+TEST(CrcCordTest, TakeCrcCordStateReturnsNulloptForUnchecksummedCord) {
+  absl::Cord plain("hello world, longer than inline limit");
+  EXPECT_FALSE(absl::CordTestPeer::TakeCrcCordState(plain).has_value());
+  EXPECT_EQ(plain, "hello world, longer than inline limit");
+}
+
+TEST(CrcCordTest, TakeCrcCordStateExtractsAndStripsUniqueCord) {
+  absl::Cord cord("hello world, longer than inline limit");
+  cord.SetExpectedChecksum(0x11223344u);
+  std::optional<absl::crc_internal::CrcCordState> state =
+      absl::CordTestPeer::TakeCrcCordState(cord);
+  ASSERT_TRUE(state.has_value());
+  EXPECT_EQ(state->Checksum(), absl::crc32c_t{0x11223344u});
+  EXPECT_FALSE(cord.ExpectedChecksum().has_value());
+  EXPECT_EQ(cord, "hello world, longer than inline limit");
+}
+
+TEST(CrcCordTest, TakeCrcCordStateStripsSharedCordWithoutAffectingCopy) {
+  absl::Cord original("shared payload longer than inline limit");
+  original.SetExpectedChecksum(0x55667788u);
+  absl::Cord copy = original;
+  std::optional<absl::crc_internal::CrcCordState> state =
+      absl::CordTestPeer::TakeCrcCordState(copy);
+  ASSERT_TRUE(state.has_value());
+  EXPECT_EQ(state->Checksum(), absl::crc32c_t{0x55667788u});
+  EXPECT_FALSE(copy.ExpectedChecksum().has_value());
+  EXPECT_EQ(copy, "shared payload longer than inline limit");
+  EXPECT_EQ(original.ExpectedChecksum(), 0x55667788u);
+}
+
+TEST(CrcCordTest, TakeCrcCordStateEmptyCords) {
+  absl::Cord unique_empty;
+  unique_empty.SetExpectedChecksum(0x12345678u);
+  std::optional<absl::crc_internal::CrcCordState> unique_state =
+      absl::CordTestPeer::TakeCrcCordState(unique_empty);
+  ASSERT_TRUE(unique_state.has_value());
+  EXPECT_EQ(unique_state->Checksum(), absl::crc32c_t{0x12345678u});
+  EXPECT_TRUE(unique_empty.empty());
+  EXPECT_FALSE(unique_empty.ExpectedChecksum().has_value());
+
+  absl::Cord shared_empty;
+  shared_empty.SetExpectedChecksum(0x87654321u);
+  absl::Cord shared_copy = shared_empty;
+  std::optional<absl::crc_internal::CrcCordState> shared_state =
+      absl::CordTestPeer::TakeCrcCordState(shared_copy);
+  ASSERT_TRUE(shared_state.has_value());
+  EXPECT_EQ(shared_state->Checksum(), absl::crc32c_t{0x87654321u});
+  EXPECT_TRUE(shared_copy.empty());
+  EXPECT_FALSE(shared_copy.ExpectedChecksum().has_value());
+  EXPECT_EQ(shared_empty.ExpectedChecksum(), 0x87654321u);
+}
+
+TEST(CrcCordTest, TakeCrcCordStateShortNonEmptyCord) {
+  absl::Cord small_cord("short");
+  small_cord.SetExpectedChecksum(0xabcdef01u);
+  std::optional<absl::crc_internal::CrcCordState> state =
+      absl::CordTestPeer::TakeCrcCordState(small_cord);
+  ASSERT_TRUE(state.has_value());
+  EXPECT_EQ(state->Checksum(), absl::crc32c_t{0xabcdef01u});
+  EXPECT_FALSE(small_cord.ExpectedChecksum().has_value());
+  EXPECT_EQ(small_cord, "short");
+}
+
+#ifdef ABSL_INTERNAL_CORDZ_ENABLED
+TEST(CrcCordTest, TakeCrcCordStateUpdatesCordzForNonEmptyCord) {
+  absl::CordzSamplingIntervalHelper always_sample(/*interval=*/1);
+  const std::string payload(32 * 1024, 'x');
+  absl::Cord cord(payload);
+  cord.SetExpectedChecksum(0x11223344u);
+
+  const absl::cord_internal::CordzInfo* tracked =
+      absl::GetCordzInfoForTesting(cord);
+  ASSERT_NE(tracked, nullptr);
+  ASSERT_EQ(tracked->GetCordzStatistics().node_counts.crc, 1u);
+
+  absl::cord_internal::CordzSampleToken token;
+  std::optional<absl::crc_internal::CrcCordState> state =
+      absl::CordTestPeer::TakeCrcCordState(cord);
+  ASSERT_TRUE(state.has_value());
+  EXPECT_EQ(state->Checksum(), absl::crc32c_t{0x11223344u});
+  EXPECT_FALSE(cord.ExpectedChecksum().has_value());
+  EXPECT_EQ(cord, payload);
+
+  const absl::cord_internal::CordzStatistics stats_after =
+      tracked->GetCordzStatistics();
+  EXPECT_EQ(stats_after.size, payload.size());
+  EXPECT_EQ(stats_after.node_counts.crc, 0u);
+}
+
+TEST(CrcCordTest, TakeCrcCordStateUntracksCordzForEmptyCord) {
+  absl::CordzSamplingIntervalHelper always_sample(/*interval=*/1);
+
+  // Active CordzSampleToken defers deletion of the untracked CordzInfo, so the
+  // CordRepCrc must remain intact until the token is destroyed.
+  {
+    absl::Cord empty_with_crc;
+    empty_with_crc.SetExpectedChecksum(0x12345678u);
+
+    const absl::cord_internal::CordzInfo* tracked =
+        absl::GetCordzInfoForTesting(empty_with_crc);
+    ASSERT_NE(tracked, nullptr);
+
+    absl::cord_internal::CordzSampleToken token;
+    std::optional<absl::crc_internal::CrcCordState> state =
+        absl::CordTestPeer::TakeCrcCordState(empty_with_crc);
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->Checksum(), absl::crc32c_t{0x12345678u});
+    EXPECT_TRUE(empty_with_crc.empty());
+    EXPECT_FALSE(empty_with_crc.ExpectedChecksum().has_value());
+
+    const absl::cord_internal::CordzStatistics stats_after =
+        tracked->GetCordzStatistics();
+    EXPECT_EQ(stats_after.size, 0u);
+    EXPECT_EQ(stats_after.node_counts.crc, 1u);
+    EXPECT_FALSE(absl::CordzInfoIsListed(tracked));
+  }
+
+  // Without an active CordzSampleToken.
+  {
+    absl::Cord empty_with_crc;
+    empty_with_crc.SetExpectedChecksum(0x87654321u);
+    std::optional<absl::crc_internal::CrcCordState> state =
+        absl::CordTestPeer::TakeCrcCordState(empty_with_crc);
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->Checksum(), absl::crc32c_t{0x87654321u});
+    EXPECT_TRUE(empty_with_crc.empty());
+  }
+}
+#endif  // ABSL_INTERNAL_CORDZ_ENABLED
 
 TEST(CordThreeWayComparisonTest, CompareCords) {
 #ifndef __cpp_impl_three_way_comparison
