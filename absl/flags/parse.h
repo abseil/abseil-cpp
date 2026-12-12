@@ -123,6 +123,11 @@ void ReportUnrecognizedFlags(
 //
 // This function returns all the remaining positional arguments collected by
 // `ParseAbseilFlagsOnly`.
+//
+// Note: when `ABSL_FLAGS_STRIP_NAMES` is non-zero (the default on mobile
+// platforms such as Android and iOS), flags are not registered by name, so
+// command-line flag parsing will treat them as unrecognized unless
+// `-DABSL_FLAGS_STRIP_NAMES=0` is defined.
 std::vector<char*> ParseCommandLine(int argc, char* argv[]);
 
 // DisableFlagfileAndEnvParsing()

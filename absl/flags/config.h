@@ -19,7 +19,13 @@
 #define ABSL_FLAGS_CONFIG_H_
 
 // Determine if we should strip string literals from the Flag objects.
-// By default we strip string literals on mobile platforms.
+// When ABSL_FLAGS_STRIP_NAMES is 1, flag names, type names, and filenames are
+// omitted and flags are NOT registered in the global flag registry (so
+// absl::ParseCommandLine() and absl::FindCommandLineFlag() will not find
+// them, though absl::GetFlag() / absl::SetFlag() still work).
+// By default we strip names (and disable registration) on mobile platforms
+// (Android and iOS/embedded Apple targets). Define -DABSL_FLAGS_STRIP_NAMES=0
+// at compile time to retain flag names and registration on those targets.
 #if !defined(ABSL_FLAGS_STRIP_NAMES)
 
 #if defined(__ANDROID__)
