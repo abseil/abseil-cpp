@@ -1012,11 +1012,57 @@ ABSL_ATTRIBUTE_PURE_FUNCTION uint64_t
 CombineLargeContiguousImplOn32BitLengthGt8(uint64_t state,
                                            const unsigned char* first,
                                            size_t len);
-ABSL_INTERNAL_PRESERVE_MOST ABSL_ATTRIBUTE_PURE_FUNCTION ABSL_ATTRIBUTE_NOINLINE
-    uint64_t
+// Hardware AES mode for 64-bit large-input hashing (>32 bytes):
+//   - Static: compile-time flags already guarantee AES instructions (e.g.,
+//     `-maes` on x86-64 or `-mcpu=neoverse-n1` / Apple Silicon on AArch64).
+//     Emits only the hardware path and keeps `ABSL_ATTRIBUTE_PURE_FUNCTION`.
+//   - Runtime-dispatched: baseline client flags omit AES (e.g., Android ARM64
+//     and x86-64, Intel macOS and iOS simulator, Windows x86-64, Fuchsia,
+//     ChromiumOS, generic Linux). The first call lazily caches CPU capability
+//     flags via an atomic store, so omit `ABSL_ATTRIBUTE_PURE_FUNCTION`
+//     (`[[gnu::pure]]` / LLVM `memory(read)`) to avoid violating the read-only
+//     purity contract.
+//   - Portable: neither macro set (32-bit, WebAssembly, non-x86/ARM64,
+//     ARM64EC, `-mno-sse2`, `-mgeneral-regs-only`, CUDA device). Keeps
+//     `ABSL_ATTRIBUTE_PURE_FUNCTION`.
+#if defined(ABSL_HASH_INTERNAL_HAVE_X86_AES) || \
+    defined(ABSL_HASH_INTERNAL_HAVE_ARM_AES) || \
+    defined(ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH)
+#error "ABSL_HASH_INTERNAL_* AES macros cannot be directly set."
+#endif
+#if !defined(__CUDA_ARCH__) && !defined(__ILP32__) && !defined(_M_ARM64EC) && \
+    !defined(__arm64ec__)
+#if (defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)) && \
+    defined(ABSL_INTERNAL_HAVE_SSE2)
+#if defined(__AES__)
+#define ABSL_HASH_INTERNAL_HAVE_X86_AES 1
+#elif ABSL_HAVE_CPP_ATTRIBUTE(gnu::target) || ABSL_HAVE_ATTRIBUTE(target) || \
+    (defined(_MSC_VER) && !defined(__clang__))
+#define ABSL_HASH_INTERNAL_HAVE_X86_AES 1
+#define ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH 1
+#endif
+#elif (defined(__aarch64__) || defined(__arm64__)) && \
+    defined(ABSL_INTERNAL_HAVE_ARM_NEON)
+#if defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_CRYPTO)
+#define ABSL_HASH_INTERNAL_HAVE_ARM_AES 1
+#elif !defined(__APPLE__) && (defined(__clang__) || defined(__GNUC__))
+#define ABSL_HASH_INTERNAL_HAVE_ARM_AES 1
+#define ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH 1
+#endif
+#endif
+#endif  // !__CUDA_ARCH__ && !__ILP32__ && !ARM64EC
+
+#if defined(ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH)
+#define ABSL_HASH_INTERNAL_LARGE_PURE_FUNCTION
+#else
+#define ABSL_HASH_INTERNAL_LARGE_PURE_FUNCTION ABSL_ATTRIBUTE_PURE_FUNCTION
+#endif
+ABSL_INTERNAL_PRESERVE_MOST ABSL_HASH_INTERNAL_LARGE_PURE_FUNCTION
+    ABSL_ATTRIBUTE_NOINLINE uint64_t
     CombineLargeContiguousImplOn64BitLengthGt32(uint64_t state,
                                                 const unsigned char* first,
                                                 size_t len);
+#undef ABSL_HASH_INTERNAL_LARGE_PURE_FUNCTION
 
 ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t CombineSmallContiguousImpl(
     uint64_t state, const unsigned char* first, size_t len) {

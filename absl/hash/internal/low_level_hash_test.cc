@@ -22,6 +22,8 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/base/config.h"
+#include "absl/base/internal/cpu_detect.h"  // IWYU pragma: keep
 #include "absl/hash/hash.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/string_view.h"
@@ -30,11 +32,9 @@
 #define UPDATE_GOLDEN 0
 #endif
 
-#if defined(ABSL_IS_BIG_ENDIAN) || !defined(ABSL_HAVE_INTRINSIC_INT128) || \
-    UINTPTR_MAX != UINT64_MAX
-#define ABSL_HASH_INTERNAL_SKIP_GOLDEN 1
-#else
-#define ABSL_HASH_INTERNAL_SKIP_GOLDEN 0
+#if UPDATE_GOLDEN
+#include <cinttypes>
+#include <cstdio>
 #endif
 
 namespace {
@@ -43,9 +43,22 @@ namespace {
 // current platform. Returning the reason from a helper avoids unreachable-code
 // warnings after GTEST_SKIP().
 absl::string_view GoldenSkipReason() {
-#if ABSL_HASH_INTERNAL_SKIP_GOLDEN
+#if defined(ABSL_IS_BIG_ENDIAN) || UINTPTR_MAX != UINT64_MAX
+  return "We only maintain golden data for little endian 64 bit systems.";
+#elif !defined(ABSL_HAVE_INTRINSIC_INT128)
+#if defined(ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH)
+  if (absl::base_internal::SupportsRandenHwAes()) {
+    return {};
+  }
   return "We only maintain golden data for little endian 64 bit systems with "
-         "128 bit intrinsics.";
+         "128 bit intrinsics or hardware AES.";
+#elif defined(ABSL_HASH_INTERNAL_HAVE_X86_AES) || \
+    defined(ABSL_HASH_INTERNAL_HAVE_ARM_AES)
+  return {};
+#else
+  return "We only maintain golden data for little endian 64 bit systems with "
+         "128 bit intrinsics or hardware AES.";
+#endif
 #else
   return {};
 #endif
@@ -406,10 +419,8 @@ TEST(LowLevelHashTest, VerifyGolden) {
     GTEST_SKIP() << skip_reason;
   }
 
-#if ABSL_HASH_INTERNAL_SKIP_GOLDEN
-  constexpr uint64_t kGolden[kNumGoldenOutputs] = {};
-#elif (defined(__SSE4_2__) && defined(__AES__))
-  constexpr uint64_t kGolden[kNumGoldenOutputs] = {
+#if defined(ABSL_HASH_INTERNAL_HAVE_X86_AES)
+  static constexpr uint64_t kX86AesGolden[kNumGoldenOutputs] = {
       0xd6bdb2c9ba5e55f2, 0xffd3e23d4115a8ae, 0x2c3218ef486127de,
       0x554fa7f3a262b886, 0x06304cbf82e312d3, 0x490b3fb5af80622c,
       0x7398a90b8cc59c5d, 0x65fb3168b98030ab, 0xd4564363c53617bb,
@@ -448,8 +459,9 @@ TEST(LowLevelHashTest, VerifyGolden) {
       0xd7713df91f0ee8a2, 0xb810905b158b2c94, 0x5a82447cb1dd4aa8,
       0xecfb2e637d476b50,
   };
-#elif (defined(ABSL_INTERNAL_HAVE_ARM_NEON) && defined(__ARM_FEATURE_CRYPTO))
-  constexpr uint64_t kGolden[kNumGoldenOutputs] = {
+#endif
+#if defined(ABSL_HASH_INTERNAL_HAVE_ARM_AES)
+  static constexpr uint64_t kArmAesGolden[kNumGoldenOutputs] = {
       0xe3de56d839559570, 0x77afbb8906ccf19a, 0xe66e02ad8e92c12f,
       0x36cc6f2fe751bc64, 0xf4d28aea3ed69ade, 0xf246fd6a4ca33ab3,
       0xcae9edaf829a6575, 0x11fa7c88bf4cc73a, 0x98c47bfbae3d8c02,
@@ -488,8 +500,12 @@ TEST(LowLevelHashTest, VerifyGolden) {
       0xd3a57a466ea37bf1, 0x0418acab06779206, 0xd5e304cb708562f0,
       0xcc63db86d91fe00c,
   };
-#else
-  constexpr uint64_t kGolden[kNumGoldenOutputs] = {
+#endif
+#if defined(ABSL_HAVE_INTRINSIC_INT128) &&          \
+    ((!defined(ABSL_HASH_INTERNAL_HAVE_X86_AES) &&  \
+      !defined(ABSL_HASH_INTERNAL_HAVE_ARM_AES)) || \
+     defined(ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH))
+  static constexpr uint64_t kScalarGolden[kNumGoldenOutputs] = {
       0x669da02f8d009e0f, 0xceb19bf2255445cd, 0x0e746992d6d43a7c,
       0x41ed623b9dcc5fde, 0x187a5a30d7c72edc, 0x949ae2a9c1eb925a,
       0x7e9c76a7b7c35e68, 0x4f96bf15b8309ff6, 0x26c0c1fde233732e,
@@ -530,6 +546,34 @@ TEST(LowLevelHashTest, VerifyGolden) {
   };
 #endif
 
+  const uint64_t* golden = nullptr;
+#if defined(ABSL_HASH_INTERNAL_HAVE_X86_AES)
+#if defined(ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH)
+  if (absl::base_internal::SupportsRandenHwAes()) {
+    golden = kX86AesGolden;
+  }
+#else
+  golden = kX86AesGolden;
+#endif
+#elif defined(ABSL_HASH_INTERNAL_HAVE_ARM_AES)
+#if defined(ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH)
+  if (absl::base_internal::SupportsRandenHwAes()) {
+    golden = kArmAesGolden;
+  }
+#else
+  golden = kArmAesGolden;
+#endif
+#endif
+#if defined(ABSL_HAVE_INTRINSIC_INT128) &&          \
+    ((!defined(ABSL_HASH_INTERNAL_HAVE_X86_AES) &&  \
+      !defined(ABSL_HASH_INTERNAL_HAVE_ARM_AES)) || \
+     defined(ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH))
+  if (golden == nullptr) {
+    golden = kScalarGolden;
+  }
+#endif
+  ASSERT_NE(golden, nullptr);
+
   struct GoldenInput {
     std::string data;
     uint64_t seed;
@@ -562,7 +606,7 @@ TEST(LowLevelHashTest, VerifyGolden) {
   };
 
 #if UPDATE_GOLDEN
-  (void)kGolden;  // Silence warning.
+  (void)golden;  // Silence warning.
   for (size_t i = 0; i < kNumGoldenOutputs; ++i) {
     uint64_t h = hash_fn(inputs[i].data, inputs[i].seed);
     printf("0x%016" PRIx64 ", ", h);
@@ -576,9 +620,58 @@ TEST(LowLevelHashTest, VerifyGolden) {
   for (size_t i = 0; i < kNumGoldenOutputs; ++i) {
     SCOPED_TRACE(::testing::Message()
                  << "i = " << i << "; len = " << inputs[i].data.size());
-    EXPECT_EQ(hash_fn(inputs[i].data, inputs[i].seed), kGolden[i]);
+    EXPECT_EQ(hash_fn(inputs[i].data, inputs[i].seed), golden[i]);
   }
 #endif
+}
+
+TEST(LowLevelHashTest, UnalignedAndBoundaryConsistency) {
+  if constexpr (sizeof(size_t) != 8) {
+    GTEST_SKIP() << "64-bit CombineLargeContiguousImpl test.";
+  } else {
+    constexpr size_t kLengths[] = {
+        33,   34,   48,   63,   64,   65,   95,   96,   127,  128,
+        129,  319,  320,  321,  384,  512,  1023, 1024, 1025, 1056,
+        1057, 1344, 1345, 2047, 2048, 2049, 2096, 4097,
+    };
+    constexpr size_t kMaxLen = 4097;
+    constexpr size_t kMaxOffset = 31;
+    std::vector<unsigned char> buf(kMaxLen + kMaxOffset + 32, 0xaa);
+    std::vector<unsigned char> pattern(kMaxLen);
+    for (size_t i = 0; i < kMaxLen; ++i) {
+      pattern[i] = static_cast<unsigned char>((i * 0x9d + (i >> 7)) & 0xff);
+    }
+
+    for (size_t len : kLengths) {
+      const uint64_t seed = uint64_t{0x9e3779b97f4a7c15} * (len + 1);
+      const uint64_t expected =
+          absl::hash_internal::CombineLargeContiguousImplOn64BitLengthGt32(
+              seed, pattern.data(), len);
+      // Repeated call verifies determinism across the cached dispatch path.
+      EXPECT_EQ(
+          absl::hash_internal::CombineLargeContiguousImplOn64BitLengthGt32(
+              seed, pattern.data(), len),
+          expected)
+          << "len=" << len;
+      for (size_t offset = 0; offset <= kMaxOffset; ++offset) {
+        std::copy_n(pattern.data(), len, buf.data() + offset);
+        const uint64_t h =
+            absl::hash_internal::CombineLargeContiguousImplOn64BitLengthGt32(
+                seed, buf.data() + offset, len);
+        ASSERT_EQ(h, expected) << "len=" << len << " offset=" << offset;
+      }
+      // Flipping a single byte at start, middle, and end changes the hash.
+      for (size_t flip : {size_t{0}, len / 2, len - 1}) {
+        std::copy_n(pattern.data(), len, buf.data());
+        buf[flip] ^= 0x01;
+        EXPECT_NE(
+            absl::hash_internal::CombineLargeContiguousImplOn64BitLengthGt32(
+                seed, buf.data(), len),
+            expected)
+            << "len=" << len << " flip=" << flip;
+      }
+    }
+  }
 }
 
 }  // namespace

@@ -14,6 +14,7 @@
 
 #include "absl/hash/internal/hash.h"
 
+#include <atomic>  // IWYU pragma: keep
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -23,31 +24,46 @@
 
 #include "absl/base/attributes.h"
 #include "absl/base/config.h"
-#include "absl/base/internal/unaligned_access.h"
+#include "absl/base/const_init.h"           // IWYU pragma: keep
+#include "absl/base/internal/cpu_detect.h"  // IWYU pragma: keep
+#include "absl/base/internal/unaligned_access.h"  // IWYU pragma: keep
 #include "absl/base/optimization.h"
 #include "absl/base/prefetch.h"
 #include "absl/hash/internal/city.h"
 
-#ifdef ABSL_AES_INTERNAL_HAVE_X86_SIMD
-#error ABSL_AES_INTERNAL_HAVE_X86_SIMD cannot be directly set
-#elif defined(ABSL_HAVE_INTRINSIC_INT128) && defined(__SSE4_2__) && \
-    defined(__AES__)
-#define ABSL_AES_INTERNAL_HAVE_X86_SIMD
+#if defined(ABSL_HASH_INTERNAL_HAVE_X86_AES) && \
+    defined(ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH)
+#if !defined(ABSL_INTERNAL_CPU_DETECT_X86)
+#error "ABSL_INTERNAL_CPU_DETECT_X86 must be defined for x86 runtime AES."
+#endif
+#if ABSL_HAVE_CPP_ATTRIBUTE(gnu::target)
+#define ABSL_HASH_INTERNAL_TARGET_AES [[gnu::target("aes")]]
+#elif ABSL_HAVE_ATTRIBUTE(target)
+#define ABSL_HASH_INTERNAL_TARGET_AES __attribute__((target("aes")))
+#else
+// MSVC enables AES-NI intrinsics unconditionally on x64 without an attribute.
+#define ABSL_HASH_INTERNAL_TARGET_AES
+#endif
+#else
+#if defined(ABSL_HASH_INTERNAL_HAVE_ARM_AES) &&         \
+    defined(ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH) && \
+    !defined(ABSL_INTERNAL_CPU_DETECT_ARM)
+#error "ABSL_INTERNAL_CPU_DETECT_ARM must be defined for ARM runtime AES."
+#endif
+#define ABSL_HASH_INTERNAL_TARGET_AES
 #endif
 
-#ifdef ABSL_AES_INTERNAL_HAVE_X86_SIMD
+#if defined(ABSL_HASH_INTERNAL_HAVE_X86_AES)
+#include <emmintrin.h>
+#if defined(__SSE4_1__)
 #include <smmintrin.h>
+#endif
 #include <wmmintrin.h>
-#include <xmmintrin.h>
-#endif  // ABSL_AES_INTERNAL_HAVE_X86_SIMD
+#endif  // ABSL_HASH_INTERNAL_HAVE_X86_AES
 
-#ifdef ABSL_AES_INTERNAL_HAVE_ARM_SIMD
-#error ABSL_AES_INTERNAL_HAVE_ARM_SIMD cannot be directly set
-#elif defined(ABSL_HAVE_INTRINSIC_INT128) && \
-    defined(ABSL_INTERNAL_HAVE_ARM_NEON) && defined(__ARM_FEATURE_CRYPTO)
+#if defined(ABSL_HASH_INTERNAL_HAVE_ARM_AES)
 #include <arm_neon.h>
-#define ABSL_AES_INTERNAL_HAVE_ARM_SIMD
-#endif  // ABSL_INTERNAL_HAVE_ARM_NEON
+#endif  // ABSL_HASH_INTERNAL_HAVE_ARM_AES
 
 #ifdef ABSL_HASH_INTERNAL_DISABLE_LOOP_UNROLL
 #error ABSL_HASH_INTERNAL_DISABLE_LOOP_UNROLL cannot be directly set
@@ -69,8 +85,14 @@ constexpr size_t kPrefetchBytes = 5 * ABSL_CACHELINE_SIZE;
 static_assert(kPrefetchBytes >= 128 && kPrefetchBytes < PiecewiseChunkSize(),
               "kPrefetchBytes must lie in [128, PiecewiseChunkSize())");
 
-#ifdef ABSL_HAVE_INTRINSIC_INT128
+#if defined(ABSL_HAVE_INTRINSIC_INT128) &&          \
+    ((!defined(ABSL_HASH_INTERNAL_HAVE_X86_AES) &&  \
+      !defined(ABSL_HASH_INTERNAL_HAVE_ARM_AES)) || \
+     defined(ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH))
+#define ABSL_HASH_INTERNAL_NEED_SCALAR_HASH64 1
+#endif
 
+#if defined(ABSL_HASH_INTERNAL_NEED_SCALAR_HASH64)
 void PrefetchFutureDataToLocalCache(const uint8_t* ptr) {
   PrefetchToLocalCache(ptr + kPrefetchBytes);
 }
@@ -101,37 +123,42 @@ Hash64ByteBlocks(const uint8_t* ptr, size_t len, State& state) {
   } while (len > 64);
   return {ptr, len};
 }
+#endif  // ABSL_HASH_INTERNAL_NEED_SCALAR_HASH64
 
-#if defined(ABSL_AES_INTERNAL_HAVE_X86_SIMD) || \
-    defined(ABSL_AES_INTERNAL_HAVE_ARM_SIMD)
+#if defined(ABSL_HASH_INTERNAL_HAVE_X86_AES) || \
+    defined(ABSL_HASH_INTERNAL_HAVE_ARM_AES)
 
-#if defined(ABSL_AES_INTERNAL_HAVE_X86_SIMD)
+#if defined(ABSL_HASH_INTERNAL_HAVE_X86_AES)
 using Vector128 = __m128i;
 
-inline Vector128 Load128(const uint8_t* ptr) {
+ABSL_HASH_INTERNAL_TARGET_AES inline Vector128 Load128(const uint8_t* ptr) {
   return _mm_loadu_si128(reinterpret_cast<const Vector128*>(ptr));
 }
 
-inline Vector128 Set128(uint64_t a, uint64_t b) {
+ABSL_HASH_INTERNAL_TARGET_AES inline Vector128 Set128(uint64_t a, uint64_t b) {
   return _mm_set_epi64x(static_cast<int64_t>(a), static_cast<int64_t>(b));
 }
 
-inline Vector128 Add128(Vector128 a, Vector128 b) {
+ABSL_HASH_INTERNAL_TARGET_AES inline Vector128 Add128(Vector128 a,
+                                                      Vector128 b) {
   return _mm_add_epi64(a, b);
 }
 
-inline Vector128 Sub128(Vector128 a, Vector128 b) {
+ABSL_HASH_INTERNAL_TARGET_AES inline Vector128 Sub128(Vector128 a,
+                                                      Vector128 b) {
   return _mm_sub_epi64(a, b);
 }
 
 // Bits of the second argument to Encrypt128/Decrypt128 are XORed with the
 // first argument after encryption/decryption.
 
-inline Vector128 Encrypt128(Vector128 data, Vector128 key) {
+ABSL_HASH_INTERNAL_TARGET_AES inline Vector128 Encrypt128(Vector128 data,
+                                                          Vector128 key) {
   return _mm_aesenc_si128(data, key);
 }
 
-inline Vector128 Decrypt128(Vector128 data, Vector128 key) {
+ABSL_HASH_INTERNAL_TARGET_AES inline Vector128 Decrypt128(Vector128 data,
+                                                          Vector128 key) {
   return _mm_aesdec_si128(data, key);
 }
 
@@ -141,32 +168,44 @@ inline Vector128 Decrypt128(Vector128 data, Vector128 key) {
 // Add128/Sub128 are combined to one instruction with data loading like
 // `vpaddq xmm1, xmm0, xmmword ptr [rdi]`.
 
-inline Vector128 MixA(Vector128 a, Vector128 state) {
+ABSL_HASH_INTERNAL_TARGET_AES inline Vector128 MixA(Vector128 a,
+                                                    Vector128 state) {
   return Decrypt128(Add128(state, a), state);
 }
 
-inline Vector128 MixB(Vector128 b, Vector128 state) {
+ABSL_HASH_INTERNAL_TARGET_AES inline Vector128 MixB(Vector128 b,
+                                                    Vector128 state) {
   return Decrypt128(Sub128(state, b), state);
 }
 
-inline Vector128 MixC(Vector128 c, Vector128 state) {
+ABSL_HASH_INTERNAL_TARGET_AES inline Vector128 MixC(Vector128 c,
+                                                    Vector128 state) {
   return Encrypt128(Add128(state, c), state);
 }
 
-inline Vector128 MixD(Vector128 d, Vector128 state) {
+ABSL_HASH_INTERNAL_TARGET_AES inline Vector128 MixD(Vector128 d,
+                                                    Vector128 state) {
   return Encrypt128(Sub128(state, d), state);
 }
 
-inline uint64_t ExtractLow64(Vector128 v) {
+ABSL_HASH_INTERNAL_TARGET_AES inline uint64_t ExtractLow64(Vector128 v) {
   return static_cast<uint64_t>(_mm_cvtsi128_si64(v));
 }
 
-inline uint64_t ExtractHigh64(Vector128 v) {
+ABSL_HASH_INTERNAL_TARGET_AES inline uint64_t ExtractHigh64(Vector128 v) {
+#if defined(__SSE4_1__)
   return static_cast<uint64_t>(_mm_extract_epi64(v, 1));
+#else
+  // Use pure SSE2 when SSE4.1 is not enabled at compile time so dispatched
+  // x86-64 builds only depend on SSE2 + AES-NI (`has_aes`).
+  return static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_unpackhi_epi64(v, v)));
+#endif
 }
 
-inline uint64_t Mix4x16Vectors(Vector128 a, Vector128 b, Vector128 c,
-                               Vector128 d) {
+ABSL_HASH_INTERNAL_TARGET_AES inline uint64_t Mix4x16Vectors(Vector128 a,
+                                                             Vector128 b,
+                                                             Vector128 c,
+                                                             Vector128 d) {
   Vector128 res128 =
       Add128(Encrypt128(Add128(a, c), d), Decrypt128(Sub128(b, d), a));
   uint64_t x64 = ExtractLow64(res128);
@@ -174,7 +213,7 @@ inline uint64_t Mix4x16Vectors(Vector128 a, Vector128 b, Vector128 c,
   return x64 ^ y64;
 }
 
-#else  // ABSL_AES_INTERNAL_HAVE_ARM_SIMD
+#else  // ABSL_HASH_INTERNAL_HAVE_ARM_AES
 
 using Vector128 = uint8x16_t;
 
@@ -193,11 +232,39 @@ inline Vector128 Add128(Vector128 a, Vector128 b) {
 // state argument BEFORE encryption (in x86 version they are XORed after).
 
 inline Vector128 Encrypt128(Vector128 data, Vector128 key) {
+#if !defined(ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH)
   return vaesmcq_u8(vaeseq_u8(data, key));
+#else
+  // On baseline -march=armv8-a targets (e.g., Android ARM64, Fuchsia, Linux),
+  // emit AESE+AESMC using .arch_extension crypto, matching absl/crc. Only
+  // called from noinline functions guarded by runtime FEAT_AES detection; kept
+  // in one block to guarantee AESE+AESMC macro-op fusion and avoid hoisting.
+  __asm__ __volatile__(
+      ".arch_extension crypto\n\t"
+      "aese %0.16b, %1.16b\n\t"
+      "aesmc %0.16b, %0.16b\n\t"
+      ".arch_extension nocrypto\n\t"
+      : "+w"(data)
+      : "w"(key));
+  return data;
+#endif
 }
 
 inline Vector128 Decrypt128(Vector128 data, Vector128 key) {
+#if !defined(ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH)
   return vaesimcq_u8(vaesdq_u8(data, key));
+#else
+  // On baseline -march=armv8-a targets, emit AESD+AESIMC guarded by runtime
+  // FEAT_AES detection. Kept in one block to guarantee AESD+AESIMC fusion.
+  __asm__ __volatile__(
+      ".arch_extension crypto\n\t"
+      "aesd %0.16b, %1.16b\n\t"
+      "aesimc %0.16b, %0.16b\n\t"
+      ".arch_extension nocrypto\n\t"
+      : "+w"(data)
+      : "w"(key));
+  return data;
+#endif
 }
 
 // We use decryption for a, b and encryption for c, d. That helps us to avoid
@@ -239,31 +306,31 @@ uint64_t Mix4x16Vectors(Vector128 a, Vector128 b, Vector128 c, Vector128 d) {
   return x64 ^ y64;
 }
 
-#endif  // ABSL_AES_INTERNAL_HAVE_X86_SIMD
+#endif  // ABSL_HASH_INTERNAL_HAVE_X86_AES
 
 // Mixing two 128-bit vectors at a time with corresponding states.
 // All variables are mixed slightly differently to avoid hash collision
 // due to trivial byte rotation.
 // We combine state and data with _mm_add_epi64/_mm_sub_epi64 before applying
 // AES encryption to make the hash function dependent on the order of blocks.
-ABSL_ATTRIBUTE_ALWAYS_INLINE void MixAB(const uint8_t* p, Vector128& state0,
-                                        Vector128& state1) {
+ABSL_HASH_INTERNAL_TARGET_AES ABSL_ATTRIBUTE_ALWAYS_INLINE inline void MixAB(
+    const uint8_t* p, Vector128& state0, Vector128& state1) {
   Vector128 a = Load128(p);
   Vector128 b = Load128(p + 16);
   state0 = MixA(a, state0);
   state1 = MixB(b, state1);
 }
 
-ABSL_ATTRIBUTE_ALWAYS_INLINE void MixCD(const uint8_t* p, Vector128& state2,
-                                        Vector128& state3) {
+ABSL_HASH_INTERNAL_TARGET_AES ABSL_ATTRIBUTE_ALWAYS_INLINE inline void MixCD(
+    const uint8_t* p, Vector128& state2, Vector128& state3) {
   Vector128 c = Load128(p);
   Vector128 d = Load128(p + 16);
   state2 = MixC(c, state2);
   state3 = MixD(d, state3);
 }
 
-ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLen33To64(
-    uint64_t seed, const unsigned char* ptr, size_t len) {
+ABSL_HASH_INTERNAL_TARGET_AES ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t
+Hash64BitLen33To64Aes(uint64_t seed, const unsigned char* ptr, size_t len) {
   assert(len > 32);
   assert(len <= 64);
   Vector128 state0 = Set128(seed, len);
@@ -284,15 +351,45 @@ struct AesState64Bytes {
   Vector128 s2;
   Vector128 s3;
 
-  ABSL_ATTRIBUTE_ALWAYS_INLINE void Mix64Bytes(const uint8_t* p) {
+  ABSL_HASH_INTERNAL_TARGET_AES ABSL_ATTRIBUTE_ALWAYS_INLINE void Mix64Bytes(
+      const uint8_t* p) {
     MixAB(p, s0, s1);
     MixCD(p + 32, s2, s3);
   }
 };
 
 template <bool kPrefetch>
-ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64(
-    uint64_t seed, const unsigned char* ptr, size_t len) {
+ABSL_HASH_INTERNAL_TARGET_AES
+    ABSL_ATTRIBUTE_ALWAYS_INLINE inline std::pair<const uint8_t*, size_t>
+    Hash64ByteBlocksAes(const uint8_t* ptr, size_t len,
+                        AesState64Bytes& state) {
+  assert(len > 64);
+  if constexpr (kPrefetch) {
+    assert(len > kPrefetchBytes);
+    // Stop prefetching once remaining bytes fit within the prefetch distance
+    // so we never read past the end of the buffer.
+    ABSL_HASH_INTERNAL_DISABLE_LOOP_UNROLL
+    do {
+      PrefetchToLocalCache(ptr + kPrefetchBytes);
+      state.Mix64Bytes(ptr);
+      ptr += 64;
+      len -= 64;
+    } while (len > kPrefetchBytes);
+  }
+  // Already 64B/iter and >1 iteration (>128B, ~2.2% in fleetbench) is rare,
+  // so avoid extra unroll bloat (and GPR spills under preserve_most).
+  ABSL_HASH_INTERNAL_DISABLE_LOOP_UNROLL
+  do {
+    state.Mix64Bytes(ptr);
+    ptr += 64;
+    len -= 64;
+  } while (len > 64);
+  return {ptr, len};
+}
+
+template <bool kPrefetch>
+ABSL_HASH_INTERNAL_TARGET_AES ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t
+Hash64BitLenGt64Aes(uint64_t seed, const unsigned char* ptr, size_t len) {
   assert(len > 64);
   const uint8_t* last_32_ptr = ptr + len - 32;
 
@@ -302,7 +399,7 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64(
   const Vector128 init = Set128(seed, len);
   AesState64Bytes state{init, init, init, init};
 
-  std::tie(ptr, len) = Hash64ByteBlocks<kPrefetch>(ptr, len, state);
+  std::tie(ptr, len) = Hash64ByteBlocksAes<kPrefetch>(ptr, len, state);
 
   // We now have a data `ptr` with at most 64 bytes.
   if (len > 32) {
@@ -312,7 +409,13 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64(
 
   return Mix4x16Vectors(state.s0, state.s1, state.s2, state.s3);
 }
-#else  // !(ABSL_AES_INTERNAL_HAVE_X86_SIMD || ABSL_AES_INTERNAL_HAVE_ARM_SIMD)
+#endif  // ABSL_HASH_INTERNAL_HAVE_X86_AES || ABSL_HASH_INTERNAL_HAVE_ARM_AES
+
+#if (!defined(ABSL_HASH_INTERNAL_HAVE_X86_AES) &&  \
+     !defined(ABSL_HASH_INTERNAL_HAVE_ARM_AES)) || \
+    defined(ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH)
+
+#ifdef ABSL_HAVE_INTRINSIC_INT128
 uint64_t Mix32Bytes(const uint8_t* ptr, uint64_t current_state) {
   uint64_t a = absl::base_internal::UnalignedLoad64(ptr);
   uint64_t b = absl::base_internal::UnalignedLoad64(ptr + 8);
@@ -324,7 +427,7 @@ uint64_t Mix32Bytes(const uint8_t* ptr, uint64_t current_state) {
   return cs0 ^ cs1;
 }
 
-ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLen33To64(
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLen33To64Fallback(
     uint64_t seed, const unsigned char* ptr, size_t len) {
   assert(len > 32);
   assert(len <= 64);
@@ -358,7 +461,7 @@ struct ScalarState64Bytes {
 };
 
 template <bool kPrefetch>
-ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64(
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64Fallback(
     uint64_t seed, const unsigned char* ptr, size_t len) {
   assert(len > 64);
   const uint8_t* last_32_ptr = ptr + len - 32;
@@ -382,24 +485,117 @@ ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64(
   // safely read from `ptr + len - 32`.
   return Mix32Bytes(last_32_ptr, current_state);
 }
-#endif  // ABSL_AES_INTERNAL_HAVE_X86_SIMD || ABSL_AES_INTERNAL_HAVE_ARM_SIMD
 
 #else  // !ABSL_HAVE_INTRINSIC_INT128
 
-ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLen33To64(
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLen33To64Fallback(
     uint64_t seed, const unsigned char* ptr, size_t len) {
   return hash_internal::CityHash64WithSeed(reinterpret_cast<const char*>(ptr),
                                            len, seed);
 }
 
 template <bool kPrefetch>
-ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64(
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64Fallback(
     uint64_t seed, const unsigned char* ptr, size_t len) {
   return hash_internal::CityHash64WithSeed(reinterpret_cast<const char*>(ptr),
                                            len, seed);
 }
 
 #endif  // ABSL_HAVE_INTRINSIC_INT128
+#endif  // fallback hash path
+
+#if defined(ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH)
+
+// Cached runtime AES capability: 0 = unknown, 1 = unavailable, 2 = available.
+// Relaxed ordering suffices: every writer stores the same immutable hardware
+// capability, so duplicate first-use probes are benign.
+ABSL_CONST_INIT std::atomic<uint8_t> g_hw_aes_state{0};
+
+ABSL_ATTRIBUTE_NOINLINE bool InitHardwareAes() {
+  const bool has_aes = absl::base_internal::SupportsRandenHwAes();
+  g_hw_aes_state.store(has_aes ? 2 : 1, std::memory_order_relaxed);
+  return has_aes;
+}
+
+// Out-of-line kernels keep dispatching callers prologue-free tail calls.
+// `HashAesOutlined` is the only code built with AES instructions enabled;
+// `HashNoAesOutlined` also handles the one-time capability probe.
+template <bool kGt64, bool kPrefetch>
+ABSL_INTERNAL_PRESERVE_MOST ABSL_HASH_INTERNAL_TARGET_AES
+    ABSL_ATTRIBUTE_NOINLINE uint64_t
+    HashAesOutlined(uint64_t seed, const unsigned char* ptr, size_t len) {
+  if constexpr (kGt64) {
+    return Hash64BitLenGt64Aes<kPrefetch>(seed, ptr, len);
+  } else {
+    return Hash64BitLen33To64Aes(seed, ptr, len);
+  }
+}
+
+template <bool kGt64, bool kPrefetch>
+ABSL_INTERNAL_PRESERVE_MOST ABSL_ATTRIBUTE_NOINLINE uint64_t
+HashNoAesOutlined(uint64_t seed, const unsigned char* ptr, size_t len) {
+  // Handle both cold start (0) and the race where another thread published 2
+  // after HashDispatch loaded 0, so a racing caller on an AES-capable CPU
+  // never falls through to the scalar fallback.
+  const uint8_t state = g_hw_aes_state.load(std::memory_order_relaxed);
+  if (ABSL_PREDICT_FALSE(state != 1) && (state == 2 || InitHardwareAes())) {
+    return HashAesOutlined<kGt64, kPrefetch>(seed, ptr, len);
+  }
+  if constexpr (kGt64) {
+    return Hash64BitLenGt64Fallback<kPrefetch>(seed, ptr, len);
+  } else {
+    return Hash64BitLen33To64Fallback(seed, ptr, len);
+  }
+}
+
+template <bool kGt64, bool kPrefetch>
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t HashDispatch(
+    uint64_t seed, const unsigned char* ptr, size_t len) {
+  if (ABSL_PREDICT_TRUE(g_hw_aes_state.load(std::memory_order_relaxed) == 2)) {
+    return HashAesOutlined<kGt64, kPrefetch>(seed, ptr, len);
+  }
+  return HashNoAesOutlined<kGt64, kPrefetch>(seed, ptr, len);
+}
+
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLen33To64(
+    uint64_t seed, const unsigned char* ptr, size_t len) {
+  return HashDispatch</*kGt64=*/false, /*kPrefetch=*/false>(seed, ptr, len);
+}
+
+template <bool kPrefetch>
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64(
+    uint64_t seed, const unsigned char* ptr, size_t len) {
+  return HashDispatch</*kGt64=*/true, kPrefetch>(seed, ptr, len);
+}
+
+#else  // !ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH
+
+#if defined(ABSL_HASH_INTERNAL_HAVE_X86_AES) || \
+    defined(ABSL_HASH_INTERNAL_HAVE_ARM_AES)
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLen33To64(
+    uint64_t seed, const unsigned char* ptr, size_t len) {
+  return Hash64BitLen33To64Aes(seed, ptr, len);
+}
+
+template <bool kPrefetch>
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64(
+    uint64_t seed, const unsigned char* ptr, size_t len) {
+  return Hash64BitLenGt64Aes<kPrefetch>(seed, ptr, len);
+}
+#else
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLen33To64(
+    uint64_t seed, const unsigned char* ptr, size_t len) {
+  return Hash64BitLen33To64Fallback(seed, ptr, len);
+}
+
+template <bool kPrefetch>
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t Hash64BitLenGt64(
+    uint64_t seed, const unsigned char* ptr, size_t len) {
+  return Hash64BitLenGt64Fallback<kPrefetch>(seed, ptr, len);
+}
+#endif
+
+#endif  // ABSL_HASH_INTERNAL_RUNTIME_AES_DISPATCH
 
 template <int kSizeofSizeT>
 ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t HashBlock(
