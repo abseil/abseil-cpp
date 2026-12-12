@@ -67,12 +67,6 @@ constexpr bool kCanTestNonTemporalStores = false;
 
 namespace {
 
-enum CrcEngine {
-  ACCELERATED = 0,
-  NONTEMPORAL = 1,
-  FALLBACK = 2,
-};
-
 // Correctness tests:
 // - Every source/destination byte alignment 0-15, every size 0-511 bytes
 // - Arbitrarily aligned source, large size
@@ -99,39 +93,12 @@ class CrcMemcpyTest : public testing::Test {
 // will cover all of those code paths multiple times.
 typedef CrcMemcpyTest<4500> CrcSmallTest;
 typedef CrcMemcpyTest<(1 << 24)> CrcLargeTest;
-// Parametrize the small test so that it can be done with all configurations.
-template <typename ParamsT>
-class EngineParamTestTemplate : public CrcSmallTest,
-                                public ::testing::WithParamInterface<ParamsT> {
- protected:
-  EngineParamTestTemplate() {
-    if (GetParam().crc_engine_selector == FALLBACK) {
-      engine_ = std::make_unique<absl::crc_internal::FallbackCrcMemcpyEngine>();
-    } else if (GetParam().crc_engine_selector == NONTEMPORAL) {
-      engine_ =
-          std::make_unique<absl::crc_internal::CrcNonTemporalMemcpyEngine>();
-    } else {
-      engine_ = absl::crc_internal::CrcMemcpy::GetTestEngine(
-          GetParam().vector_lanes, GetParam().integer_lanes);
-    }
-  }
+class CrcSmallParamTest : public CrcSmallTest,
+                          public ::testing::WithParamInterface<bool> {};
 
-  // Convenience method.
-  ParamsT GetParam() const {
-    return ::testing::WithParamInterface<ParamsT>::GetParam();
-  }
-
-  std::unique_ptr<absl::crc_internal::CrcMemcpyEngine> engine_;
-};
-struct TestParams {
-  CrcEngine crc_engine_selector = ACCELERATED;
-  int vector_lanes = 0;
-  int integer_lanes = 0;
-};
-using EngineParamTest = EngineParamTestTemplate<TestParams>;
 // SmallCorrectness is designed to exercise every possible set of code paths
 // in the memcpy code, not including the loop.
-TEST_P(EngineParamTest, SmallCorrectnessCheckSourceAlignment) {
+TEST_P(CrcSmallParamTest, SmallCorrectnessCheckSourceAlignment) {
   constexpr size_t kTestSizes[] = {0, 100, 255, 512, 1024, 4000, kMaxCopySize};
 
   for (size_t source_alignment = 0; source_alignment < kAlignment;
@@ -142,14 +109,13 @@ TEST_P(EngineParamTest, SmallCorrectnessCheckSourceAlignment) {
         *(base_data + i) =
             static_cast<char>(absl::Uniform<unsigned char>(gen_));
       }
-      SCOPED_TRACE(absl::StrCat("engine=<", GetParam().vector_lanes, ",",
-                                GetParam().integer_lanes, ">, ", "size=", size,
+      SCOPED_TRACE(absl::StrCat("non_temporal=", GetParam(), ", size=", size,
                                 ", source_alignment=", source_alignment));
       absl::crc32c_t initial_crc =
           absl::crc32c_t{absl::Uniform<uint32_t>(gen_)};
-      absl::crc32c_t experiment_crc =
-          engine_->Compute(destination_.get(), source_.get() + source_alignment,
-                           size, initial_crc);
+      absl::crc32c_t experiment_crc = absl::crc_internal::Crc32CAndCopy(
+          destination_.get(), source_.get() + source_alignment, size,
+          initial_crc, GetParam());
       // Check the memory region to make sure it is the same
       int mem_comparison =
           memcmp(destination_.get(), source_.get() + source_alignment, size);
@@ -165,7 +131,7 @@ TEST_P(EngineParamTest, SmallCorrectnessCheckSourceAlignment) {
   }
 }
 
-TEST_P(EngineParamTest, SmallCorrectnessCheckDestAlignment) {
+TEST_P(CrcSmallParamTest, SmallCorrectnessCheckDestAlignment) {
   constexpr size_t kTestSizes[] = {0, 100, 255, 512, 1024, 4000, kMaxCopySize};
 
   for (size_t dest_alignment = 0; dest_alignment < kAlignment;
@@ -176,14 +142,13 @@ TEST_P(EngineParamTest, SmallCorrectnessCheckDestAlignment) {
         *(base_data + i) =
             static_cast<char>(absl::Uniform<unsigned char>(gen_));
       }
-      SCOPED_TRACE(absl::StrCat("engine=<", GetParam().vector_lanes, ",",
-                                GetParam().integer_lanes, ">, ", "size=", size,
+      SCOPED_TRACE(absl::StrCat("non_temporal=", GetParam(), ", size=", size,
                                 ", destination_alignment=", dest_alignment));
       absl::crc32c_t initial_crc =
           absl::crc32c_t{absl::Uniform<uint32_t>(gen_)};
-      absl::crc32c_t experiment_crc =
-          engine_->Compute(destination_.get() + dest_alignment, source_.get(),
-                           size, initial_crc);
+      absl::crc32c_t experiment_crc = absl::crc_internal::Crc32CAndCopy(
+          destination_.get() + dest_alignment, source_.get(), size, initial_crc,
+          GetParam());
       // Check the memory region to make sure it is the same
       int mem_comparison =
           memcmp(destination_.get() + dest_alignment, source_.get(), size);
@@ -198,16 +163,8 @@ TEST_P(EngineParamTest, SmallCorrectnessCheckDestAlignment) {
   }
 }
 
-INSTANTIATE_TEST_SUITE_P(EngineParamTest, EngineParamTest,
-                         ::testing::Values(
-                             // Tests for configurations that may occur in prod.
-                             TestParams{ACCELERATED, 3, 0},
-                             TestParams{ACCELERATED, 1, 2},
-                             TestParams{ACCELERATED, 1, 0},
-                             // Fallback test.
-                             TestParams{FALLBACK, 0, 0},
-                             // Non Temporal
-                             TestParams{NONTEMPORAL, 0, 0}));
+INSTANTIATE_TEST_SUITE_P(CrcSmallParamTest, CrcSmallParamTest,
+                         ::testing::Values(false, true));
 
 // AVX2 loads and stores need 32-byte alignment.
 template <size_t N>
