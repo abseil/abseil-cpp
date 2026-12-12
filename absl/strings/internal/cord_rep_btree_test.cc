@@ -747,7 +747,10 @@ TEST(CordRepBtreeTest, MergeFuzzTest) {
     std::uniform_int_distribution<int> dist_height(0, 3);
     std::uniform_int_distribution<int> dist_leaf(0, max_cap - 1);
     const int height = dist_height(rnd);
-    return (height ? pow(max_cap, height) : 0) + dist_leaf(rnd);
+    return (height ? static_cast<size_t>(
+                         std::pow(static_cast<double>(max_cap), height))
+                   : 0) +
+           dist_leaf(rnd);
   };
 
   for (int i = 0; i < 10000; ++i) {
