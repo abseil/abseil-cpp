@@ -115,6 +115,8 @@ void BM_UnextendByZeroes(benchmark::State& state) {
   }
 }
 BENCHMARK(BM_UnextendByZeroes)
+    ->Arg(0)
+    ->Arg(12)
     ->RangeMultiplier(10)
     ->Range(1, 1000000)
     ->RangeMultiplier(32)
@@ -187,6 +189,7 @@ void BM_RemoveSuffix(benchmark::State& state) {
 BENCHMARK(BM_RemoveSuffix)
     ->ArgPair(1, 1)
     ->ArgPair(100, 10)
+    ->ArgPair(100, 12)
     ->ArgPair(100, 100)
     ->ArgPair(10000, 1)
     ->ArgPair(10000, 100)

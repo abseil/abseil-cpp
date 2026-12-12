@@ -172,6 +172,100 @@ TEST(CRC32C, UnextendByZeroes) {
   }
 }
 
+// Verify every entry in the radix-16 inverse power table (all nonzero nibbles
+// at every 4-bit position of size_t), small lengths 0..256 including 12 bytes,
+// known multi-bit lengths, and randomized round-trips for both
+// UnextendCrc32cByZeroes() and RemoveCrc32cSuffix().
+TEST(CRC32C, UnextendByZeroesAllTableEntries) {
+  constexpr absl::crc32c_t kBaseCrc{0xc99465aa};
+  constexpr absl::crc32c_t kSuffixCrc{0x12345678};
+  constexpr absl::crc32c_t kSeedCrcs[] = {
+      absl::crc32c_t{0}, absl::crc32c_t{1},          absl::crc32c_t{0x80000000},
+      kBaseCrc,          absl::crc32c_t{0xdeadbeef}, absl::crc32c_t{0xffffffff},
+  };
+
+  for (const absl::crc32c_t seed : kSeedCrcs) {
+    SCOPED_TRACE(seed);
+    EXPECT_EQ(absl::crc_internal::UnextendCrc32cByZeroes(seed, 0), seed);
+    EXPECT_EQ(absl::RemoveCrc32cSuffix(absl::ConcatCrc32c(seed, kSuffixCrc, 0),
+                                       kSuffixCrc, 0),
+              seed);
+
+    for (size_t shift = 0; shift < sizeof(size_t) * 8; shift += 4) {
+      for (size_t digit = 1; digit < 16; ++digit) {
+        const size_t length = digit << shift;
+        SCOPED_TRACE(length);
+        const absl::crc32c_t extended =
+            absl::ExtendCrc32cByZeroes(seed, length);
+        EXPECT_EQ(absl::crc_internal::UnextendCrc32cByZeroes(extended, length),
+                  seed);
+        const absl::crc32c_t unextended =
+            absl::crc_internal::UnextendCrc32cByZeroes(seed, length);
+        EXPECT_EQ(absl::ExtendCrc32cByZeroes(unextended, length), seed);
+        const absl::crc32c_t combined =
+            absl::ConcatCrc32c(seed, kSuffixCrc, length);
+        EXPECT_EQ(absl::RemoveCrc32cSuffix(combined, kSuffixCrc, length), seed);
+      }
+    }
+  }
+
+  // Known golden pairs matching ExtendByZeroesAllLengthBits in reverse.
+  const std::array<std::tuple<uint64_t, absl::crc32c_t>, 5> kTestCases = {{
+      {0, absl::crc32c_t(0xc99465aa)},
+      {std::numeric_limits<uint32_t>::max(), absl::crc32c_t(0x9b1d5aaa)},
+      {0x12345678, absl::crc32c_t(0xcf0e9553)},
+      {std::numeric_limits<uint64_t>::max(), absl::crc32c_t(0xf5bff489)},
+      {0x12345678abcdefff, absl::crc32c_t(0xaa1ffb0b)},
+  }};
+  for (const auto& test_case : kTestCases) {
+    const uint64_t length = std::get<0>(test_case);
+    const absl::crc32c_t extended_crc = std::get<1>(test_case);
+    SCOPED_TRACE(length);
+    if (length > std::numeric_limits<size_t>::max()) {
+      // On 32-bit platforms, 64-bit lengths cannot be used or tested.
+      continue;
+    }
+    EXPECT_EQ(absl::crc_internal::UnextendCrc32cByZeroes(
+                  extended_crc, static_cast<size_t>(length)),
+              kBaseCrc);
+  }
+
+  // Exhaustive small lengths (0..256) against direct byte-level CRC32C.
+  const std::string data = TestString(256 + 17);
+  for (size_t suffix_len = 0; suffix_len <= 256; ++suffix_len) {
+    const size_t prefix_len = suffix_len % 17;
+    const absl::string_view full =
+        absl::string_view(data).substr(0, prefix_len + suffix_len);
+    const absl::string_view prefix = full.substr(0, prefix_len);
+    const absl::string_view suffix = full.substr(prefix_len);
+    SCOPED_TRACE(suffix_len);
+    EXPECT_EQ(absl::RemoveCrc32cSuffix(absl::ComputeCrc32c(full),
+                                       absl::ComputeCrc32c(suffix), suffix_len),
+              absl::ComputeCrc32c(prefix));
+  }
+
+  // Deterministic multi-nibble stress test across full size_t range.
+  uint64_t state = 0x243f6a8885a308d3ULL;
+  auto next_u64 = [&state]() {
+    state += 0x9e3779b97f4a7c15ULL;
+    uint64_t z = state;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+  };
+  for (int i = 0; i < 1000; ++i) {
+    const absl::crc32c_t seed{static_cast<uint32_t>(next_u64())};
+    const absl::crc32c_t suffix_crc{static_cast<uint32_t>(next_u64())};
+    const size_t length = static_cast<size_t>(next_u64());
+    const absl::crc32c_t combined =
+        absl::ConcatCrc32c(seed, suffix_crc, length);
+    ASSERT_EQ(absl::RemoveCrc32cSuffix(combined, suffix_crc, length), seed);
+    const absl::crc32c_t extended = absl::ExtendCrc32cByZeroes(seed, length);
+    ASSERT_EQ(absl::crc_internal::UnextendCrc32cByZeroes(extended, length),
+              seed);
+  }
+}
+
 TEST(CRC32C, Concat) {
   std::string hello = "Hello, ";
   std::string world = "world!";
