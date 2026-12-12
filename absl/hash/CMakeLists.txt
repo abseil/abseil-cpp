@@ -25,6 +25,7 @@ absl_cc_library(
   COPTS
     ${ABSL_DEFAULT_COPTS}
   DEPS
+    absl::base_cpu_detect
     absl::bits
     absl::city
     absl::config
@@ -203,6 +204,11 @@ absl_cc_test(
   COPTS
     ${ABSL_TEST_COPTS}
   DEPS
+    absl::base_cpu_detect
+    absl::config
+    absl::core_headers
+    absl::cord
+    absl::cord_test_helpers
     absl::hash
     absl::string_view
     absl::strings

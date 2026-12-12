@@ -1012,11 +1012,33 @@ ABSL_ATTRIBUTE_PURE_FUNCTION uint64_t
 CombineLargeContiguousImplOn32BitLengthGt8(uint64_t state,
                                            const unsigned char* first,
                                            size_t len);
-ABSL_INTERNAL_PRESERVE_MOST ABSL_ATTRIBUTE_PURE_FUNCTION ABSL_ATTRIBUTE_NOINLINE
-    uint64_t
+// When hardware AES is dispatched at runtime (because compile-time flags do not
+// guarantee AES instructions), the very first call to
+// `CombineLargeContiguousImplOn64BitLengthGt32` lazily caches CPU capabilities
+// via an atomic store and `cpu_detect`. Omit `ABSL_ATTRIBUTE_PURE_FUNCTION`
+// (`[[gnu::pure]]` / LLVM `memory(read)`) on those builds so the definition
+// never violates the read-only purity contract. Static AES and portable-only
+// builds perform zero writes and keep `ABSL_ATTRIBUTE_PURE_FUNCTION`.
+#if !defined(__CUDA_ARCH__) && !defined(__ILP32__) && !defined(_M_ARM64EC) && \
+    !defined(__arm64ec__) &&                                                  \
+    (((defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)) &&        \
+      defined(ABSL_INTERNAL_HAVE_SSE2) && !defined(__AES__) &&                \
+      (ABSL_HAVE_CPP_ATTRIBUTE(gnu::target) || ABSL_HAVE_ATTRIBUTE(target) || \
+       (defined(_MSC_VER) && !defined(__clang__)))) ||                        \
+     ((defined(__aarch64__) || defined(__arm64__)) &&                         \
+      defined(ABSL_INTERNAL_HAVE_ARM_NEON) && !defined(__ARM_FEATURE_AES) &&  \
+      !defined(__ARM_FEATURE_CRYPTO) && !defined(__APPLE__) &&                \
+      (defined(__clang__) || defined(__GNUC__))))
+#define ABSL_HASH_INTERNAL_LARGE_PURE_FUNCTION
+#else
+#define ABSL_HASH_INTERNAL_LARGE_PURE_FUNCTION ABSL_ATTRIBUTE_PURE_FUNCTION
+#endif
+ABSL_INTERNAL_PRESERVE_MOST ABSL_HASH_INTERNAL_LARGE_PURE_FUNCTION
+    ABSL_ATTRIBUTE_NOINLINE uint64_t
     CombineLargeContiguousImplOn64BitLengthGt32(uint64_t state,
                                                 const unsigned char* first,
                                                 size_t len);
+#undef ABSL_HASH_INTERNAL_LARGE_PURE_FUNCTION
 
 ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint64_t CombineSmallContiguousImpl(
     uint64_t state, const unsigned char* first, size_t len) {

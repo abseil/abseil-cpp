@@ -50,6 +50,7 @@ cc_library(
         ":weakly_mixed_integer",
         "//absl/base:config",
         "//absl/base:core_headers",
+        "//absl/base:cpu_detect",  # build_cleaner: keep
         "//absl/base:endian",
         "//absl/base:prefetch",
         "//absl/container:fixed_array",
@@ -250,7 +251,12 @@ cc_test(
     visibility = ["//visibility:private"],
     deps = [
         ":hash",
+        "//absl/base:config",
+        "//absl/base:core_headers",
+        "//absl/base:cpu_detect",  # build_cleaner: keep
         "//absl/strings",
+        "//absl/strings:cord",
+        "//absl/strings:cord_test_helpers",
         "//absl/strings:string_view",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
