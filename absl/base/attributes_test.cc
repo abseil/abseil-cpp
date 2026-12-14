@@ -14,6 +14,7 @@
 
 #include "absl/base/attributes.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 #include <utility>
@@ -73,6 +74,29 @@ TEST(Attributes, UnsafeBuffers) {
   ABSL_UNSAFE_BUFFERS(int* p3 = buffer + offset; p3[0] = 1;)
   EXPECT_EQ(buffer[1], 1);
 }
+
+#if ABSL_HAVE_CPP_ATTRIBUTE(clang::unsafe_buffer_usage_in_container)
+#pragma clang diagnostic push
+#pragma clang diagnostic error "-Wunsafe-buffer-usage-in-container"
+#endif
+
+TEST(Attributes, UnsafeContainerConstructor) {
+  struct IntSpan {
+    ABSL_ATTRIBUTE_UNSAFE_CONTAINER_CONSTRUCTOR
+    IntSpan(int* p, size_t n) : ptr(p), size(n) {}
+
+    int* ptr;
+    size_t size;
+  };
+  int buffer[3] = {0};
+  IntSpan span(buffer, 3);
+  EXPECT_EQ(span.ptr, buffer);
+  EXPECT_EQ(span.size, 3u);
+}
+
+#if ABSL_HAVE_CPP_ATTRIBUTE(clang::unsafe_buffer_usage_in_container)
+#pragma clang diagnostic pop
+#endif
 
 ABSL_ATTRIBUTE_NOINLINE void MustTailVoidCallee(int* out, int x) { *out = x; }
 
