@@ -56,6 +56,17 @@
 namespace absl {
 ABSL_NAMESPACE_BEGIN
 namespace log_internal {
+
+// Force-inline wrappers only in NDEBUG builds. In unoptimized debug builds,
+// compilers still inline always_inline functions without reusing stack slots
+// across non-overlapping scopes, which inflates callers' stack frames for
+// every LOG/CHECK callsite.
+#ifdef NDEBUG
+#define ABSL_LOG_INTERNAL_INLINE_IN_OPT ABSL_ATTRIBUTE_ALWAYS_INLINE
+#else
+#define ABSL_LOG_INTERNAL_INLINE_IN_OPT
+#endif
+
 constexpr int kLogMessageBufferSize = 15000;
 
 enum class StructuredStringType;
@@ -68,23 +79,24 @@ class LogMessage {
 
   // Used for `LOG`.  Taking `const char *` instead of `string_view` keeps
   // callsites a little bit smaller at the cost of doing `strlen` at runtime.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage(const char* absl_nonnull file,
-                                          int line, absl::LogSeverity severity)
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage(const char* absl_nonnull file,
+                                             int line,
+                                             absl::LogSeverity severity)
       : data_(LogMessageData::Create(file, line, severity)) {}
   // Used for FFI integrations that don't have a NUL-terminated string.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage(absl::string_view file, int line,
-                                          absl::LogSeverity severity)
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage(absl::string_view file, int line,
+                                             absl::LogSeverity severity)
       : data_(LogMessageData::Create(file, line, severity)) {}
   // These constructors are slightly smaller/faster to call; the severity is
   // curried into the function pointer.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage(const char* absl_nonnull file,
-                                          int line, InfoTag)
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage(const char* absl_nonnull file,
+                                             int line, InfoTag)
       : data_(LogMessageData::CreateInfo(file, line)) {}
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage(const char* absl_nonnull file,
-                                          int line, WarningTag)
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage(const char* absl_nonnull file,
+                                             int line, WarningTag)
       : data_(LogMessageData::CreateWarning(file, line)) {}
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage(const char* absl_nonnull file,
-                                          int line, ErrorTag)
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage(const char* absl_nonnull file,
+                                             int line, ErrorTag)
       : data_(LogMessageData::CreateError(file, line)) {}
   LogMessage(const LogMessage&) = delete;
   LogMessage& operator=(const LogMessage&) = delete;
@@ -96,20 +108,20 @@ class LogMessage {
 
   // Overrides the location inferred from the callsite.  The string pointed to
   // by `file` must be valid until the end of the statement.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& AtLocation(absl::string_view file,
-                                                      int line) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& AtLocation(absl::string_view file,
+                                                         int line) {
     data_->AtLocation(file, line);
     return *this;
   }
   // `loc` doesn't default to `absl::SourceLocation::current()` here since the
   // callsite is already the default location for `LOG` statements.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& AtLocation(
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& AtLocation(
       absl::SourceLocation loc) {
     return AtLocation(loc.file_name(), static_cast<int>(loc.line()));
   }
   // Omits the prefix from this line.  The prefix includes metadata about the
   // logged data such as source code location and timestamp.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& NoPrefix() {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& NoPrefix() {
     data_->NoPrefix();
     return *this;
   }
@@ -120,23 +132,24 @@ class LogMessage {
   // make use of the `absl::LogSink::verbosity()` value.  The value
   // `absl::LogEntry::kNoVerbosityLevel` can be specified to mark the message
   // not verbose.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& WithVerbosity(int verbose_level) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& WithVerbosity(int verbose_level) {
     data_->WithVerbosity(verbose_level);
     return *this;
   }
   // Uses the specified timestamp instead of one collected in the constructor.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& WithTimestamp(absl::Time timestamp) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& WithTimestamp(
+      absl::Time timestamp) {
     data_->WithTimestamp(timestamp);
     return *this;
   }
   // Uses the specified thread ID instead of one collected in the constructor.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& WithThreadID(
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& WithThreadID(
       absl::LogEntry::tid_t tid) {
     data_->WithThreadID(tid);
     return *this;
   }
   // Copies all metadata (but no data) from the specified `absl::LogEntry`.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& WithMetadataFrom(
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& WithMetadataFrom(
       const absl::LogEntry& entry) {
     data_->WithMetadataFrom(entry);
     return *this;
@@ -144,26 +157,26 @@ class LogMessage {
   // Appends to the logged message a colon, a space, a textual description of
   // the current value of `errno` (as by strerror(3)), and the numerical value
   // of `errno`.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& WithPerror() {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& WithPerror() {
     data_->WithPerror();
     return *this;
   }
   // Sends this message to `*sink` in addition to whatever other sinks it would
   // otherwise have been sent to.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& ToSinkAlso(
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& ToSinkAlso(
       absl::LogSink* absl_nonnull sink) {
     data_->ToSinkAlso(sink);
     return *this;
   }
   // Sends this message to `*sink` and no others.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& ToSinkOnly(
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& ToSinkOnly(
       absl::LogSink* absl_nonnull sink) {
     data_->ToSinkOnly(sink);
     return *this;
   }
 
   // Don't call this method from outside this library.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& InternalStream() { return *this; }
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& InternalStream() { return *this; }
 
   // By-value overloads for small, common types let us overlook common failures
   // to define globals and static data members (i.e. in a .cc file).
@@ -171,68 +184,69 @@ class LogMessage {
   // NOLINTBEGIN(runtime/int)
   // NOLINTBEGIN(google-runtime-int)
   // clang-format off:  The CUDA toolchain cannot handle these <<<'s
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(char v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(char v) {
     data_->Stream(v);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(signed char v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(signed char v) {
     data_->Stream(v);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(unsigned char v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(unsigned char v) {
     data_->Stream(v);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(signed short v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(signed short v) {
     data_->Stream(v);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(signed int v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(signed int v) {
     data_->Stream(v);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(signed long v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(signed long v) {
     data_->Stream(v);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(signed long long v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(signed long long v) {
     data_->Stream(v);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(unsigned short v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(unsigned short v) {
     data_->Stream(v);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(unsigned int v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(unsigned int v) {
     data_->Stream(v);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(unsigned long v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(unsigned long v) {
     data_->Stream(v);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(unsigned long long v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(unsigned long long v) {
     data_->Stream(v);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(void* absl_nullable v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(
+      void* absl_nullable v) {
     data_->Stream(v);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(
       const void* absl_nullable v) {
     data_->Stream(v);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(float v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(float v) {
     data_->Stream(v);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(double v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(double v) {
     data_->Stream(v);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(bool v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(bool v) {
     data_->Stream(v);
     return *this;
   }
@@ -241,50 +255,51 @@ class LogMessage {
   // NOLINTEND(runtime/int)
 
   // These overloads are more efficient since no `ostream` is involved.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(const std::string& v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(const std::string& v) {
     data_->CopyToEncodedBuffer<StringType::kNotLiteral>(v);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(absl::string_view v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(absl::string_view v) {
     data_->CopyToEncodedBuffer<StringType::kNotLiteral>(v);
     return *this;
   }
 
   // Wide string overloads (since std::ostream does not provide them).
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(const std::wstring& v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(
+      const std::wstring& v) {
     data_->CopyToEncodedBuffer<StringType::kNotLiteral>(std::wstring_view(v));
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(std::wstring_view v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(std::wstring_view v) {
     data_->CopyToEncodedBuffer<StringType::kNotLiteral>(v);
     return *this;
   }
   // `const wchar_t*` is handled by `operator<< <const wchar_t*>`.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(
       wchar_t* absl_nullable v) {
     data_->StreamNullWCharPtr(v);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(wchar_t v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(wchar_t v) {
     data_->CopyToEncodedBuffer<StringType::kNotLiteral>(
         std::wstring_view(&v, 1));
     return *this;
   }
 
   // Overload for absl::SourceLocation or the std::source_location alias.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(
       const absl::SourceLocation& loc) {
     data_->StreamSourceLocation(loc);
     return *this;
   }
 
   // Handle stream manipulators e.g. std::endl.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(
       std::ostream& (*absl_nonnull m)(std::ostream& os)) {
     data_->Stream(m);
     return *this;
   }
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(
       std::ios_base& (*absl_nonnull m)(std::ios_base& os)) {
     data_->Stream(m);
     return *this;
@@ -293,16 +308,17 @@ class LogMessage {
   // Literal strings.  This allows us to record C string literals as literals in
   // the logging.proto.Value.
   //
-  // Force-inlined to avoid per-`SIZE` template instantiations in cold blocks;
-  // passing `const char*` keeps callsites smaller at the cost of doing `strlen`
-  // at runtime.
+  // Force-inlined in NDEBUG builds to avoid per-`SIZE` template instantiations
+  // in cold blocks; passing `const char*` keeps callsites smaller at the cost
+  // of doing `strlen` at runtime.
   template <int SIZE>
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(const char (&buf)[SIZE]) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(
+      const char (&buf)[SIZE]) {
     data_->CopyToEncodedBuffer<StringType::kLiteral>(buf);
     return *this;
   }
   template <int SIZE>
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(
       const wchar_t (&buf)[SIZE]) {
     data_->CopyToEncodedBuffer<StringType::kLiteral>(buf);
     return *this;
@@ -310,7 +326,7 @@ class LogMessage {
 
   // This prevents non-const `char[]` arrays from looking like literals.
   template <int SIZE>
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(char (&buf)[SIZE]) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(char (&buf)[SIZE]) {
     data_->CopyToEncodedBuffer<StringType::kNotLiteral>(buf);
     return *this;
   }
@@ -320,13 +336,13 @@ class LogMessage {
   // Types that don't support `AbslStringify()` but do support streaming into a
   // `std::ostream&` are serialized that way.
   template <typename T>
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessage& operator<<(const T& v) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& operator<<(const T& v) {
     data_->Stream<const T&>(v);
     return *this;
   }
 
   // Dispatches the completed `absl::LogEntry` to applicable `absl::LogSink`s.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE void Flush() { data_->Flush(); }
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT void Flush() { data_->Flush(); }
 
   // Note: We explicitly do not support `operator<<` for non-const references
   // because it breaks logging of non-integer bitfield types (i.e., enums).
@@ -465,7 +481,7 @@ class LogMessage {
     std::array<char, kLogMessageBufferSize> string_buf_;
   };
 
-  ABSL_ATTRIBUTE_ALWAYS_INLINE explicit LogMessage(
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT explicit LogMessage(
       LogMessageData* absl_nonnull data)
       : data_(data) {}
 
@@ -506,12 +522,14 @@ class LogMessage {
   };
 
   template <StringType str_type>
-  ABSL_ATTRIBUTE_ALWAYS_INLINE void CopyToEncodedBuffer(absl::string_view str) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT void CopyToEncodedBuffer(
+      absl::string_view str) {
     data_->CopyToEncodedBuffer<str_type>(str);
   }
   template <StringType str_type>
-  ABSL_ATTRIBUTE_ALWAYS_INLINE void CopyToEncodedBufferWithStructuredProtoField(
-      StructuredProtoField field, absl::string_view str) {
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT void
+  CopyToEncodedBufferWithStructuredProtoField(StructuredProtoField field,
+                                              absl::string_view str) {
     data_->CopyToEncodedBufferWithStructuredProtoField<str_type>(field, str);
   }
 
@@ -529,7 +547,7 @@ class LogMessage {
 // This specialization ensures the array template now correctly processes
 // literals.
 template <>
-ABSL_ATTRIBUTE_ALWAYS_INLINE inline LogMessage& LogMessage::operator<< <
+ABSL_LOG_INTERNAL_INLINE_IN_OPT inline LogMessage& LogMessage::operator<< <
     const wchar_t*>(
     const wchar_t* absl_nullable const& v) {
   data_->StreamNullWCharPtr(v);
@@ -629,10 +647,10 @@ extern template void LogMessage::LogMessageData::CopyToEncodedBuffer<
 // message.
 class LogMessageFatal final : public LogMessage {
  public:
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessageFatal(const char* absl_nonnull file,
-                                               int line)
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessageFatal(const char* absl_nonnull file,
+                                                  int line)
       : LogMessage(file, line, absl::LogSeverity::kFatal) {}
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessageFatal(
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessageFatal(
       const char* absl_nonnull file, int line,
       const char* absl_nonnull failure_msg)
       : LogMessage(LogMessageData::CreateFatal(file, line, failure_msg)) {}
@@ -644,7 +662,7 @@ class LogMessageFatal final : public LogMessage {
 // for DLOG(FATAL) variants.
 class LogMessageDebugFatal final : public LogMessage {
  public:
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessageDebugFatal(
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessageDebugFatal(
       const char* absl_nonnull file, int line)
       : LogMessage(file, line, absl::LogSeverity::kFatal) {}
   ~LogMessageDebugFatal();
@@ -655,7 +673,7 @@ class LogMessageQuietlyDebugFatal final : public LogMessage {
   // DLOG(QFATAL) calls this instead of LogMessageQuietlyFatal to make sure the
   // destructor is not [[noreturn]] even if this is always FATAL as this is only
   // invoked when DLOG() is enabled.
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessageQuietlyDebugFatal(
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessageQuietlyDebugFatal(
       const char* absl_nonnull file, int line)
       : LogMessage(LogMessageData::CreateQuietlyFatal(file, line)) {}
   ~LogMessageQuietlyDebugFatal();
@@ -664,16 +682,18 @@ class LogMessageQuietlyDebugFatal final : public LogMessage {
 // Used for LOG(QFATAL) to make sure it's properly understood as [[noreturn]].
 class LogMessageQuietlyFatal final : public LogMessage {
  public:
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessageQuietlyFatal(
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessageQuietlyFatal(
       const char* absl_nonnull file, int line)
       : LogMessage(LogMessageData::CreateQuietlyFatal(file, line)) {}
-  ABSL_ATTRIBUTE_ALWAYS_INLINE LogMessageQuietlyFatal(
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessageQuietlyFatal(
       const char* absl_nonnull file, int line,
       const char* absl_nonnull failure_msg)
       : LogMessage(
             LogMessageData::CreateQuietlyFatal(file, line, failure_msg)) {}
   [[noreturn]] ~LogMessageQuietlyFatal();
 };
+
+#undef ABSL_LOG_INTERNAL_INLINE_IN_OPT
 
 }  // namespace log_internal
 ABSL_NAMESPACE_END
