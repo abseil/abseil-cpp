@@ -516,6 +516,18 @@ absl_cc_test(
 
 absl_cc_test(
   NAME
+    preprocessor_test
+  SRCS
+    "internal/preprocessor_test.cc"
+  COPTS
+    ${ABSL_TEST_COPTS}
+  DEPS
+    absl::preprocessor
+    GTest::gtest_main
+)
+
+absl_cc_test(
+  NAME
     throw_delegate_test
   SRCS
     "throw_delegate_test.cc"
