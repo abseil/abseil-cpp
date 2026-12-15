@@ -70,7 +70,6 @@ absl_cc_test(
   DEPS
     absl::bits
     absl::cord_test_helpers
-    absl::core_headers
     absl::flat_hash_map
     absl::flat_hash_set
     absl::hash
