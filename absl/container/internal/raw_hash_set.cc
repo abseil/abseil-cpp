@@ -1313,6 +1313,17 @@ struct BackingArrayPtrs {
   void* slots;
 };
 
+BackingArrayPtrs InitBackingArrayPtrs(CommonFields& common, char* mem,
+                                      const RawHashSetLayout& layout) {
+  const GenerationType old_generation = common.generation();
+  common.set_generation_ptr(
+      reinterpret_cast<GenerationType*>(mem + layout.generation_offset()));
+  common.set_generation(NextGeneration(old_generation));
+
+  return {reinterpret_cast<ctrl_t*>(mem + layout.control_offset()),
+          mem + layout.slot_offset()};
+}
+
 BackingArrayPtrs AllocBackingArray(
     CommonFields& common, const AllocPolicy& __restrict policy,
     const RawHashSetLayout& layout) {
@@ -1324,13 +1335,7 @@ BackingArrayPtrs AllocBackingArray(
                                  std::allocator<char>>(&common,
                                                        layout.alloc_size())
           : CustomAllocate(layout.alloc_size(), policy, common));
-  const GenerationType old_generation = common.generation();
-  common.set_generation_ptr(
-      reinterpret_cast<GenerationType*>(mem + layout.generation_offset()));
-  common.set_generation(NextGeneration(old_generation));
-
-  return {reinterpret_cast<ctrl_t*>(mem + layout.control_offset()),
-          mem + layout.slot_offset()};
+  return InitBackingArrayPtrs(common, mem, layout);
 }
 
 BackingArrayPtrs AllocBackingArray(
@@ -1343,26 +1348,35 @@ BackingArrayPtrs AllocBackingArray(
                        has_infoz, blocked_element_count));
 }
 
-void ResizeEmptyNonAllocatedTableImpl(
+BackingArrayPtrs AllocBackingArrayMaybeSizeReturning(
     CommonFields& common, const AllocPolicy& __restrict policy,
-    size_t new_capacity, size_t blocked_element_count, bool force_infoz) {
+    size_t& new_capacity, size_t slot_size, bool has_infoz,
+    size_t blocked_element_count,
+    [[maybe_unused]] bool allow_size_returning_new) {
+  return AllocBackingArray(common, policy, new_capacity, slot_size, has_infoz,
+                           blocked_element_count);
+}
+
+void ResizeEmptyNonAllocatedTableImpl(CommonFields& common,
+                                      const AllocPolicy& __restrict policy,
+                                      size_t new_capacity,
+                                      size_t blocked_element_count,
+                                      bool force_infoz,
+                                      bool allow_size_returning_new = false) {
   ABSL_SWISSTABLE_ASSERT(IsValidCapacity(new_capacity));
   ABSL_SWISSTABLE_ASSERT(new_capacity > policy.soo_capacity());
   ABSL_SWISSTABLE_ASSERT(!force_infoz || policy.soo_enabled);
   ABSL_SWISSTABLE_ASSERT(common.capacity() == policy.soo_capacity());
   ABSL_SWISSTABLE_ASSERT(common.empty());
   const size_t slot_size = policy.slot_size;
-  const size_t slot_align_mask = policy.slot_align_mask;
-  common.set_capacity(new_capacity);
-  common.init_blocked_element_count(blocked_element_count);
   const bool has_infoz = policy.is_hashtablez_enabled &&
                          (force_infoz || ShouldSampleNextTable());
 
-  const auto [new_ctrl, new_slots] =
-      AllocBackingArray(common, policy,
-                        RawHashSetLayout(new_capacity, slot_size,
-                                         slot_align_mask, has_infoz,
-                                         blocked_element_count));
+  const auto [new_ctrl, new_slots] = AllocBackingArrayMaybeSizeReturning(
+      common, policy, new_capacity, slot_size, has_infoz, blocked_element_count,
+      allow_size_returning_new);
+  common.set_capacity(new_capacity);
+  common.init_blocked_element_count(blocked_element_count);
   common.set_control(new_ctrl);
   common.set_size_to_zero();
   common.generate_new_seed(has_infoz);
@@ -1420,7 +1434,8 @@ void AssertResizeTableWithSeedChangePreconditions(
 //   2. `common.capacity() > policy.soo_capacity()` OR `!common.empty()`.
 ABSL_ATTRIBUTE_NOINLINE void ResizeTableWithSeedChangeImpl(
     CommonFields& common, const PolicyFunctions& __restrict policy,
-    size_t new_capacity, bool force_sample_soo) {
+    size_t new_capacity, bool force_sample_soo,
+    bool allow_size_returning_new = false) {
   const AllocPolicy& alloc_policy = *policy.alloc_policy;
   AssertResizeTableWithSeedChangePreconditions(common, alloc_policy,
                                                new_capacity, force_sample_soo);
@@ -1451,11 +1466,11 @@ ABSL_ATTRIBUTE_NOINLINE void ResizeTableWithSeedChangeImpl(
   const size_t old_blocked_element_count = common.blocked_element_count();
   const size_t slot_size = policy.slot_size;
 
+  const auto [new_ctrl, new_slots] = AllocBackingArrayMaybeSizeReturning(
+      common, alloc_policy, new_capacity, slot_size, has_infoz,
+      /*blocked_element_count=*/0, allow_size_returning_new);
   common.set_capacity(new_capacity);
   common.set_blocked_element_count_to_zero();
-  const auto [new_ctrl, new_slots] =
-      AllocBackingArray(common, alloc_policy, new_capacity, slot_size,
-                        has_infoz, /*blocked_element_count=*/0);
   common.generate_new_seed(has_infoz);
   ResetCtrl(new_capacity, new_ctrl, new_slots, slot_size,
             /*blocked_element_count=*/0);
@@ -2051,11 +2066,11 @@ void* GrowToNextCapacityAndPrepareInsert(
   }
   ABSL_ASSUME(new_capacity > kMaxSmallCapacity);
 
-  const auto [new_ctrl, new_slots] = AllocBackingArray(
+  const auto [new_ctrl, new_slots] = AllocBackingArrayMaybeSizeReturning(
       common, alloc_policy, new_capacity, slot_size, common.has_infoz(),
-      /*blocked_element_count=*/0);
-  // Read old `common` fields after `AllocBackingArray` to avoid spilling them
-  // across the call.
+      /*blocked_element_count=*/0, /*allow_size_returning_new=*/is_non_pow2);
+  // Read old `common` fields after allocation to avoid spilling them across
+  // the call.
   ctrl_t* old_ctrl = common.control();
   void* old_slots = common.slot_array(old_capacity);
   size_t old_blocked_element_count = common.blocked_element_count();
@@ -2361,11 +2376,11 @@ size_t BlockedElementCountForReservedTable(size_t capacity,
 
 void ReserveEmptyNonAllocatedTableWithCapacity(
     CommonFields& common, const AllocPolicy& __restrict alloc_policy,
-    size_t new_capacity, size_t new_size) {
+    size_t new_capacity, size_t new_size, bool allow_size_returning_new) {
   ResizeEmptyNonAllocatedTableImpl(
       common, alloc_policy, new_capacity,
       BlockedElementCountForReservedTable(new_capacity, new_size),
-      /*force_infoz=*/false);
+      /*force_infoz=*/false, allow_size_returning_new);
   // This is after resize, to ensure that we have completed the allocation
   // and have potentially sampled the hashtable.
   if (common.has_infoz()) {
@@ -2385,7 +2400,8 @@ void ReserveEmptyNonAllocatedTableToFitNewSize(
   ValidateMaxSize(new_size, policy.alloc_policy->key_size, policy.slot_size);
   ABSL_ASSUME(new_size > 0);
   ReserveEmptyNonAllocatedTableWithCapacity(
-      common, *policy.alloc_policy, ReservedSizeToCapacity(new_size), new_size);
+      common, *policy.alloc_policy, ReservedSizeToCapacity(new_size), new_size,
+      /*allow_size_returning_new=*/true);
 }
 
 // Type erased version of raw_hash_set::reserve for tables that have an
@@ -2405,7 +2421,8 @@ ABSL_ATTRIBUTE_NOINLINE void ReserveAllocatedTable(
   // TODO(b/382423690): consider using GrowToNextCapacity, when applicable.
   ResizeTableWithSeedChangeImpl(common, policy,
                                 ReservedSizeToCapacity(new_size),
-                                /*force_sample_soo=*/false);
+                                /*force_sample_soo=*/false,
+                                /*allow_size_returning_new=*/true);
   if (common.has_infoz()) {
     ReportReserveToInfoz(common, new_size);
   }
@@ -2569,10 +2586,12 @@ void Rehash(CommonFields& common, const PolicyFunctions& __restrict policy,
       ResizeEmptyNonAllocatedTableImpl(common, *policy.alloc_policy,
                                        new_capacity,
                                        /*blocked_element_count=*/0,
-                                       /*force_infoz=*/false);
+                                       /*force_infoz=*/false,
+                                       /*allow_size_returning_new=*/true);
     } else {
       ResizeTableWithSeedChangeImpl(common, policy, new_capacity,
-                                    /*force_sample_soo=*/false);
+                                    /*force_sample_soo=*/false,
+                                    /*allow_size_returning_new=*/true);
     }
   }
   // This is after resize, to ensure that we have completed the allocation and
@@ -2658,8 +2677,9 @@ void Copy(CommonFields& common, const PolicyFunctions& __restrict policy,
     if (soo_enabled) {
       common.set_full_soo();
     } else {
-      ReserveEmptyNonAllocatedTableWithCapacity(common, alloc_policy,
-                                                SizeToCapacity(1), 1);
+      ReserveEmptyNonAllocatedTableWithCapacity(
+          common, alloc_policy, SizeToCapacity(1), 1,
+          /*allow_size_returning_new=*/false);
       IncrementSmallSizeNonSoo(common, alloc_policy);
     }
     const size_t other_capacity = other.capacity();
@@ -2687,7 +2707,8 @@ void Copy(CommonFields& common, const PolicyFunctions& __restrict policy,
 
   // Copies use power-of-two capacity (`SizeToCapacity`).
   ReserveEmptyNonAllocatedTableWithCapacity(common, alloc_policy,
-                                            SizeToCapacity(size), size);
+                                            SizeToCapacity(size), size,
+                                            /*allow_size_returning_new=*/false);
   const size_t blocked_element_count = common.blocked_element_count();
   auto infoz = common.infoz();
   const size_t other_cap = other.capacity();

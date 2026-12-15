@@ -1343,6 +1343,39 @@ class RawHashSetLayout {
   // array.
   size_t alloc_size() const { return alloc_size_; }
 
+  // Returns the largest multiple of 16 additional slots that fit within
+  // `max_alloc_bytes` beyond `alloc_size()`.
+  //
+  // Requires:
+  //   - `this` was constructed with
+  //     `capacity > kNonPowerOfTwoReserveThreshold`, `slot_align_mask < 16`,
+  //     `blocked_element_count == 0`, and the same `slot_size`.
+  //   - `max_alloc_bytes >= alloc_size()`.
+  size_t MaxExtraCapacityForAllocatedBytes(size_t max_alloc_bytes,
+                                           size_t slot_size) const {
+    static_assert(kNonPowerOfTwoReserveThreshold + 1 >= kMinCapacityWithSizeHi);
+    ABSL_SWISSTABLE_ASSERT(max_alloc_bytes >= alloc_size_);
+    const size_t extra_bytes = max_alloc_bytes - alloc_size_;
+    const size_t bytes_per_group = 16 * (slot_size + 1);
+    if (extra_bytes < bytes_per_group) return 0;
+    return 16 * (extra_bytes / bytes_per_group);
+  }
+
+  // Expands the layout in place by `extra_capacity` (a multiple of 16).
+  //
+  // Requires the same preconditions as `MaxExtraCapacityForAllocatedBytes`, and
+  // `alloc_size() + extra_capacity * (slot_size + 1)` must not overflow. Above
+  // `kNonPowerOfTwoReserveThreshold`, `MetadataBeforeControlSize` is constant
+  // and `slot_align_mask + 1` divides 16, so adding `extra_capacity` slots
+  // leaves `control_offset_` and `generation_offset_` unchanged while shifting
+  // `slot_offset_` by `extra_capacity` and growing `alloc_size_` by
+  // `extra_capacity * (slot_size + 1)`.
+  void AddCapacity(size_t extra_capacity, size_t slot_size) {
+    ABSL_SWISSTABLE_ASSERT((extra_capacity & 15) == 0);
+    slot_offset_ += extra_capacity;
+    alloc_size_ += extra_capacity * (slot_size + 1);
+  }
+
  private:
   explicit RawHashSetLayout(uninitialized_tag_t) {}
 
