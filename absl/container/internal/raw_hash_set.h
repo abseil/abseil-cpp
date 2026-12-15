@@ -196,6 +196,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <typeindex>
@@ -229,7 +230,6 @@
 #include "absl/meta/type_traits.h"
 #include "absl/numeric/bits.h"
 #include "absl/numeric/int128.h"
-#include "absl/strings/string_view.h"
 #include "absl/utility/utility.h"
 
 #if ABSL_INTERNAL_CPLUSPLUS_LANG >= 202002L
@@ -4718,7 +4718,7 @@ class raw_hash_set : public raw_hash_set_base {
             bool IsStringHashEqAndConvertibleToStringView =
                 std::is_same_v<hasher, absl::container_internal::StringHash> &&
                 std::is_same_v<key_equal, absl::container_internal::StringEq> &&
-                std::is_convertible_v<const RemoveCvrefK&, absl::string_view>,
+                std::is_convertible_v<const RemoveCvrefK&, std::string_view>,
             class Ptr = std::remove_pointer_t<key_type>*,
             class ConstPtr = const std::remove_pointer_t<key_type>*,
             bool IsPointerHashEqAndConvertibleToPtr =
@@ -4727,7 +4727,7 @@ class raw_hash_set : public raw_hash_set_base {
                 std::is_same_v<key_equal, typename HashEq<Ptr>::Eq> &&
                 std::is_convertible_v<const RemoveCvrefK&, ConstPtr>>
   using FindLargeKey = KeyParam<std::conditional_t<
-      IsStringHashEqAndConvertibleToStringView, absl::string_view,
+      IsStringHashEqAndConvertibleToStringView, std::string_view,
       std::conditional_t<IsPointerHashEqAndConvertibleToPtr, ConstPtr,
                          RemoveCvrefK>>>;
 
