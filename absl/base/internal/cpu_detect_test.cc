@@ -60,9 +60,14 @@ TEST(CpuDetectTest, GetCpuFeaturesIsConsistentAcrossCalls) {
   EXPECT_EQ(a.num_contexts_per_cpu, NumContextsPerCPU());
 
 #if defined(ABSL_INTERNAL_CPU_DETECT_X86)
+  EXPECT_EQ(a.has_ssse3, b.has_ssse3);
   EXPECT_EQ(a.has_aes, b.has_aes);
   EXPECT_EQ(a.has_avx2, b.has_avx2);
   EXPECT_EQ(a.has_bmi2, b.has_bmi2);
+  EXPECT_EQ(a.has_vaes, b.has_vaes);
+  EXPECT_EQ(a.has_avx512f, b.has_avx512f);
+  EXPECT_EQ(a.has_avx512bw, b.has_avx512bw);
+  EXPECT_EQ(a.has_avx512vl, b.has_avx512vl);
   EXPECT_EQ(SupportsAvx2(), a.has_avx2);
   EXPECT_EQ(SupportsBmi2(), a.has_bmi2);
   EXPECT_EQ(SupportsRandenHwAes(), a.has_aes);
@@ -72,6 +77,7 @@ TEST(CpuDetectTest, GetCpuFeaturesIsConsistentAcrossCalls) {
   EXPECT_EQ(a.has_aes, b.has_aes);
   EXPECT_EQ(a.has_pmull, b.has_pmull);
   EXPECT_EQ(a.has_sha3, b.has_sha3);
+  EXPECT_EQ(a.has_sve2, b.has_sve2);
   EXPECT_EQ(SupportsRandenHwAes(), a.has_neon && a.has_aes);
 #if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
   EXPECT_EQ(SupportsArmCRC32PMULL(), a.has_neon && a.has_crc32 && a.has_pmull);
@@ -116,7 +122,10 @@ TEST(CpuDetectTest, ForeignArchitectureFeaturesAreUnsupported) {
 }
 
 TEST(CpuDetectTest, BaselineArchitectureFeaturesAndImplicationsHold) {
-#if defined(ABSL_INTERNAL_CPU_DETECT_ARM)
+#if defined(ABSL_INTERNAL_CPU_DETECT_X86)
+  const CpuFeatures f = GetCpuFeatures();
+  EXPECT_TRUE(f.has_avx512f || (!f.has_avx512bw && !f.has_avx512vl));
+#elif defined(ABSL_INTERNAL_CPU_DETECT_ARM)
   const CpuFeatures f = GetCpuFeatures();
 #if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
   EXPECT_TRUE(f.has_neon);
@@ -126,7 +135,8 @@ TEST(CpuDetectTest, BaselineArchitectureFeaturesAndImplicationsHold) {
   EXPECT_TRUE(f.has_crc32);
 #endif
 #endif
-  EXPECT_TRUE(f.has_neon || (!f.has_aes && !f.has_pmull && !f.has_sha3));
+  EXPECT_TRUE(f.has_neon ||
+              (!f.has_aes && !f.has_pmull && !f.has_sha3 && !f.has_sve2));
 #elif defined(ABSL_INTERNAL_CPU_DETECT_PPC)
   const CpuFeatures f = GetCpuFeatures();
   EXPECT_TRUE(!f.has_vcrypto || f.has_vsx);
@@ -138,9 +148,18 @@ TEST(CpuDetectTest, BaselineArchitectureFeaturesAndImplicationsHold) {
 TEST(CpuDetectTest, MatchesCompilerBuiltinCpuSupportsOnLinuxX86) {
 #if defined(ABSL_INTERNAL_CPU_DETECT_X86) && defined(__linux__) && \
     (defined(__GNUC__) || ABSL_HAVE_BUILTIN(__builtin_cpu_supports))
+  const CpuFeatures f = GetCpuFeatures();
+  EXPECT_EQ(f.has_ssse3, __builtin_cpu_supports("ssse3") != 0);
   EXPECT_EQ(SupportsRandenHwAes(), __builtin_cpu_supports("aes") != 0);
   EXPECT_EQ(SupportsAvx2(), __builtin_cpu_supports("avx2") != 0);
   EXPECT_EQ(SupportsBmi2(), __builtin_cpu_supports("bmi2") != 0);
+#if (defined(__clang__) && __clang_major__ >= 12) || \
+    (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11)
+  EXPECT_EQ(f.has_vaes, __builtin_cpu_supports("vaes") != 0);
+#endif
+  EXPECT_EQ(f.has_avx512f, __builtin_cpu_supports("avx512f") != 0);
+  EXPECT_EQ(f.has_avx512bw, __builtin_cpu_supports("avx512bw") != 0);
+  EXPECT_EQ(f.has_avx512vl, __builtin_cpu_supports("avx512vl") != 0);
 #else
   GTEST_SKIP();
 #endif
@@ -148,11 +167,13 @@ TEST(CpuDetectTest, MatchesCompilerBuiltinCpuSupportsOnLinuxX86) {
 
 TEST(CpuDetectTest, MatchesCompilerBuiltinCpuSupportsOnLinuxPpc) {
   // glibc 2.23 added PowerPC __builtin_cpu_supports() AT_HWCAP2 support.
-#if defined(ABSL_INTERNAL_CPU_DETECT_PPC) && defined(__linux__) &&        \
-    defined(__GLIBC__) &&                                                 \
-    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 23)) &&       \
-    ((defined(__clang__) && ABSL_HAVE_BUILTIN(__builtin_cpu_supports)) || \
-     defined(__BUILTIN_CPU_SUPPORTS__))
+  // Skip on Clang: Clang emits a relocation against
+  // __parse_hwcap_and_convert_at_platform in .note.GNU-stack that fails to link
+  // with GNU ld >= 2.44 (https://github.com/llvm/llvm-project/issues/251206).
+#if defined(ABSL_INTERNAL_CPU_DETECT_PPC) && defined(__linux__) &&  \
+    defined(__GLIBC__) &&                                           \
+    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 23)) && \
+    !defined(__clang__) && defined(__BUILTIN_CPU_SUPPORTS__)
   const CpuFeatures f = GetCpuFeatures();
   const bool builtin_vsx = __builtin_cpu_supports("vsx") != 0;
   const bool builtin_vcrypto = builtin_vsx &&
@@ -179,6 +200,23 @@ std::vector<uint8_t> EncodeAuxvEntries(
   return bytes;
 }
 
+struct SliceReader {
+  const std::vector<uint8_t>* stream;
+  size_t chunk_size;
+  size_t pos;
+};
+
+std::ptrdiff_t ReadSliceChunk(void* ctx, uint8_t* dst,
+                              size_t max_bytes) noexcept {
+  auto* reader = static_cast<SliceReader*>(ctx);
+  if (reader->pos >= reader->stream->size()) return 0;
+  const size_t n = std::min(
+      {reader->chunk_size, max_bytes, reader->stream->size() - reader->pos});
+  std::memcpy(dst, reader->stream->data() + reader->pos, n);
+  reader->pos += n;
+  return static_cast<std::ptrdiff_t>(n);
+}
+
 template <typename Word>
 void CheckAuxvChunkedParsing() {
   const std::vector<uint8_t> stream = EncodeAuxvEntries<Word>({
@@ -191,34 +229,18 @@ void CheckAuxvChunkedParsing() {
   });
   for (size_t chunk_size : {size_t{1}, size_t{3}, size_t{7}, size_t{16},
                             size_t{64}, size_t{1024}}) {
-    size_t pos = 0;
+    SliceReader reader{&stream, chunk_size, 0};
     Word hwcap = 0;
     Word hwcap2 = 0;
-    cpu_detect_internal::ParseAuxvStream<Word>(
-        [&](uint8_t* dst, size_t max_bytes) noexcept -> std::ptrdiff_t {
-          if (pos >= stream.size()) return 0;
-          const size_t n =
-              std::min({chunk_size, max_bytes, stream.size() - pos});
-          std::memcpy(dst, stream.data() + pos, n);
-          pos += n;
-          return static_cast<std::ptrdiff_t>(n);
-        },
-        &hwcap, &hwcap2);
+    cpu_detect_internal::ParseAuxvStream(&ReadSliceChunk, &reader, &hwcap,
+                                         &hwcap2);
     EXPECT_EQ(hwcap, Word{0x12345678U}) << "chunk_size=" << chunk_size;
     EXPECT_EQ(hwcap2, Word{0x82000001U}) << "chunk_size=" << chunk_size;
 
-    pos = 0;
+    reader.pos = 0;
     Word hwcap_only = 0;
-    cpu_detect_internal::ParseAuxvStream<Word>(
-        [&](uint8_t* dst, size_t max_bytes) noexcept -> std::ptrdiff_t {
-          if (pos >= stream.size()) return 0;
-          const size_t n =
-              std::min({chunk_size, max_bytes, stream.size() - pos});
-          std::memcpy(dst, stream.data() + pos, n);
-          pos += n;
-          return static_cast<std::ptrdiff_t>(n);
-        },
-        &hwcap_only, nullptr);
+    cpu_detect_internal::ParseAuxvStream(&ReadSliceChunk, &reader, &hwcap_only,
+                                         nullptr);
     EXPECT_EQ(hwcap_only, Word{0x12345678U}) << "chunk_size=" << chunk_size;
   }
 }
@@ -229,11 +251,12 @@ TEST(CpuDetectTest, ParseAuxvStreamHandles32And64BitChunkedReads) {
 }
 
 TEST(CpuDetectTest, ParseAuxvStreamHandlesErrorsAndTruncation) {
+  auto read_error = [](void*, uint8_t*, size_t) noexcept -> std::ptrdiff_t {
+    return -1;
+  };
   uint64_t hwcap = 99;
   uint64_t hwcap2 = 99;
-  cpu_detect_internal::ParseAuxvStream<uint64_t>(
-      [](uint8_t*, size_t) noexcept -> std::ptrdiff_t { return -1; }, &hwcap,
-      &hwcap2);
+  cpu_detect_internal::ParseAuxvStream(read_error, nullptr, &hwcap, &hwcap2);
   EXPECT_EQ(hwcap, 0U);
   EXPECT_EQ(hwcap2, 0U);
 
@@ -243,18 +266,11 @@ TEST(CpuDetectTest, ParseAuxvStreamHandlesErrorsAndTruncation) {
   });
   truncated.push_back(16);
   truncated.push_back(0);
-  size_t pos = 0;
+  SliceReader reader{&truncated, truncated.size(), 0};
   uint32_t hwcap32 = 0;
   uint32_t hwcap2_32 = 0;
-  cpu_detect_internal::ParseAuxvStream<uint32_t>(
-      [&](uint8_t* dst, size_t max_bytes) noexcept -> std::ptrdiff_t {
-        if (pos >= truncated.size()) return 0;
-        const size_t n = std::min(max_bytes, truncated.size() - pos);
-        std::memcpy(dst, truncated.data() + pos, n);
-        pos += n;
-        return static_cast<std::ptrdiff_t>(n);
-      },
-      &hwcap32, &hwcap2_32);
+  cpu_detect_internal::ParseAuxvStream(&ReadSliceChunk, &reader, &hwcap32,
+                                       &hwcap2_32);
   EXPECT_EQ(hwcap32, 0x55U);
   EXPECT_EQ(hwcap2_32, 0U);
 }
@@ -403,25 +419,36 @@ TEST(CpuDetectTest, DecodeArmLinuxHwcapBits) {
   bool aes = true;
   bool pmull = true;
   bool sha3 = true;
+  bool sve2 = true;
   cpu_detect_internal::DecodeArm64LinuxHwcap(
-      (1UL << 3) | (1UL << 4) | (1UL << 7) | (1UL << 17), &neon, &crc32, &aes,
-      &pmull, &sha3);
+      (1UL << 3) | (1UL << 4) | (1UL << 7) | (1UL << 17) | (1UL << 22),
+      1UL << 1, &neon, &crc32, &aes, &pmull, &sha3, &sve2);
   EXPECT_FALSE(neon);
   EXPECT_TRUE(crc32);
   EXPECT_FALSE(aes);
   EXPECT_FALSE(pmull);
   EXPECT_FALSE(sha3);
+  EXPECT_FALSE(sve2);
 
-  // AArch64: with ASIMD, all bits are decoded.
-  neon = crc32 = aes = pmull = sha3 = false;
+  // AArch64: HWCAP2_SVE2 without HWCAP_SVE leaves has_sve2 false.
+  sve2 = true;
+  cpu_detect_internal::DecodeArm64LinuxHwcap(1UL << 1, 1UL << 1, &neon, &crc32,
+                                             &aes, &pmull, &sha3, &sve2);
+  EXPECT_TRUE(neon);
+  EXPECT_FALSE(sve2);
+
+  // AArch64: with ASIMD and SVE, all bits are decoded.
+  neon = crc32 = aes = pmull = sha3 = sve2 = false;
   cpu_detect_internal::DecodeArm64LinuxHwcap(
-      (1UL << 1) | (1UL << 3) | (1UL << 4) | (1UL << 7) | (1UL << 17), &neon,
-      &crc32, &aes, &pmull, &sha3);
+      (1UL << 1) | (1UL << 3) | (1UL << 4) | (1UL << 7) | (1UL << 17) |
+          (1UL << 22),
+      1UL << 1, &neon, &crc32, &aes, &pmull, &sha3, &sve2);
   EXPECT_TRUE(neon);
   EXPECT_TRUE(crc32);
   EXPECT_TRUE(aes);
   EXPECT_TRUE(pmull);
   EXPECT_TRUE(sha3);
+  EXPECT_TRUE(sve2);
 
   // AArch32: NEON gates AES/PMULL in hwcap2 and clears stale true flags.
   neon = aes = pmull = true;
@@ -475,6 +502,41 @@ TEST(CpuDetectTest, DecodePpcLinuxHwcapBits) {
                                            &vcrypto);
   EXPECT_TRUE(vsx);
   EXPECT_TRUE(vcrypto);
+}
+
+TEST(CpuDetectTest, DarwinKernelVersionAtLeast) {
+  EXPECT_TRUE(cpu_detect_internal::DarwinKernelVersionAtLeast("21.3.0", 21, 3));
+  EXPECT_TRUE(cpu_detect_internal::DarwinKernelVersionAtLeast("21.3", 21, 3));
+  EXPECT_TRUE(cpu_detect_internal::DarwinKernelVersionAtLeast("21.4.0", 21, 3));
+  EXPECT_TRUE(
+      cpu_detect_internal::DarwinKernelVersionAtLeast("21.10.0", 21, 3));
+  EXPECT_TRUE(cpu_detect_internal::DarwinKernelVersionAtLeast("22.0.0", 21, 3));
+  EXPECT_TRUE(cpu_detect_internal::DarwinKernelVersionAtLeast("24.1.0", 21, 3));
+
+  EXPECT_FALSE(
+      cpu_detect_internal::DarwinKernelVersionAtLeast("21.2.0", 21, 3));
+  EXPECT_FALSE(
+      cpu_detect_internal::DarwinKernelVersionAtLeast("21.2.9", 21, 3));
+  EXPECT_FALSE(cpu_detect_internal::DarwinKernelVersionAtLeast("21.2", 21, 3));
+  EXPECT_FALSE(
+      cpu_detect_internal::DarwinKernelVersionAtLeast("19.6.0", 21, 3));
+  EXPECT_FALSE(
+      cpu_detect_internal::DarwinKernelVersionAtLeast("20.6.0", 21, 3));
+  EXPECT_FALSE(cpu_detect_internal::DarwinKernelVersionAtLeast("0.0.0", 21, 3));
+
+  // Malformed and overflowing inputs return false.
+  EXPECT_FALSE(cpu_detect_internal::DarwinKernelVersionAtLeast(nullptr, 21, 3));
+  EXPECT_FALSE(cpu_detect_internal::DarwinKernelVersionAtLeast("", 21, 3));
+  EXPECT_FALSE(cpu_detect_internal::DarwinKernelVersionAtLeast("21", 21, 3));
+  EXPECT_FALSE(cpu_detect_internal::DarwinKernelVersionAtLeast("21.", 21, 3));
+  EXPECT_FALSE(cpu_detect_internal::DarwinKernelVersionAtLeast(".3.0", 21, 3));
+  EXPECT_FALSE(cpu_detect_internal::DarwinKernelVersionAtLeast("abc", 21, 3));
+  EXPECT_FALSE(
+      cpu_detect_internal::DarwinKernelVersionAtLeast("21.3foo", 21, 3));
+  EXPECT_FALSE(cpu_detect_internal::DarwinKernelVersionAtLeast(
+      "99999999999999.0.0", 21, 3));
+  EXPECT_FALSE(cpu_detect_internal::DarwinKernelVersionAtLeast(
+      "21.99999999999999.0", 21, 3));
 }
 
 }  // namespace

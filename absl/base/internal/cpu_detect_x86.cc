@@ -24,8 +24,17 @@
 #else
 #include <cpuid.h>
 #endif
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+
+#include <cstddef>
+#endif
 
 #include "absl/base/config.h"
+#if defined(__APPLE__)
+#include "absl/base/internal/cpu_detect_internal.h"
+#include "absl/base/internal/errno_saver.h"
+#endif
 
 namespace absl {
 ABSL_NAMESPACE_BEGIN
@@ -47,6 +56,30 @@ void Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t* eax, uint32_t* ebx,
   __cpuid_count(leaf, subleaf, *eax, *ebx, *ecx, *edx);
 #endif
 }
+
+#if defined(__APPLE__)
+bool SysctlBool(const char* name) noexcept {
+  const ErrnoSaver errno_saver;
+  int value = 0;
+  size_t size = sizeof(value);
+  return sysctlbyname(name, &value, &size, nullptr, 0) == 0 &&
+         size == sizeof(value) && value != 0;
+}
+
+bool DarwinAvx512KernelSafe() noexcept {
+  const ErrnoSaver errno_saver;
+  char release[64];
+  size_t size = sizeof(release);
+  if (sysctlbyname("kern.osrelease", release, &size, nullptr, 0) != 0 ||
+      size == 0) {
+    return false;
+  }
+  release[size < sizeof(release) ? size : sizeof(release) - 1] = '\0';
+  // XNU kernels prior to 21.3.0 (macOS 12.2) fail to preserve AVX-512 opmask
+  // (k0-k7) and upper ZMM state across signal return.
+  return cpu_detect_internal::DarwinKernelVersionAtLeast(release, 21, 3);
+}
+#endif
 
 // Reads extended control register 0 (XCR0). The caller must verify via CPUID
 // that the CPU and OS support OSXSAVE before calling this function.
@@ -240,18 +273,47 @@ CpuFeatures DetectCpuFeatures() noexcept {
   }
   f.num_contexts_per_cpu = DetectNumContextsPerCpu(max_leaf, edx);
 
+  f.has_ssse3 = (ecx & (1U << 9)) != 0;
   f.has_aes = (ecx & (1U << 25)) != 0;
 
   const bool osxsave = (ecx & (1U << 27)) != 0;
   const bool avx_bit = (ecx & (1U << 28)) != 0;
+  bool ymm_ok = false;
+  bool zmm_ok = false;
+  if (osxsave && avx_bit) {
+    const uint64_t xcr0 = ReadXcr0();
+    // Check that the OS saves both XMM (bit 1) and YMM (bit 2) state
+    // (XCR0[2:1]).
+    ymm_ok = (xcr0 & 0x6U) == 0x6U;
+    if (ymm_ok) {
+#if defined(__APPLE__)
+      // On Darwin, XNU enables ZMM state lazily on first AVX-512 instruction
+      // (leaving XCR0[7:5] clear prior to use), and kernels prior to 21.3.0
+      // (macOS 12.2) fail to preserve opmask (k0-k7) and upper ZMM state
+      // across signal return.
+      zmm_ok = DarwinAvx512KernelSafe() &&
+               ((xcr0 & 0xe6U) == 0xe6U || SysctlBool("hw.optional.avx512f"));
+#else
+      // Check that the OS also saves opmask (bit 5), ZMM_Hi256 (bit 6), and
+      // Hi16_ZMM (bit 7) state (XCR0[7:5] plus XCR0[2:1]).
+      zmm_ok = (xcr0 & 0xe6U) == 0xe6U;
+#endif
+    }
+  }
 
   if (max_leaf < 7) return f;
   Cpuid(7, 0, &eax, &ebx, &ecx, &edx);
   // BMI2 operates on GPRs and does not require OSXSAVE or YMM state.
   f.has_bmi2 = (ebx & (1U << 8)) != 0;
-  // Check that the OS saves both XMM (bit 1) and YMM (bit 2) state (XCR0[2:1]).
-  f.has_avx2 = osxsave && avx_bit && (ebx & (1U << 5)) != 0 &&
-               (ReadXcr0() & 0x6U) == 0x6U;
+  if (ymm_ok) {
+    f.has_avx2 = (ebx & (1U << 5)) != 0;
+    f.has_vaes = (ecx & (1U << 9)) != 0;
+    if (zmm_ok && (ebx & (1U << 16)) != 0) {
+      f.has_avx512f = true;
+      f.has_avx512bw = (ebx & (1U << 30)) != 0;
+      f.has_avx512vl = (ebx & (1U << 31)) != 0;
+    }
+  }
   return f;
 }
 

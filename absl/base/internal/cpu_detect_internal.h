@@ -17,7 +17,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 #include "absl/base/config.h"
 
@@ -47,43 +46,17 @@ namespace cpu_detect_internal {
 
 inline constexpr size_t kNoCapBit = ~size_t{0};
 
-// Parses an ELF auxiliary vector byte stream of {tag, value} pairs of type
-// Word, handling arbitrary chunk boundaries from read_fn(buf, len) ->
-// std::ptrdiff_t (0 = EOF, < 0 = error). Stops at AT_NULL (0).
-template <typename Word, typename ReadFn>
-void ParseAuxvStream(ReadFn&& read_fn, Word* hwcap, Word* hwcap2) noexcept {
-  constexpr Word kAtNull = 0;
-  constexpr Word kAtHwcap = 16;
-  constexpr Word kAtHwcap2 = 26;
-  constexpr size_t kEntrySize = 2 * sizeof(Word);
+using AuxvReadFn = std::ptrdiff_t (*)(void* ctx, uint8_t* dst,
+                                      size_t max_bytes) noexcept;
 
-  *hwcap = 0;
-  if (hwcap2 != nullptr) *hwcap2 = 0;
-
-  uint8_t buf[32 * kEntrySize];
-  size_t pending = 0;
-  while (true) {
-    const size_t capacity = sizeof(buf) - pending;
-    const std::ptrdiff_t n = read_fn(buf + pending, capacity);
-    if (n <= 0 || static_cast<size_t>(n) > capacity) break;
-    const size_t total = pending + static_cast<size_t>(n);
-    const size_t full_entries = total / kEntrySize;
-    for (size_t i = 0; i < full_entries; ++i) {
-      Word tag = 0;
-      Word value = 0;
-      std::memcpy(&tag, buf + i * kEntrySize, sizeof(Word));
-      std::memcpy(&value, buf + i * kEntrySize + sizeof(Word), sizeof(Word));
-      if (tag == kAtNull) return;
-      if (tag == kAtHwcap) *hwcap = value;
-      if (hwcap2 != nullptr && tag == kAtHwcap2) *hwcap2 = value;
-    }
-    const size_t consumed = full_entries * kEntrySize;
-    pending = total - consumed;
-    if (pending > 0) {
-      std::memmove(buf, buf + consumed, pending);
-    }
-  }
-}
+// Parses an ELF auxiliary vector byte stream of {tag, value} pairs of 32-bit
+// or 64-bit words, handling arbitrary chunk boundaries from
+// read_fn(ctx, buf, len) -> std::ptrdiff_t (0 = EOF, < 0 = error). Stops at
+// AT_NULL (0).
+void ParseAuxvStream(AuxvReadFn read_fn, void* ctx, uint32_t* hwcap,
+                     uint32_t* hwcap2) noexcept;
+void ParseAuxvStream(AuxvReadFn read_fn, void* ctx, uint64_t* hwcap,
+                     uint64_t* hwcap2) noexcept;
 
 #if defined(__linux__) || defined(__ANDROID__)
 // Reads AT_HWCAP and optionally AT_HWCAP2 directly from /proc/self/auxv.
@@ -145,23 +118,28 @@ inline bool DecodeAppleArmCaps(const uint8_t* caps, size_t caps_size,
   return true;
 }
 
-inline void DecodeArm64LinuxHwcap(unsigned long hwcap,  // NOLINT(runtime/int)
+inline void DecodeArm64LinuxHwcap(unsigned long hwcap,   // NOLINT(runtime/int)
+                                  unsigned long hwcap2,  // NOLINT(runtime/int)
                                   bool* has_neon, bool* has_crc32,
                                   bool* has_aes, bool* has_pmull,
-                                  bool* has_sha3) noexcept {
+                                  bool* has_sha3, bool* has_sve2) noexcept {
   // Linux/Android AArch64 uapi/asm/hwcap.h: AT_HWCAP (ASIMD = 1<<1,
-  // AES = 1<<3, PMULL = 1<<4, CRC32 = 1<<7, SHA3 = 1<<17).
+  // AES = 1<<3, PMULL = 1<<4, CRC32 = 1<<7, SHA3 = 1<<17, SVE = 1<<22),
+  // AT_HWCAP2 (SVE2 = 1<<1).
   constexpr unsigned long kHwcapAsimd = 1UL << 1;  // NOLINT(runtime/int)
   constexpr unsigned long kHwcapAes = 1UL << 3;    // NOLINT(runtime/int)
   constexpr unsigned long kHwcapPmull = 1UL << 4;  // NOLINT(runtime/int)
   constexpr unsigned long kHwcapCrc32 = 1UL << 7;  // NOLINT(runtime/int)
   constexpr unsigned long kHwcapSha3 = 1UL << 17;  // NOLINT(runtime/int)
+  constexpr unsigned long kHwcapSve = 1UL << 22;   // NOLINT(runtime/int)
+  constexpr unsigned long kHwcap2Sve2 = 1UL << 1;  // NOLINT(runtime/int)
   const bool neon = (hwcap & kHwcapAsimd) != 0;
   *has_neon = neon;
   *has_crc32 = (hwcap & kHwcapCrc32) != 0;
   *has_aes = neon && (hwcap & kHwcapAes) != 0;
   *has_pmull = neon && (hwcap & kHwcapPmull) != 0;
   *has_sha3 = neon && (hwcap & kHwcapSha3) != 0;
+  *has_sve2 = neon && (hwcap & kHwcapSve) != 0 && (hwcap2 & kHwcap2Sve2) != 0;
 }
 
 inline void DecodeArm32LinuxHwcap(unsigned long hwcap,   // NOLINT(runtime/int)
@@ -194,6 +172,11 @@ inline void DecodePpcLinuxHwcap(unsigned long hwcap,   // NOLINT(runtime/int)
   *has_vcrypto =
       vsx && (hwcap2 & kPpcArch207) != 0 && (hwcap2 & kPpcVecCrypto) != 0;
 }
+
+// Returns true if a Darwin `kern.osrelease` string (e.g. "21.3.0") parses as
+// major.minor[.patch] >= (min_major, min_minor).
+bool DarwinKernelVersionAtLeast(const char* release, uint32_t min_major,
+                                uint32_t min_minor) noexcept;
 
 }  // namespace cpu_detect_internal
 }  // namespace base_internal

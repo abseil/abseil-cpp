@@ -82,22 +82,29 @@ enum class CpuType {
 // Runtime CPU microarchitecture, SMT topology, and OS-verified instruction-set
 // detection.
 //
-// Features requiring OS register-state support (AVX/YMM on x86) are reported
-// true only when both the CPU and the operating system enable them.
+// Features requiring OS register-state support (AVX/YMM and AVX-512/opmask+ZMM
+// on x86) are reported true only when both the CPU and the operating system
+// enable them.
 struct CpuFeatures {
   CpuType type = CpuType::kUnknown;
   int num_contexts_per_cpu = 1;
 
 #if defined(ABSL_INTERNAL_CPU_DETECT_X86)
-  bool has_aes = false;   // AES-NI (CPUID.1:ECX[25]).
-  bool has_avx2 = false;  // AVX2 + OS XMM/YMM state (XCR0[2:1]).
-  bool has_bmi2 = false;  // BMI2 GPR bit-manip (CPUID.7.0:EBX[8]).
+  bool has_ssse3 = false;     // SSSE3 (CPUID.1:ECX[9]).
+  bool has_aes = false;       // AES-NI (CPUID.1:ECX[25]).
+  bool has_avx2 = false;      // AVX2 + OS XMM/YMM state (XCR0[2:1]).
+  bool has_bmi2 = false;      // BMI2 GPR bit-manip (CPUID.7.0:EBX[8]).
+  bool has_vaes = false;      // VAES + OS XMM/YMM state (XCR0[2:1]).
+  bool has_avx512f = false;   // AVX-512F + OS opmask/ZMM state (XCR0[7:5,2:1]).
+  bool has_avx512bw = false;  // AVX-512BW + OS opmask/ZMM state.
+  bool has_avx512vl = false;  // AVX-512VL + OS opmask/ZMM state.
 #elif defined(ABSL_INTERNAL_CPU_DETECT_ARM)
   bool has_neon = false;   // Advanced SIMD (NEON / ASIMD).
   bool has_crc32 = false;  // ARMv8 FEAT_CRC32.
   bool has_aes = false;    // ARMv8 FEAT_AES (AESE/AESD/AESMC/AESIMC).
   bool has_pmull = false;  // ARMv8 FEAT_PMULL (64x64->128 polynomial mul).
   bool has_sha3 = false;   // ARMv8.2 FEAT_SHA3 (EOR3/RAX1/XAR/BCAX).
+  bool has_sve2 = false;   // Non-streaming SVE2 (including XAR).
 #elif defined(ABSL_INTERNAL_CPU_DETECT_PPC)
   bool has_vsx = false;      // Power ISA 2.06 VSX.
   bool has_vcrypto = false;  // Power ISA 2.07 Vector.Crypto + POWER8 vector.

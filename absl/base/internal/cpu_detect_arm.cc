@@ -51,6 +51,12 @@
 #ifndef PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE
 #define PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE 31
 #endif
+#ifndef PF_ARM_SVE_INSTRUCTIONS_AVAILABLE
+#define PF_ARM_SVE_INSTRUCTIONS_AVAILABLE 46
+#endif
+#ifndef PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE
+#define PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE 47
+#endif
 #ifndef PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE
 #define PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE 64
 #endif
@@ -186,13 +192,15 @@ CpuFeatures DetectCpuFeatures() noexcept {
   CpuFeatures f;
 #if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
 #if defined(__linux__) || defined(__ANDROID__)
-  unsigned long hwcap = 0;  // NOLINT(runtime/int)
-  cpu_detect_internal::QueryLinuxAuxv(&hwcap, nullptr);
+  unsigned long hwcap = 0;   // NOLINT(runtime/int)
+  unsigned long hwcap2 = 0;  // NOLINT(runtime/int)
+  cpu_detect_internal::QueryLinuxAuxv(&hwcap, &hwcap2);
 #if defined(__GNUC__) || defined(__clang__)
   f.type = DetectArm64CpuType(hwcap);
 #endif
   cpu_detect_internal::DecodeArm64LinuxHwcap(
-      hwcap, &f.has_neon, &f.has_crc32, &f.has_aes, &f.has_pmull, &f.has_sha3);
+      hwcap, hwcap2, &f.has_neon, &f.has_crc32, &f.has_aes, &f.has_pmull,
+      &f.has_sha3, &f.has_sve2);
 #elif defined(__APPLE__)
   const ErrnoSaver errno_saver;
   bool caps_ok = false;
@@ -224,6 +232,11 @@ CpuFeatures DetectCpuFeatures() noexcept {
       }
     }
   }
+  // M1-M3 lack SVE/SVE2, and M4 implements SME2 (streaming mode only, not
+  // non-streaming FEAT_SVE2); query FEAT_SVE2 for future Apple chips.
+  if (f.has_neon && ReadSysctlBool("hw.optional.arm.FEAT_SVE2")) {
+    f.has_sve2 = true;
+  }
 #elif defined(__Fuchsia__)
   uint32_t hwcap = 0;
   if (zx_system_get_features(ZX_FEATURE_KIND_CPU, &hwcap) == ZX_OK) {
@@ -234,6 +247,16 @@ CpuFeatures DetectCpuFeatures() noexcept {
       if ((hwcap & ZX_ARM64_FEATURE_ISA_PMULL) != 0) f.has_pmull = true;
 #ifdef ZX_ARM64_FEATURE_ISA_SHA3
       if ((hwcap & ZX_ARM64_FEATURE_ISA_SHA3) != 0) f.has_sha3 = true;
+#endif
+#if defined(ZX_FEATURE_KIND_CPU_SVE) && defined(ZX_ARM64_FEATURE_ISA_SVE) && \
+    defined(ZX_ARM64_FEATURE_ISA_SVE2)
+      uint32_t sve_hwcap = 0;
+      if ((hwcap & ZX_ARM64_FEATURE_ISA_SVE) != 0 &&
+          zx_system_get_features(ZX_FEATURE_KIND_CPU_SVE, &sve_hwcap) ==
+              ZX_OK &&
+          (sve_hwcap & ZX_ARM64_FEATURE_ISA_SVE2) != 0) {
+        f.has_sve2 = true;
+      }
 #endif
     }
   }
@@ -251,6 +274,10 @@ CpuFeatures DetectCpuFeatures() noexcept {
     if (IsProcessorFeaturePresent(PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE) != 0) {
       f.has_sha3 = true;
     }
+    if (IsProcessorFeaturePresent(PF_ARM_SVE_INSTRUCTIONS_AVAILABLE) != 0 &&
+        IsProcessorFeaturePresent(PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE) != 0) {
+      f.has_sve2 = true;
+    }
   }
 #else
 #if defined(__ARM_NEON)
@@ -267,6 +294,9 @@ CpuFeatures DetectCpuFeatures() noexcept {
 #endif
 #if defined(__ARM_FEATURE_SHA3)
   f.has_sha3 = f.has_neon;
+#endif
+#if defined(__ARM_FEATURE_SVE2)
+  f.has_sve2 = f.has_neon;
 #endif
 #endif
 #else  // 32-bit ARM
