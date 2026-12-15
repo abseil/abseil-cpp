@@ -3411,6 +3411,49 @@ TEST_P(CordTest, CordMemoryUsageTotalMorePreciseModeWithSubstring) {
             2 * sizeof(CordRepSubstring) +
             2 * flat_internal_usage);
 }
+
+TEST_P(CordTest, CordMemoryUsageSharedSubstringAllModes) {
+  constexpr size_t kChunkSize = 2000;
+  absl::Cord flat = MakeCord(kChunkSize, 'x');
+  const CordRep* flat_rep = absl::CordTestPeer::Tree(flat);
+  ASSERT_NE(flat_rep, nullptr);
+  ASSERT_TRUE(flat_rep->IsFlat());
+  const size_t flat_size = flat_rep->flat()->AllocatedSize();
+
+  absl::Cord sub = flat.Subcord(1, kChunkSize - 2);
+  const CordRep* sub_rep = absl::CordTestPeer::Tree(sub);
+  ASSERT_NE(sub_rep, nullptr);
+  ASSERT_TRUE(sub_rep->IsSubstring());
+  // Release external ref so `cord` exclusively owns `flat` for kFairShare.
+  flat.Clear();
+
+  // Reference the exact same CordRepSubstring node twice.
+  absl::Cord cord(sub);
+  cord.Append(std::move(sub));
+  const CordRep* root = absl::CordTestPeer::Tree(cord);
+  ASSERT_NE(root, nullptr);
+  ASSERT_TRUE(root->IsBtree());
+  ASSERT_EQ(root->btree()->height(), 0);
+  ASSERT_THAT(root->btree()->Edges(), ElementsAre(sub_rep, sub_rep));
+  MaybeHarden(cord);
+
+  const size_t crc_size = UseCrc() ? sizeof(CordRepCrc) : 0;
+  // cord links to the same CordRepSubstring twice. kTotalMorePrecise
+  // remembers nodes it has already counted, so the second link is ignored.
+  EXPECT_EQ(cord.EstimatedMemoryUsage(kTotalMorePrecise),
+            sizeof(absl::Cord) + crc_size + sizeof(CordRepBtree) +
+                sizeof(CordRepSubstring) + flat_size);
+  // The default mode counts every link it follows, so the substring and its
+  // flat contents are counted twice.
+  EXPECT_EQ(cord.EstimatedMemoryUsage(),
+            sizeof(absl::Cord) + crc_size + sizeof(CordRepBtree) +
+                2 * sizeof(CordRepSubstring) + 2 * flat_size);
+  // kFairShare follows both links but divides by reference count. The substring
+  // has 2 references, so each link counts half of it and its flat.
+  EXPECT_EQ(cord.EstimatedMemoryUsage(kFairShare),
+            sizeof(absl::Cord) + crc_size + sizeof(CordRepBtree) +
+                sizeof(CordRepSubstring) + flat_size);
+}
 }  // namespace
 
 // Regtest for 7510292 (fix a bug introduced by 7465150)
