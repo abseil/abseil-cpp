@@ -255,7 +255,6 @@ absl_cc_library(
     absl::random_internal_seed_material
     absl::random_seed_gen_exception
     absl::span
-    absl::string_view
 )
 
 absl_cc_test(
