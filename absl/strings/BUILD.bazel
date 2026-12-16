@@ -1291,7 +1291,6 @@ cc_binary(
         ":str_format",
         ":string_view",
         ":strings",
-        "//absl/random",
         "//absl/random:distributions",
         "@google_benchmark//:benchmark_main",
     ],
