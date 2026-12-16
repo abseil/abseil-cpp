@@ -60,7 +60,7 @@
 //     // Sampling handler. This field isn't present when the sampling is
 //     // disabled or this allocation hasn't been selected for sampling.
 //     HashtablezInfoHandle infoz_;  // optional
-//     // High bits of growth_left (in units of 64) and size (in units of
+//     // High bits of growth_left (in units of 128) and size (in units of
 //     // 2^kSizeHiShift), packed into a single 8-byte word. Present for tables
 //     // with capacity >= kMinCapacityWithSizeHi, and for sampled tables so
 //     // access to infoz_ is branchless.
@@ -428,16 +428,27 @@ struct no_seed_empty_tag_t {};
 
 // Returns whether `n` is a valid capacity (i.e., number of slots).
 //
-// A valid capacity is a non-zero integer `n` such that `num_positions = n + 1`
-// (the slots plus the sentinel) is either a power of two, or a multiple of 16.
-// For `num_positions >= Group::kWidth`, the control bytes plus sentinel form
-// whole groups on both 8-wide and 16-wide platforms. Non-power-of-two
-// capacities are only used for reserved/rehashed tables above
-// `kNonPowerOfTwoReserveThreshold`.
+// Single-group capacities can be any integer. Multi-group capacities require
+// `num_positions = n + 1` to be a multiple of `Group::kWidth`.
 constexpr bool IsValidCapacity(size_t n) {
-  const size_t num = n + 1;
-  return num > 1 &&
-         (absl::has_single_bit(num) || (num >= 32 && (num & 15) == 0));
+  return n > 0 && n < ~size_t{} &&
+         (n < Group::kWidth || ((n + 1) & (Group::kWidth - 1)) == 0);
+}
+
+// Rounds `n` up to the smallest valid capacity `>= n`.
+constexpr size_t AlignCapacityUp(size_t n) {
+  return n < Group::kWidth ? n
+                           : ((n + Group::kWidth) & ~(Group::kWidth - 1)) - 1;
+}
+
+// Rounds `n` down to the largest valid capacity `<= n`.
+constexpr size_t AlignCapacityDown(size_t n) {
+  return n < Group::kWidth ? n : ((n + 1) & ~(Group::kWidth - 1)) - 1;
+}
+
+// Whether `capacity + 1` (`num_positions`) is not a power of two.
+constexpr bool IsNonPowerOfTwoCapacity(size_t capacity) {
+  return !absl::has_single_bit(capacity + 1);
 }
 
 // Whether a table is small enough that we don't need to hash any keys.
@@ -448,13 +459,7 @@ constexpr bool IsSmallCapacity(size_t capacity) {
 // Whether a table fits entirely into a probing group.
 // Arbitrary order of elements in such tables is correct.
 constexpr bool is_single_group(size_t capacity) {
-  return capacity <= Group::kWidth;
-}
-
-// Whether `cap` is a valid capacity for a table that can store blocked
-// elements.
-constexpr bool IsCapacityValidForBlockedElements(size_t cap) {
-  return !IsSmallCapacity(cap);
+  return capacity < Group::kWidth;
 }
 
 // Converts `n` into the next valid capacity, per `IsValidCapacity`.
@@ -475,14 +480,15 @@ constexpr size_t PreviousCapacity(size_t n) {
 }
 
 // General notes on capacity/growth methods below:
-// - We use 7/8th as maximum load factor. For 16-wide groups, that gives an
-//   average of two empty slots per group.
-// - For (capacity+1) < Group::kWidth, growth == capacity. In this case, we
-//   never need to probe (the whole table fits in one group) so we don't need a
-//   load factor less than 1.
-// - For tables with capacity <= kMaxCapacityForLoadFactorOne, we leave one
-//   empty slot.
-// - For capacity > kMaxCapacityForLoadFactorOne, growth is 7/8*capacity.
+// - We use 7/8th as maximum load factor for large tables. For 16-wide groups,
+//   that gives an average of two empty slots per group.
+// - For `capacity < Group::kWidth / 2`, growth == capacity. In this case,
+//   `2 * capacity + 1 < Group::kWidth`, so the cloned control bytes always
+//   contain at least one dummy `kEmpty` byte inside any group load and we
+//   never need a real empty slot.
+// - For `Group::kWidth / 2 <= capacity <= kMaxCapacityForLoadFactorOne`, we
+//   leave one empty slot.
+// - For `capacity > kMaxCapacityForLoadFactorOne`, growth is 7/8*capacity.
 constexpr inline size_t kMaxCapacityForLoadFactorOne = Group::kWidth * 4 - 1;
 
 // Given `capacity`, applies the load factor; i.e., it returns the maximum
@@ -492,7 +498,7 @@ constexpr size_t CapacityToGrowth(size_t capacity) {
   // `capacity*7/8`
   if (capacity <= kMaxCapacityForLoadFactorOne) {
     // For small capacities we leave at most one empty slot.
-    return capacity - (capacity >= Group::kWidth - 1);
+    return capacity - (capacity >= Group::kWidth / 2);
   }
   return capacity - capacity / 8;
 }
@@ -527,40 +533,22 @@ constexpr size_t SizeToCapacity(size_t size) {
   return (~size_t{}) >> leading_zeros;
 }
 
-// Reserved/rehashed tables can have a non-power-of-two capacity only if the
-// required capacity exceeds this threshold (matching
-// kMaxCapacityForLoadFactorOne on 16-wide platforms). Non-reserved tables
-// always have `2^k - 1` capacities.
-inline constexpr size_t kNonPowerOfTwoReserveThreshold = 63;
-
-// Rounds `n` up to the smallest valid capacity `>= n`.
-constexpr size_t RoundUpToValidCapacity(size_t n) {
-  ABSL_SWISSTABLE_ASSERT(n > 15);
-  return ((n + 16) & ~size_t{15}) - 1;
-}
-
-// Returns the smallest valid capacity `>= n` if larger than
-// `kNonPowerOfTwoReserveThreshold`, and `NormalizeCapacity(n)` otherwise.
-constexpr size_t NormalizeReservedCapacity(size_t n) {
-  if (n <= kNonPowerOfTwoReserveThreshold) return NormalizeCapacity(n);
-  return RoundUpToValidCapacity(n);
-}
-
 // Given the `size` a table is reserved for, returns the target capacity.
-// Above `kNonPowerOfTwoReserveThreshold`, targets a slightly-below-max load
-// factor (~16/19 ~= 84.2% with 1 slot of headroom, capped at
+// Single-group tables never probe, so they use the exact minimum capacity.
+// Larger tables target a slightly-below-max load factor (~16/19 ~= 84.2% with 1
+// slot of headroom, aligned up to a valid multi-group capacity and capped at
 // `SizeToCapacity(size)`) to keep probing short and avoid immediate growth on
 // slight reservation overshoot.
 constexpr size_t ReservedSizeToCapacity(size_t size) {
+  if (size < Group::kWidth - 1) return size + (size >= Group::kWidth / 2);
   const size_t pow2_cap = SizeToCapacity(size);
-  if (pow2_cap <= kNonPowerOfTwoReserveThreshold) return pow2_cap;
   // 19/16 = 1 + 1/8 + 1/16 > 8/7, so this avoids runtime division while always
   // satisfying `CapacityToGrowth(cap) >= size`.
   const size_t target_size = size + 1;
   const size_t target_cap =
-      target_size + (target_size >> 3) + (target_size >> 4);
+      AlignCapacityUp(target_size + (target_size >> 3) + (target_size >> 4));
   if (target_cap >= pow2_cap) return pow2_cap;
-  return RoundUpToValidCapacity(target_cap);
+  return target_cap;
 }
 
 // The largest valid `num_positions` (`capacity + 1`). Larger values are debug
@@ -659,45 +647,6 @@ class PerTableSeed {
   const size_t seed_;
 };
 
-// Represents blocked elements info: log2_period and tail_blocked.
-// Every `2**log2_period` is a blocked slot. The first blocked slot is at
-// index `2**log2_period-1`. E.g. if log2_period is 2, then every 4th slot
-// is blocked: 0, 1, 2, X, 4, 5, 6, X, ...
-//
-// tail_blocked is the number of blocked slots at the end in addition.
-// E.g., log2_period = 2 and tail_blocked = 3, then there are 6 blocked for
-// capacity = 15.
-// slots: 0, 1, 2, X, 4, 5, 6, X, 8, 9, 10, X, X, X, X, S. (S = sentinel)
-class BlockedInfo {
- public:
-  constexpr BlockedInfo(uint8_t log2_period, uint8_t tail_blocked)
-      : log2_period_(log2_period), tail_blocked_(tail_blocked) {
-    ABSL_ASSUME(log2_period < 64);
-  }
-
-  // Returns the log2 of the period for blocked elements.
-  // Every `2**K` element is blocked starting from index `2**K - 1`.
-  constexpr uint8_t log2_period() const { return log2_period_; }
-  // Returns the number of blocked elements at the end of the table.
-  constexpr uint8_t tail_blocked() const { return tail_blocked_; }
-
-  // Returns the number of blocked elements before the given index.
-  // Doesn't account for tail_blocked because there are no useful indices in
-  // the blocked tail.
-  constexpr size_t blocked_before(size_t index) const {
-    return index >> log2_period();
-  }
-
-  // Returns the number of blocked elements in the table.
-  constexpr size_t total_blocked_count(size_t capacity) const {
-    return blocked_before(capacity) + tail_blocked();
-  }
-
- private:
-  uint8_t log2_period_;
-  uint8_t tail_blocked_;
-};
-
 // Stored the information regarding number of slots we can still fill
 // without needing to rehash.
 //
@@ -719,60 +668,65 @@ class BlockedInfo {
 //
 // See also `CapacityToGrowth()`.
 //
-// GrowthInfoLowerBound is stored as 8 bits in HashtableInlineData.
+// GrowthInfoLowerBound is stored as 9 bits in HashtableInlineData.
 // Storing GrowthInfoLowerBound inline avoids branching in the hottest code
-// accessing GrowthInfo. It uses 7 bits for the growth left lower bound (0..127)
-// and 1 bit to track whether the table may have deleted slots. For tables with
-// capacity > kMaxGrowthLeftLowerBound, the remaining growth left is stored in
-// units of 64 as an unaligned uint32_t in the backing array, packed alongside
-// uint32_t size_hi in a single 8-byte word.
+// accessing GrowthInfo. It uses 8 bits for the growth left lower bound (0..255)
+// and 1 bit set when the table is guaranteed to have no deleted slots. For
+// tables with capacity > kMaxGrowthLeftLowerBound, the remaining growth left is
+// stored in units of 128 as an unaligned uint32_t in the backing array, packed
+// alongside uint32_t size_hi in a single 8-byte word.
 
-// One byte encoding of lower bound GrowthInfo.
-// It encodes number of growth left from 0 to kMaxGrowthLeftLowerBound and
-// whether the table has any deleted slots.
+// 9-bit encoding of lower bound GrowthInfo.
+// Stores `growth_left` in the low 8 bits and `kNoDeletedBit` in bit 8.
 class GrowthInfoLowerBound {
  public:
-  static constexpr uint8_t kGrowthLeftMask = 0x7Fu;
-  static constexpr uint8_t kDeletedBit = 0x80u;
-  static constexpr size_t kMaxGrowthLeftLowerBound = 127;
+  static constexpr uint16_t kGrowthLeftMask = 0xFFu;
+  static constexpr uint16_t kNoDeletedBit = 0x100u;
+  static constexpr size_t kMaxGrowthLeftLowerBound = 255;
   static_assert(kMaxGrowthLeftLowerBound == kGrowthLeftMask);
 
-  explicit constexpr GrowthInfoLowerBound(uint8_t growth_left)
-      : growth_left_(growth_left) {}
+  // Creates a GrowthInfoLowerBound from the value returned by `ToRawData()`.
+  static constexpr GrowthInfoLowerBound FromRawData(uint16_t raw_data) {
+    return GrowthInfoLowerBound(raw_tag_t{}, raw_data);
+  }
 
-  // Returns the raw one byte encoded value of the GrowthInfoLowerBound.
-  uint8_t ToRawData() const { return growth_left_; }
+  // Initializes GrowthInfoLowerBound with `growth_left` and no deleted slots.
+  explicit constexpr GrowthInfoLowerBound(uint8_t growth_left)
+      : raw_data_(static_cast<uint16_t>(kNoDeletedBit | growth_left)) {}
+
+  // Returns the raw 9-bit encoded value of the GrowthInfoLowerBound.
+  constexpr uint16_t ToRawData() const { return raw_data_; }
 
   // Returns true if table satisfies two properties:
   // 1. Guaranteed to have no kDeleted slots.
   // 2. There is a place for at least one element to grow.
   constexpr bool HasNoDeletedAndGrowthLeft() const {
-    return static_cast<int8_t>(growth_left_) > 0;
+    return raw_data_ > kNoDeletedBit;
   }
 
   // Returns true if table satisfies two properties:
-  // 1. May have kDeleted slots (kDeletedBit == 1).
+  // 1. May have kDeleted slots (kNoDeletedBit == 0).
   // 2. There is a place for at least one element to grow.
   constexpr bool HasDeletedAndGrowthLeft() const {
-    return growth_left_ > kDeletedBit;
+    return static_cast<uint32_t>(raw_data_) - 1u < kMaxGrowthLeftLowerBound;
   }
 
   // Returns true if the table satisfies two properties:
   // 1. Guaranteed to have no kDeleted slots.
   // 2. There is no growth left.
   constexpr bool HasNoGrowthLeftAndNoDeleted() const {
-    return growth_left_ == 0;
+    return raw_data_ == kNoDeletedBit;
   }
 
   // Returns true if GetGrowthLeft() == 0 and HasNoDeleted() is false.
   // It is slightly more efficient.
   constexpr bool HasNoGrowthLeftAndHaveDeleted() const {
-    return growth_left_ == kDeletedBit;
+    return raw_data_ == 0;
   }
 
   // Returns true if table guaranteed to have no kDeleted slots.
   constexpr bool HasNoDeleted() const {
-    return (growth_left_ & kDeletedBit) == 0;
+    return (raw_data_ & kNoDeletedBit) != 0;
   }
 
   // Returns the minimum number of elements left to grow.
@@ -780,31 +734,37 @@ class GrowthInfoLowerBound {
   // elements left to grow. For tables with capacity <=
   // kMaxGrowthLeftLowerBound, this is the same as GetGrowthLeftTotal().
   constexpr uint8_t GetGrowthLeft() const {
-    return growth_left_ & kGrowthLeftMask;
+    return static_cast<uint8_t>(raw_data_);
   }
 
  private:
-  uint8_t growth_left_;
+  struct raw_tag_t {};
+
+  constexpr GrowthInfoLowerBound(raw_tag_t, uint16_t raw_data)
+      : raw_data_(raw_data) {
+    ABSL_SWISSTABLE_ASSERT((raw_data & ~(kGrowthLeftMask | kNoDeletedBit)) ==
+                           0);
+  }
+
+  uint16_t raw_data_;
 };
 
 // Tables with at least this capacity store the high part of their size,
 // `size_hi`, in the backing array (see `CommonFields::size()`). The low bits of
 // `size` are stored in `HashtableInlineData`.
-inline constexpr size_t kMinCapacityWithSizeHi = 64;
+inline constexpr size_t kMinCapacityWithSizeHi = 256;
+static_assert(kMinCapacityWithSizeHi ==
+              GrowthInfoLowerBound::kMaxGrowthLeftLowerBound + 1);
 
-// Stores `num_positions` (`capacity + 1`), `size_lo`, `has_infoz`,
-// `blocked_element_count`, `seed`, and `growth_info_lower_bound` packed into a
-// single `uint64_t`.
+// Stores `num_positions` (`capacity + 1`), `size_lo`, `has_infoz`, `seed`, and
+// `growth_info_lower_bound` packed into a single `uint64_t`.
 class HashtableInlineData {
  public:
   // The seed occupies the lowest 8 bits of `data_` and is shifted into the top
   // 8 bits of `size_t` when returned by `seed()`.
   static constexpr size_t kSeedBitCount = 8;
-  static constexpr size_t kGrowthInfoLowerBoundBitCount = 8;
-  static constexpr size_t kBlockedElementBitCount = 3;
-  static constexpr size_t kMaxBlockedElementCount =
-      (uint64_t{1} << kBlockedElementBitCount) - 1;
-  static constexpr size_t kSizeLoBitCount = 6;
+  static constexpr size_t kGrowthInfoLowerBoundBitCount = 9;
+  static constexpr size_t kSizeLoBitCount = 8;
   static constexpr size_t kMaxSizeLo = (uint64_t{1} << kSizeLoBitCount) - 1;
   // Tables with capacity >= kMinCapacityWithSizeHi also store `size_hi` in the
   // backing array, with `size = (size_hi << kSizeHiShift) + size_lo`. Debugger
@@ -812,14 +772,13 @@ class HashtableInlineData {
   static constexpr size_t kSizeHiShift = kSizeLoBitCount - 1;
   static constexpr size_t kSizeLoShift = kSeedBitCount;
   static constexpr uint64_t kSizeLoMask = uint64_t{kMaxSizeLo} << kSizeLoShift;
-  static constexpr size_t kHasInfozShift = kSizeLoShift + kSizeLoBitCount;
-  static constexpr size_t kNumPositionsShift =
-      kHasInfozShift + /*has_infoz*/ 1 + kBlockedElementBitCount +
-      kGrowthInfoLowerBoundBitCount;
+  static constexpr size_t kHasInfozShift =
+      kSizeLoShift + kSizeLoBitCount + kGrowthInfoLowerBoundBitCount;
+  static constexpr size_t kNumPositionsShift = kHasInfozShift + /*has_infoz*/ 1;
   static constexpr uint64_t kMinNumPositionsWithSizeHi =
       kMinCapacityWithSizeHi + 1;
-  static constexpr uint64_t kMinDataWithSizeHi =
-      kMinNumPositionsWithSizeHi << kNumPositionsShift;
+  static constexpr uint64_t kMinDataWithSizeHi = kMinNumPositionsWithSizeHi
+                                                 << kNumPositionsShift;
   static constexpr uint64_t kMaxNumPositions =
       container_internal::kMaxNumPositions;
 
@@ -910,25 +869,10 @@ class HashtableInlineData {
   // Sets the has_infoz bit.
   void set_has_infoz() { data_ |= kHasInfozMask; }
 
-  // Returns the number of blocked elements in the table.
-  size_t blocked_element_count() const {
-    return (data_ & kBlockedElementMask) >> kBlockedElementsShift;
-  }
-  // Initializes the number of blocked elements in the table.
-  // Requires:
-  //   1. `blocked_element_count() == 0`.
-  //   2. `count <= kMaxBlockedElementCount`.
-  void init_blocked_element_count(uint64_t count) {
-    ABSL_SWISSTABLE_ASSERT(blocked_element_count() == 0);
-    ABSL_SWISSTABLE_ASSERT(count <= kMaxBlockedElementCount);
-    data_ |= count << kBlockedElementsShift;
-  }
-  void set_blocked_element_count_to_zero() { data_ &= ~kBlockedElementMask; }
-
   GrowthInfoLowerBound growth_info_lower_bound() const {
     ABSL_SWISSTABLE_ASSERT(!is_small() &&
                            "we do not track growth for small tables");
-    return GrowthInfoLowerBound(static_cast<uint8_t>(
+    return GrowthInfoLowerBound::FromRawData(static_cast<uint16_t>(
         (data_ & kGrowthInfoLowerBoundMask) >> kGrowthInfoLowerBoundShift));
   }
 
@@ -988,7 +932,8 @@ class HashtableInlineData {
 
   // Overwrites single full slot with a deleted slot.
   void overwrite_full_as_deleted() {
-    data_ |= (GrowthInfoLowerBound::kDeletedBit << kGrowthInfoLowerBoundShift);
+    data_ &= ~(uint64_t{GrowthInfoLowerBound::kNoDeletedBit}
+               << kGrowthInfoLowerBoundShift);
   }
 
   void set_no_seed_for_testing() { data_ &= ~kSeedMask; }
@@ -996,29 +941,25 @@ class HashtableInlineData {
  private:
   // Bit layout of `data_` from MSB to LSB:
   // (38 bits)      : num_positions (`capacity + 1`)
-  // (8 bits)       : growth_info_lower_bound
-  // (3 bits)       : blocked_element_count
   // (1 bit)        : has_infoz
-  // (6 bits)       : size_lo (`size_hi` is in the backing array for
+  // (9 bits)       : growth_info_lower_bound (byte-aligned growth_left +
+  //                  1 no-deleted bit)
+  // (8 bits)       : size_lo (`size_hi` is in the backing array for
   //                  capacity >= kMinCapacityWithSizeHi)
   // (8 bits)       : seed (in the lowest bits so `seed()` is a single shift)
   static constexpr uint64_t kSeedMask = (uint64_t{1} << kSeedBitCount) - 1;
   static constexpr uint64_t kSizeLoOne = uint64_t{1} << kSizeLoShift;
   static constexpr uint64_t kHasInfozMask = uint64_t{1} << kHasInfozShift;
-  // TODO(b/187512498): get rid of blocked elements now that we have
-  // non-power-of-2 capacities.
-  static constexpr size_t kBlockedElementsShift =
-      kHasInfozShift + /*has_infoz*/ 1;
-  static constexpr uint64_t kBlockedElementMask =
-      uint64_t{kMaxBlockedElementCount} << kBlockedElementsShift;
   static constexpr size_t kGrowthInfoLowerBoundShift =
-      kBlockedElementsShift + kBlockedElementBitCount;
+      kSizeLoShift + kSizeLoBitCount;
   static constexpr uint64_t kGrowthInfoLowerBoundOne =
       uint64_t{1} << kGrowthInfoLowerBoundShift;
   static constexpr uint64_t kGrowthInfoLowerBoundMask =
-      uint64_t{0xff} << kGrowthInfoLowerBoundShift;
+      ((uint64_t{1} << kGrowthInfoLowerBoundBitCount) - 1)
+      << kGrowthInfoLowerBoundShift;
   static_assert(kGrowthInfoLowerBoundShift + kGrowthInfoLowerBoundBitCount ==
-                kNumPositionsShift);
+                kHasInfozShift);
+  static_assert(kHasInfozShift + /*has_infoz*/ 1 == kNumPositionsShift);
   static constexpr uint64_t kNonCapacityMask =
       (uint64_t{1} << kNumPositionsShift) - 1;
   static_assert(kMinCapacityWithSizeHi <= kMaxSizeLo + 1);
@@ -1040,7 +981,7 @@ class HashtableInlineData {
   void set_seed(uint8_t seed) { data_ = (data_ & ~kSeedMask) | seed; }
 
   // Adds `delta` (which must increment `size_lo` by 1) to `data_`. When
-  // `size_lo` wraps past `kMaxSizeLo` and carries into `has_infoz`, subtracts
+  // `size_lo` wraps past `kMaxSizeLo` and carries into upper bits, subtracts
   // half the carry to undo it and reset `size_lo` to `1 << kSizeHiShift`,
   // returning false.
   bool increment_size_lo_with_delta(uint64_t delta) {
@@ -1057,12 +998,6 @@ class HashtableInlineData {
 
 static_assert(sizeof(HashtableCapacity) == 8);
 static_assert(sizeof(HashtableInlineData) == 8);
-
-// For large tables, we limit the number of blocked elements to maintain O(1)
-// average case lookup complexity.
-constexpr size_t kMaxBlockedElementsForLargeTables = 5;
-static_assert(kMaxBlockedElementsForLargeTables <=
-              HashtableInlineData::kMaxBlockedElementCount);
 
 // H1 determines the initial probe offset via `ProbeCapacity::H1ToOffset` (using
 // the high bits of H1, where the per-table seed is XORed).
@@ -1267,8 +1202,6 @@ constexpr size_t NumControlBytes(size_t capacity) {
 // two uint32_ts). Returns 0 for smaller tables whose size and growth info fit
 // inline.
 constexpr size_t OverflowMetadataSizeForCapacity(size_t capacity) {
-  static_assert(kMinCapacityWithSizeHi <=
-                GrowthInfoLowerBound::kMaxGrowthLeftLowerBound + 1);
   return capacity >= kMinCapacityWithSizeHi ? sizeof(uint64_t) : 0;
 }
 
@@ -1303,8 +1236,7 @@ class RawHashSetLayout {
  public:
   // `slot_align_mask` is `alignof(slot_type) - 1`.
   explicit RawHashSetLayout(size_t capacity, size_t slot_size,
-                            size_t slot_align_mask, bool has_infoz,
-                            size_t blocked_element_count) {
+                            size_t slot_align_mask, bool has_infoz) {
     ABSL_SWISSTABLE_ASSERT(IsValidCapacity(capacity));
     const size_t metadata_size = MetadataBeforeControlSize(has_infoz, capacity);
     const size_t num_control_bytes = NumControlBytes(capacity);
@@ -1317,7 +1249,7 @@ class RawHashSetLayout {
     generation_offset_ = control_offset_ - NumGenerationBytes();
     ABSL_SWISSTABLE_ASSERT(!IsSmallCapacity(capacity) ||
                            control_offset_ == slot_offset_);
-    alloc_size_ = slot_offset_ + (capacity - blocked_element_count) * slot_size;
+    alloc_size_ = slot_offset_ + capacity * slot_size;
   }
 
   // Creates a layout for a small non-SOO table growing from capacity
@@ -1343,37 +1275,66 @@ class RawHashSetLayout {
   // array.
   size_t alloc_size() const { return alloc_size_; }
 
-  // Returns the largest multiple of 16 additional slots that fit within
-  // `max_alloc_bytes` beyond `alloc_size()`.
+  // Returns the largest multiple of `Group::kWidth` additional slots that fit
+  // within `max_alloc_bytes` beyond `alloc_size()`, assuming metadata size does
+  // not change.
   //
   // Requires:
-  //   - `this` was constructed with
-  //     `capacity > kNonPowerOfTwoReserveThreshold`, `slot_align_mask < 16`,
-  //     `blocked_element_count == 0`, and the same `slot_size`.
+  //   - `this` was constructed with `!is_single_group(capacity)`,
+  //     `slot_align_mask < Group::kWidth`, and the same `slot_size`.
   //   - `max_alloc_bytes >= alloc_size()`.
   size_t MaxExtraCapacityForAllocatedBytes(size_t max_alloc_bytes,
                                            size_t slot_size) const {
-    static_assert(kNonPowerOfTwoReserveThreshold + 1 >= kMinCapacityWithSizeHi);
     ABSL_SWISSTABLE_ASSERT(max_alloc_bytes >= alloc_size_);
     const size_t extra_bytes = max_alloc_bytes - alloc_size_;
-    const size_t bytes_per_group = 16 * (slot_size + 1);
+    const size_t bytes_per_group = Group::kWidth * (slot_size + 1);
     if (extra_bytes < bytes_per_group) return 0;
-    return 16 * (extra_bytes / bytes_per_group);
+    return Group::kWidth * (extra_bytes / bytes_per_group);
   }
 
-  // Expands the layout in place by `extra_capacity` (a multiple of 16).
+  // Expands the layout in place by `extra_capacity` (a multiple of
+  // `Group::kWidth`).
   //
-  // Requires the same preconditions as `MaxExtraCapacityForAllocatedBytes`, and
-  // `alloc_size() + extra_capacity * (slot_size + 1)` must not overflow. Above
-  // `kNonPowerOfTwoReserveThreshold`, `MetadataBeforeControlSize` is constant
-  // and `slot_align_mask + 1` divides 16, so adding `extra_capacity` slots
-  // leaves `control_offset_` and `generation_offset_` unchanged while shifting
-  // `slot_offset_` by `extra_capacity` and growing `alloc_size_` by
+  // Requires the same preconditions as `MaxExtraCapacityForAllocatedBytes`,
+  // `MetadataBeforeControlSize(has_infoz, capacity + extra_capacity) ==
+  // MetadataBeforeControlSize(has_infoz, capacity)`, and
+  // `alloc_size() + extra_capacity * (slot_size + 1)` must not overflow. When
+  // `MetadataBeforeControlSize` is unchanged and `slot_align_mask + 1` divides
+  // `Group::kWidth`, adding `extra_capacity` slots leaves `control_offset_` and
+  // `generation_offset_` unchanged while shifting `slot_offset_` by
+  // `extra_capacity` and growing `alloc_size_` by
   // `extra_capacity * (slot_size + 1)`.
   void AddCapacity(size_t extra_capacity, size_t slot_size) {
-    ABSL_SWISSTABLE_ASSERT((extra_capacity & 15) == 0);
+    ABSL_SWISSTABLE_ASSERT((extra_capacity & (Group::kWidth - 1)) == 0);
     slot_offset_ += extra_capacity;
     alloc_size_ += extra_capacity * (slot_size + 1);
+  }
+
+  // Expands `*this` to the largest single-group layout in
+  // `[capacity, max_capacity]` fitting in `max_alloc_bytes`, returning the new
+  // capacity.
+  size_t ExpandSingleGroupForAllocatedBytes(
+      size_t capacity, size_t max_capacity, size_t max_alloc_bytes,
+      size_t slot_size, size_t slot_align_mask, bool has_infoz) {
+    ABSL_SWISSTABLE_ASSERT(!IsSmallCapacity(capacity));
+    ABSL_SWISSTABLE_ASSERT(capacity <= max_capacity);
+    ABSL_SWISSTABLE_ASSERT(is_single_group(max_capacity));
+    ABSL_SWISSTABLE_ASSERT(max_alloc_bytes >= alloc_size_);
+    ABSL_SWISSTABLE_ASSERT((max_alloc_bytes & slot_align_mask) == 0);
+    if (max_alloc_bytes - alloc_size_ < slot_size) return capacity;
+    // Since `slot_align_mask + 1` divides `max_alloc_bytes` and `slot_size`,
+    // aligning `min_overhead + c` up cannot exceed
+    // `max_alloc_bytes - c * slot_size` when the unaligned sum fits.
+    const size_t min_overhead =
+        MetadataBeforeControlSize(has_infoz, capacity) + 1 + NumClonedBytes();
+    const size_t new_capacity =
+        (std::min)((max_alloc_bytes - min_overhead) / (slot_size + 1),
+                   max_capacity);
+    if (new_capacity <= capacity) return capacity;
+    *this =
+        RawHashSetLayout(new_capacity, slot_size, slot_align_mask, has_infoz);
+    ABSL_SWISSTABLE_ASSERT(alloc_size_ <= max_alloc_bytes);
+    return new_capacity;
   }
 
  private:
@@ -1721,29 +1682,10 @@ class CommonFields : public CommonFieldsGenerationInfo {
     CommonFieldsGenerationInfo::update_for_reserve(reservation, size());
   }
 
-  // Returns the number of blocked elements in the table.
-  // Blocked elements are located at the end of the table and do not have
-  // corresponding slots.
-  // Control bytes are set to kSentinel for blocked elements.
-  size_t blocked_element_count() const {
-    return inline_data_.blocked_element_count();
-  }
-  // Initializes the number of blocked elements in the table.
-  // Requires:
-  //   1. `blocked_element_count() == 0`.
-  //   2. `count <= kMaxBlockedElementCount`.
-  void init_blocked_element_count(size_t count) {
-    inline_data_.init_blocked_element_count(count);
-  }
-  void set_blocked_element_count_to_zero() {
-    inline_data_.set_blocked_element_count_to_zero();
-  }
-
   // The size of the backing array allocation.
   size_t alloc_size(size_t slot_size, size_t slot_align) const {
     return RawHashSetLayout(capacity(), slot_size,
-                            /*slot_align_mask=*/slot_align - 1, has_infoz(),
-                            blocked_element_count())
+                            /*slot_align_mask=*/slot_align - 1, has_infoz())
         .alloc_size();
   }
 
@@ -1784,7 +1726,7 @@ class CommonFields : public CommonFieldsGenerationInfo {
       sizeof(uint32_t) + NumGenerationBytes();
   static constexpr size_t kGrowthLeftOverflowOffset =
       sizeof(uint32_t) + kSizeHiOffset;
-  static constexpr size_t kGrowthLeftOverflowShift = 6;
+  static constexpr size_t kGrowthLeftOverflowShift = 7;
   static constexpr size_t kGrowthLeftOverflowUnit =
       size_t{1} << kGrowthLeftOverflowShift;
   static_assert(kGrowthLeftOverflowUnit * 2 - 1 ==
@@ -1795,8 +1737,6 @@ class CommonFields : public CommonFieldsGenerationInfo {
                 (std::numeric_limits<uint32_t>::max)());
 
   void* GrowthInfoOverflowAddress() const {
-    static_assert(GrowthInfoLowerBound::kMaxGrowthLeftLowerBound + 1 >=
-                  kMinCapacityWithSizeHi);
     return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(control()) -
                                    kGrowthLeftOverflowOffset);
   }
@@ -1857,7 +1797,7 @@ class raw_hash_set;
 //   * kEmpty -> kEmpty
 //   * _ -> kDeleted
 // PRECONDITION:
-//   IsValidCapacity(capacity)
+//   IsValidCapacity(capacity) && !is_single_group(capacity)
 //   ctrl[capacity] == ctrl_t::kSentinel
 //   ctrl[i] != ctrl_t::kSentinel for all i < capacity
 void ConvertDeletedToEmptyAndFullToDeleted(ctrl_t* ctrl, size_t capacity);
@@ -2200,7 +2140,7 @@ class ProbeCapacity {
 // every group for power-of-two num_positions). Once step reaches
 // num_positions - Width (congruent to -Width mod num_positions), it falls back
 // to reverse linear probing so non-power-of-two num_positions (always a
-// multiple of 16 >= Width) visits every group in at most
+// multiple of Width) visits every group in at most
 // 2 * num_positions / Width steps.
 template <size_t Width>
 class probe_seq {
@@ -2216,6 +2156,8 @@ class probe_seq {
   size_t offset(size_t i) const { return capacity_.Wrap(offset_ + i); }
 
   ABSL_ATTRIBUTE_ALWAYS_INLINE void next() {
+    ABSL_SWISSTABLE_ASSERT(capacity_.num_positions() > Width);
+    ABSL_SWISSTABLE_ASSERT((capacity_.num_positions() & (Width - 1)) == 0);
     ABSL_SWISSTABLE_ASSERT(index_ < 2 * capacity_.num_positions() &&
                            "full table!");
     offset_ = capacity_.Wrap(offset_ + step_);
