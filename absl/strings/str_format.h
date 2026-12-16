@@ -37,11 +37,13 @@
 //     stream, such as`std::cout`.
 //   * `absl::PrintF()`, `absl::FPrintF()` and `absl::SNPrintF()` as
 //     drop-in replacements for `std::printf()`, `std::fprintf()` and
-//     `std::snprintf()`.
+//     `std::snprintf()`, plus `absl::SpanPrintF()` for bounded formatting into
+//     an `absl::Span<char>`.
 //
 //     Note: An `absl::SPrintF()` drop-in replacement is not supported as it
-//     is generally unsafe due to buffer overflows. Use `absl::StrFormat` which
-//     returns the string as output instead of expecting a pre-allocated buffer.
+//     is generally unsafe due to buffer overflows. Use `absl::StrFormat()`
+//     which returns the string as output, or `absl::SpanPrintF()` if you need
+//     to write into a pre-allocated buffer.
 //
 // Additionally, you can provide a format string (and its associated arguments)
 // using one of the following abstractions:
@@ -467,6 +469,37 @@ int SNPrintF(char* absl_nonnull output, std::size_t size,
              const FormatSpec<Args...>& format, const Args&... args) {
   return str_format_internal::SnprintF(
       output, size, str_format_internal::UntypedFormatSpecImpl::Extract(format),
+      {str_format_internal::FormatArgImpl(args)...});
+}
+
+// SpanPrintF()
+//
+// Writes bounded, formatted output into `output` given a format string and zero
+// or more arguments. Prefer `absl::StrFormat()` when heap allocation is
+// acceptable, and prefer `absl::SpanPrintF()` over `absl::SNPrintF()` when
+// writing into a caller-owned buffer.
+//
+// A successful call writes at most `output.size()` bytes to `output`, including
+// a NUL-terminator when `output` is non-empty, and returns the number of bytes
+// that would have been written if truncation did not occur, not including the
+// NUL-terminator. If `output` is empty, nothing is written and that same byte
+// count is still returned. In the event of an error, a negative value is
+// returned and `errno` is set.
+//
+// Example:
+//
+//   std::string_view s = "Ulaanbaatar";
+//   char output[128];
+//   absl::SpanPrintF(output, "The capital of Mongolia is %s", s);
+//
+//   Post-condition: output == "The capital of Mongolia is Ulaanbaatar"
+//
+template <typename... Args>
+int SpanPrintF(absl::Span<char> output, const FormatSpec<Args...>& format,
+               const Args&... args) {
+  return str_format_internal::SnprintF(
+      output.data(), output.size(),
+      str_format_internal::UntypedFormatSpecImpl::Extract(format),
       {str_format_internal::FormatArgImpl(args)...});
 }
 
