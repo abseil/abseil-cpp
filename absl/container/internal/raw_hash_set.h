@@ -612,6 +612,13 @@ class HashtableCapacity {
   // Returns the number of probe positions (`capacity + 1`).
   constexpr size_t num_positions() const {
     ABSL_SWISSTABLE_ASSERT(IsValid());
+    if constexpr (sizeof(size_t) == 4) {
+      // On 32-bit platforms `MaxValidCapacity()` < 2^31, so `num_positions_`
+      // fits in 32 bits; stating this lets `MultiplyHigh` avoid a 32-bit mask
+      // after widening to `uint64_t`.
+      constexpr uint64_t kMaxSize = (std::numeric_limits<size_t>::max)();
+      ABSL_ASSUME(num_positions_ <= kMaxSize);
+    }
     return static_cast<size_t>(num_positions_);
   }
 
@@ -1532,11 +1539,11 @@ class CommonFields : public CommonFieldsGenerationInfo {
   // both reset `size_lo` to `1 << kSizeHiShift`, providing hysteresis so
   // alternating insertions and erasures do not thrash `size_hi`.
   size_t size() const {
-    const size_t lo = inline_data_.size_lo();
-    if (!inline_data_.has_size_hi()) return lo;
-    const size_t hi = GetSizeHi();
-    ABSL_SWISSTABLE_ASSERT(lo > 0 || hi == 0);
-    return (hi << HashtableInlineData::kSizeHiShift) + lo;
+#if defined(__wasm__) || defined(__OPTIMIZE_SIZE__)
+    return GetSizeSlow();
+#else
+    return GetSizeInline();
+#endif
   }
   void set_size(size_t size) {
     if (size == 0) {
@@ -1806,6 +1813,14 @@ class CommonFields : public CommonFieldsGenerationInfo {
     return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(control()) -
                                    kSizeHiOffset);
   }
+  size_t GetSizeInline() const {
+    const size_t lo = inline_data_.size_lo();
+    if (!inline_data_.has_size_hi()) return lo;
+    const size_t hi = GetSizeHi();
+    ABSL_SWISSTABLE_ASSERT(lo > 0 || hi == 0);
+    return (hi << HashtableInlineData::kSizeHiShift) + lo;
+  }
+  size_t GetSizeSlow() const;
   size_t GetSizeHi() const {
     return static_cast<size_t>(base_internal::UnalignedLoad32(SizeHiAddress()));
   }

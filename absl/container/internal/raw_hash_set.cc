@@ -163,6 +163,10 @@ GenerationType* EmptyGeneration() {
   return nullptr;
 }
 
+ABSL_ATTRIBUTE_NOINLINE size_t CommonFields::GetSizeSlow() const {
+  return GetSizeInline();
+}
+
 size_t TestOnlyH2Mask() { return size_t{0x7f}; }
 
 size_t TestOnlyIgnoredBitsMask() {
