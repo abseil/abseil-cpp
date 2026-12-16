@@ -19,13 +19,14 @@
 // Historical note: Abseil once provided an implementation of
 // `absl::string_view` as a polyfill for `std::string_view` prior to C++17. Now
 // that C++17 is required, `absl::string_view` is an alias for
-// `std::string_view`
+// `std::string_view`.
 
 #ifndef ABSL_STRINGS_STRING_VIEW_H_
 #define ABSL_STRINGS_STRING_VIEW_H_
 
 #include <algorithm>
-#include <string_view>
+#include <cstddef>
+#include <string_view>  // IWYU pragma: export
 
 #include "absl/base/attributes.h"
 #include "absl/base/config.h"
@@ -39,7 +40,7 @@ using std::string_view;
 // ClippedSubstr()
 //
 // Like `s.substr(pos, n)`, but clips `pos` to an upper bound of `s.size()`.
-// Provided because std::string_view::substr throws if `pos > size()`
+// Provided because std::string_view::substr throws if `pos > size()`.
 inline string_view ClippedSubstr(string_view s ABSL_ATTRIBUTE_LIFETIME_BOUND,
                                  size_t pos, size_t n = string_view::npos) {
   pos = (std::min)(pos, static_cast<size_t>(s.size()));
