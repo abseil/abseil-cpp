@@ -248,6 +248,8 @@ set(ABSL_INTERNAL_DLL_FILES
   "random/exponential_distribution.h"
   "random/gaussian_distribution.cc"
   "random/gaussian_distribution.h"
+  "random/internal/chacha_impl.cc"
+  "random/internal/chacha_impl.h"
   "random/internal/distribution_caller.h"
   "random/internal/entropy_pool.cc"
   "random/internal/entropy_pool.h"

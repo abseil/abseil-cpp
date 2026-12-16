@@ -627,6 +627,28 @@ absl_cc_library(
 # Internal-only target, do not depend on directly.
 absl_cc_library(
   NAME
+    random_internal_chacha_impl
+  HDRS
+    "internal/chacha_impl.h"
+  SRCS
+    "internal/chacha_impl.cc"
+  COPTS
+    ${ABSL_DEFAULT_COPTS}
+  LINKOPTS
+    ${ABSL_DEFAULT_LINKOPTS}
+  DEPS
+    absl::base_cpu_detect
+    absl::bits
+    absl::config
+    absl::core_headers
+    absl::endian
+    absl::raw_logging_internal
+    absl::span
+)
+
+# Internal-only target, do not depend on directly.
+absl_cc_library(
+  NAME
     random_internal_entropy_pool
   HDRS
     "internal/entropy_pool.h"
@@ -1075,6 +1097,26 @@ absl_cc_test(
   DEPS
     absl::random_internal_seed_material
     absl::span
+    GTest::gmock
+    GTest::gtest_main
+)
+
+# Internal-only target, do not depend on directly.
+absl_cc_test(
+  NAME
+    random_internal_chacha_impl_test
+  SRCS
+    "internal/chacha_impl_test.cc"
+  COPTS
+    ${ABSL_TEST_COPTS}
+  LINKOPTS
+    ${ABSL_DEFAULT_LINKOPTS}
+  DEPS
+    absl::config
+    absl::random_internal_chacha_impl
+    absl::span
+    absl::string_view
+    absl::strings
     GTest::gmock
     GTest::gtest_main
 )
