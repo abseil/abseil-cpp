@@ -60,7 +60,6 @@
 #include "absl/meta/type_traits.h"
 #include "absl/numeric/bits.h"
 #include "absl/numeric/int128.h"
-#include "absl/strings/string_view.h"
 #include "absl/types/optional.h"
 #include "absl/types/variant.h"
 #include "absl/utility/utility.h"
@@ -576,7 +575,7 @@ H AbslHashValue(H hash_state, const std::shared_ptr<T>& ptr) {
 // where the traits' `eq()` member isn't equivalent to `==` on the underlying
 // character type.
 template <typename H>
-H AbslHashValue(H hash_state, absl::string_view str) {
+H AbslHashValue(H hash_state, std::string_view str) {
   return H::combine_contiguous(std::move(hash_state), str.data(), str.size());
 }
 

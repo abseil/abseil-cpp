@@ -19,13 +19,13 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
 #include "gtest/gtest.h"
 #include "absl/base/config.h"
 #include "absl/hash/hash.h"
-#include "absl/strings/string_view.h"
 
 namespace absl {
 ABSL_NAMESPACE_BEGIN
@@ -121,10 +121,10 @@ TEST(CanonicalHashKeyTest, DataPointerForSmallAndLargeKeys) {
   EXPECT_EQ(hk_int32.data().ToValue<int32_t>(), 42);
 
   // Cheap to copy keys are stored by value.
-  absl::string_view sv = "hello";
-  CanonicalHashKey<absl::string_view> hk_sv{sv};
-  EXPECT_EQ(hk_sv.data().ToPtr<absl::string_view>(), &hk_sv.key);
-  EXPECT_NE(hk_sv.data().ToPtr<absl::string_view>(), &sv);
+  std::string_view sv = "hello";
+  CanonicalHashKey<std::string_view> hk_sv{sv};
+  EXPECT_EQ(hk_sv.data().ToPtr<std::string_view>(), &hk_sv.key);
+  EXPECT_NE(hk_sv.data().ToPtr<std::string_view>(), &sv);
 
   // Expensive to copy keys are stored by reference.
   std::string s = "hello";
