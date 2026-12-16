@@ -77,7 +77,7 @@ using EnableIfString = std::enable_if_t<std::is_same_v<T, std::string>>;
 // Reference-counted representation of Status data.
 class StatusRep {
  public:
-  StatusRep(absl::StatusCode code_arg, absl::string_view message_arg,
+  StatusRep(absl::StatusCode code_arg, std::string_view message_arg,
             std::unique_ptr<status_internal::Payloads> payloads_arg)
       : ref_(int32_t{1}),
         code_(code_arg),
@@ -101,15 +101,15 @@ class StatusRep {
   void Unref() const;
 
   // Payload methods correspond to the same methods in absl::Status.
-  std::optional<absl::Cord> GetPayload(absl::string_view type_url) const;
-  void SetPayload(absl::string_view type_url, absl::Cord payload);
+  std::optional<absl::Cord> GetPayload(std::string_view type_url) const;
+  void SetPayload(std::string_view type_url, absl::Cord payload);
   struct EraseResult {
     bool erased;
     uintptr_t new_rep;
   };
-  EraseResult ErasePayload(absl::string_view type_url);
+  EraseResult ErasePayload(std::string_view type_url);
   void ForEachPayload(
-      absl::FunctionRef<void(absl::string_view, const absl::Cord&)> visitor)
+      absl::FunctionRef<void(std::string_view, const absl::Cord&)> visitor)
       const;
 
   // Returns the raw payload list, or nullptr if there are none. Unlike
@@ -130,13 +130,13 @@ class StatusRep {
   // If `new_message` is provided, the message will be replaced with the new
   // message.
   StatusRep* absl_nonnull Clone(
-      absl::optional_ref<absl::string_view> new_message, bool include_payloads,
+      absl::optional_ref<std::string_view> new_message, bool include_payloads,
       bool include_source_locations) const;
 
   // Same as Clone(), but also removes a reference to `this`. `this` is not safe
   // to be used after calling as it may have been deleted.
   StatusRep* absl_nonnull CloneAndUnref(
-      absl::optional_ref<absl::string_view> new_message, bool include_payloads,
+      absl::optional_ref<std::string_view> new_message, bool include_payloads,
       bool include_source_locations) const;
   StatusRep* absl_nonnull CloneAndUnref() const;
 
@@ -147,7 +147,7 @@ class StatusRep {
   absl::StatusCode code_;
 
   // As an internal implementation detail, we guarantee that if status.message()
-  // is non-empty, then the resulting string_view is null terminated.
+  // is non-empty, then the resulting std::string_view is null terminated.
   // This is required to implement 'StatusMessageAsCStr(...)'
   //
   // NOTE: if most statuses are constructed with messages that are either empty

@@ -24,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "absl/base/attributes.h"
@@ -42,7 +43,6 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
-#include "absl/strings/string_view.h"
 #include "absl/types/optional_ref.h"
 #include "absl/types/source_location.h"
 #include "absl/types/span.h"
@@ -62,7 +62,7 @@ void StatusRep::Unref() const {
 }
 
 static std::optional<size_t> FindPayloadIndexByUrl(const Payloads* payloads,
-                                                   absl::string_view type_url) {
+                                                   std::string_view type_url) {
   if (payloads == nullptr) return std::nullopt;
 
   for (size_t i = 0; i < payloads->size(); ++i) {
@@ -73,7 +73,7 @@ static std::optional<size_t> FindPayloadIndexByUrl(const Payloads* payloads,
 }
 
 std::optional<absl::Cord> StatusRep::GetPayload(
-    absl::string_view type_url) const {
+    std::string_view type_url) const {
   std::optional<size_t> index =
       status_internal::FindPayloadIndexByUrl(payloads_.get(), type_url);
   if (index.has_value()) return (*payloads_)[index.value()].payload;
@@ -81,7 +81,7 @@ std::optional<absl::Cord> StatusRep::GetPayload(
   return std::nullopt;
 }
 
-void StatusRep::SetPayload(absl::string_view type_url, absl::Cord payload) {
+void StatusRep::SetPayload(std::string_view type_url, absl::Cord payload) {
   if (payloads_ == nullptr) {
     payloads_ = std::make_unique<status_internal::Payloads>();
   }
@@ -96,7 +96,7 @@ void StatusRep::SetPayload(absl::string_view type_url, absl::Cord payload) {
   payloads_->push_back({std::string(type_url), std::move(payload)});
 }
 
-StatusRep::EraseResult StatusRep::ErasePayload(absl::string_view type_url) {
+StatusRep::EraseResult StatusRep::ErasePayload(std::string_view type_url) {
   std::optional<size_t> index =
       status_internal::FindPayloadIndexByUrl(payloads_.get(), type_url);
   if (!index.has_value()) return {false, Status::PointerToRep(this)};
@@ -115,7 +115,7 @@ StatusRep::EraseResult StatusRep::ErasePayload(absl::string_view type_url) {
 }
 
 void StatusRep::ForEachPayload(
-    absl::FunctionRef<void(absl::string_view, const absl::Cord&)> visitor)
+    absl::FunctionRef<void(std::string_view, const absl::Cord&)> visitor)
     const {
   if (auto* payloads = payloads_.get()) {
     bool in_reverse =
@@ -156,7 +156,7 @@ std::string StatusRep::ToString(StatusToStringMode mode) const {
   if (with_payload) {
     status_internal::StatusPayloadPrinter printer =
         status_internal::GetStatusPayloadPrinter();
-    this->ForEachPayload([&](absl::string_view type_url,
+    this->ForEachPayload([&](std::string_view type_url,
                              const absl::Cord& payload) {
       std::optional<std::string> result;
       if (printer) result = printer(type_url, payload);
@@ -170,7 +170,7 @@ std::string StatusRep::ToString(StatusToStringMode mode) const {
       (mode & StatusToStringMode::kWithSourceLocation) ==
       StatusToStringMode::kWithSourceLocation;
   if (with_source_location && !source_locations_.empty()) {
-    absl::string_view whitespace = (absl::Hash<int>{}(42) % 2 == 0) ? "" : " ";
+    std::string_view whitespace = (absl::Hash<int>{}(42) % 2 == 0) ? "" : " ";
     absl::StrAppend(&text, "\n=== Source Location Trace: ===", whitespace,
                     "\n");
     for (const absl::SourceLocation loc : GetSourceLocations()) {
@@ -217,7 +217,7 @@ bool StatusRep::operator==(const StatusRep& other) const {
 }
 
 StatusRep* absl_nonnull StatusRep::Clone(
-    absl::optional_ref<absl::string_view> new_message, bool include_payloads,
+    absl::optional_ref<std::string_view> new_message, bool include_payloads,
     bool include_source_locations) const {
   // Optimization: no need to create a clone if we already have a refcount of 1.
   if (ref_.load(std::memory_order_acquire) == 1 && !new_message.has_value() &&
@@ -246,7 +246,7 @@ StatusRep* absl_nonnull StatusRep::CloneAndUnref() const {
 }
 
 StatusRep* absl_nonnull StatusRep::CloneAndUnref(
-    absl::optional_ref<absl::string_view> new_message, bool include_payloads,
+    absl::optional_ref<std::string_view> new_message, bool include_payloads,
     bool include_source_locations) const {
   StatusRep* new_rep =
       Clone(new_message, /*include_payloads=*/include_payloads,

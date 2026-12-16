@@ -18,6 +18,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -31,7 +32,6 @@
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/string_view.h"
 #include "absl/types/source_location.h"
 
 namespace absl {
@@ -62,8 +62,8 @@ void CheckSourceLocation(
   ASSERT_EQ(status.GetSourceLocations().size(), lines.size())
       << "Size check failed at " << loc.line();
   for (size_t i = 0; i < lines.size(); ++i) {
-    EXPECT_EQ(absl::string_view(status.GetSourceLocations()[i].file_name()),
-              absl::string_view(loc.file_name()))
+    EXPECT_EQ(std::string_view(status.GetSourceLocations()[i].file_name()),
+              std::string_view(loc.file_name()))
         << "File name check failed at " << loc.line();
     EXPECT_EQ(status.GetSourceLocations()[i].line(), lines[i])
         << "Line check failed at " << loc.line();
@@ -94,8 +94,8 @@ TEST_F(StatusBuilderTest, ImplicitSourceLocation) {
   const StatusBuilder builder(absl::OkStatus());
   auto loc = absl::SourceLocation::current();
   EXPECT_THAT(builder.source_location().file_name(),
-              AnyOf(Eq(absl::string_view(loc.file_name())),
-                    Eq(absl::string_view("<source_location>"))));
+              AnyOf(Eq(std::string_view(loc.file_name())),
+                    Eq(std::string_view("<source_location>"))));
   EXPECT_THAT(builder.source_location().line(),
               AnyOf(Eq(1), Eq(loc.line() - 1)));
 }
@@ -259,7 +259,7 @@ TEST_F(StatusBuilderTest, WithMoveOnlyAdaptor) {
 }
 
 struct StringifiableType {
-  absl::string_view message;
+  std::string_view message;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const StringifiableType& o) {

@@ -621,7 +621,7 @@ class StringifyRandom {
   }
 
  public:
-  static absl::string_view OpenBrackets() {
+  static std::string_view OpenBrackets() {
     switch (RandomBraces()) {
       case kBareParens:
         return "(";
@@ -635,7 +635,7 @@ class StringifyRandom {
     return "(";
   }
 
-  static absl::string_view CloseBrackets() {
+  static std::string_view CloseBrackets() {
     switch (RandomBraces()) {
       case kBareParens:
         return ")";

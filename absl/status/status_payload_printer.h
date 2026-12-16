@@ -38,7 +38,7 @@ namespace status_internal {
 // future in a non-backward-compatible way. Since it's only meant for debugging
 // purpose, you should not rely on it in any critical logic.
 using StatusPayloadPrinter = std::optional<std::string> (*absl_nullable)(
-    absl::string_view, const absl::Cord&);
+    std::string_view, const absl::Cord&);
 
 // Sets the global payload printer. Only one printer should be set per process.
 // If multiple printers are set, it's undefined which one will be used.
