@@ -313,7 +313,7 @@ Cord::Cord(const Cord&) = default;
 
 Cord& Cord::operator=(const Cord&) = default;
 
-Cord& Cord::operator=(Cord&&) = default;
+Cord& Cord::operator=(Cord&&) noexcept = default;
 
 Cord::Cord(absl::string_view src, MethodIdentifier method) {
   const size_t n = src.size();

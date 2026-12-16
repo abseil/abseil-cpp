@@ -193,9 +193,9 @@ class ABSL_ATTRIBUTE_TRIVIAL_ABI Cord {
   // Moves need to be declared since they are otherwise inhibited via the
   // declaration of the destructor.
   Cord(const Cord&);
-  Cord(Cord&&) = default;
+  Cord(Cord&&) noexcept = default;
   Cord& operator=(const Cord&);
-  Cord& operator=(Cord&&);
+  Cord& operator=(Cord&&) noexcept;
 
   // Creates a Cord from a `src` string. This constructor is marked explicit to
   // prevent implicit Cord constructions from arguments convertible to an
@@ -924,7 +924,7 @@ class ABSL_ATTRIBUTE_TRIVIAL_ABI Cord {
 
     InlineRep() = default;
     InlineRep(const InlineRep& src);
-    InlineRep(InlineRep&& src);
+    InlineRep(InlineRep&& src) noexcept;
     InlineRep& operator=(const InlineRep& src);
     InlineRep& operator=(InlineRep&& src) noexcept;
 
@@ -1191,7 +1191,8 @@ inline Cord::InlineRep::InlineRep(const Cord::InlineRep& src) {
   }
 }
 
-inline Cord::InlineRep::InlineRep(Cord::InlineRep&& src) : data_(src.data_) {
+inline Cord::InlineRep::InlineRep(Cord::InlineRep&& src) noexcept
+    : data_(src.data_) {
   src.ResetToEmpty();
 }
 

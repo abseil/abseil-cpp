@@ -3601,6 +3601,13 @@ TEST_P(CordTest, MakeFragmentedCordFromVector) {
   ASSERT_TRUE(++chunk_it == fragmented.chunk_end());
 }
 
+TEST_P(CordTest, NothrowTraits) {
+  static_assert(std::is_nothrow_default_constructible_v<absl::Cord>);
+  static_assert(std::is_nothrow_move_constructible_v<absl::Cord>);
+  static_assert(std::is_nothrow_move_assignable_v<absl::Cord>);
+  static_assert(std::is_nothrow_swappable_v<absl::Cord>);
+}
+
 TEST_P(CordTest, CordChunkIteratorTraits) {
   static_assert(std::is_copy_constructible_v<absl::Cord::ChunkIterator>);
   static_assert(std::is_copy_assignable_v<absl::Cord::ChunkIterator>);
