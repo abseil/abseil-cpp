@@ -419,7 +419,11 @@ static constexpr double kDoublePrecisionCheckMax =
 // floating-point std::to_chars also requires macOS 13.3+ / iOS 16.3+ dylib
 // support (tracked via _LIBCPP_AVAILABILITY_HAS_TO_CHARS_FLOATING_POINT in
 // libc++ 16+ / Xcode 14.3+, and marked unavailable on Apple in libc++ 14-15).
-#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+#if defined(__OPTIMIZE_SIZE__)
+// Floating-point std::to_chars in libc++ pulls in ~104 KiB of Ryu lookup
+// tables, so prefer the smaller snprintf fallback in size-optimized builds.
+#define ABSL_INTERNAL_HAVE_STD_TO_CHARS_FLOAT 0
+#elif defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
 #define ABSL_INTERNAL_HAVE_STD_TO_CHARS_FLOAT 1
 #elif defined(_LIBCPP_VERSION) && _LIBCPP_VERSION >= 14000 &&       \
     ((defined(_LIBCPP_AVAILABILITY_HAS_TO_CHARS_FLOATING_POINT) &&  \
