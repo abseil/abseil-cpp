@@ -118,17 +118,26 @@ class CrcCordState {
   void Poison();
 
  private:
+  // Sentinel refcount for the immortal shared empty RefcountedRep.
+  static constexpr int32_t kImmortalCount = -1;
+
+  struct Immortal {};
+
   struct RefcountedRep {
+    RefcountedRep() = default;
+    explicit RefcountedRep(Immortal) : count(kImmortalCount) {}
+
     std::atomic<int32_t> count{1};
     Rep rep;
   };
 
-  // Adds a reference to the shared global empty `RefcountedRep`, and returns a
-  // pointer to the `RefcountedRep`. This is an optimization to avoid unneeded
-  // allocations when the allocation is unlikely to ever be used. The returned
-  // pointer can be `Unref()`ed when it is no longer needed.  Since the returned
-  // instance will always have a reference counter greater than 1, attempts to
-  // modify it (by calling `mutable_rep()`) will create a new unshared copy.
+  // Returns a pointer to the immortal shared global empty `RefcountedRep`.
+  // This is an optimization to avoid unneeded allocations and atomic refcount
+  // updates when the allocation is unlikely to ever be used. The returned
+  // pointer can be `Unref()`ed when it is no longer needed (`Ref()` and
+  // `Unref()` are no-ops on the immortal instance). Since its reference count
+  // is never 1, attempts to modify it (by calling `mutable_rep()`) will create
+  // a new unshared copy.
   static RefcountedRep* RefSharedEmptyRep();
 
   static void Ref(RefcountedRep* r);

@@ -17,7 +17,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <thread>  // NOLINT(build/c++11)
 #include <utility>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "absl/crc/crc32c.h"
@@ -30,6 +32,61 @@ TEST(CrcCordState, Default) {
   EXPECT_EQ(state.Checksum(), absl::crc32c_t{0});
   state.Normalize();
   EXPECT_EQ(state.Checksum(), absl::crc32c_t{0});
+}
+
+TEST(CrcCordState, DefaultSharesEmptyRepAndDetachesOnMutation) {
+  absl::crc_internal::CrcCordState a;
+  absl::crc_internal::CrcCordState b;
+  const absl::crc_internal::CrcCordState::Rep* empty_rep = &a.rep();
+  EXPECT_EQ(&b.rep(), empty_rep);
+
+  auto* rep = a.mutable_rep();
+  rep->prefix_crc.push_back(
+      absl::crc_internal::CrcCordState::PrefixCrc(1000, absl::crc32c_t{1000}));
+  EXPECT_NE(&a.rep(), empty_rep);
+  EXPECT_EQ(&b.rep(), empty_rep);
+  EXPECT_EQ(a.Checksum(), absl::crc32c_t{1000});
+  EXPECT_EQ(b.Checksum(), absl::crc32c_t{0});
+
+  b.Poison();
+  EXPECT_NE(&b.rep(), empty_rep);
+  EXPECT_NE(b.Checksum(), absl::crc32c_t{0});
+
+  absl::crc_internal::CrcCordState c;
+  EXPECT_EQ(&c.rep(), empty_rep);
+  EXPECT_EQ(c.Checksum(), absl::crc32c_t{0});
+}
+
+TEST(CrcCordState, ConcurrentDefaultConstructCopyMoveAndMutate) {
+  constexpr int kNumThreads = 8;
+  constexpr int kIterations = 1000;
+  std::vector<std::thread> threads;
+  threads.reserve(kNumThreads);
+  for (int t = 0; t < kNumThreads; ++t) {
+    threads.emplace_back([t]() {
+      for (int i = 0; i < kIterations; ++i) {
+        absl::crc_internal::CrcCordState a;
+        absl::crc_internal::CrcCordState b = a;
+        absl::crc_internal::CrcCordState c = std::move(b);
+        EXPECT_EQ(a.Checksum(), absl::crc32c_t{0});
+        EXPECT_EQ(c.Checksum(), absl::crc32c_t{0});
+
+        absl::crc_internal::CrcCordState::Rep* rep = c.mutable_rep();
+        const absl::crc32c_t crc{
+            static_cast<uint32_t>(t * kIterations + i + 1)};
+        rep->prefix_crc.push_back(
+            absl::crc_internal::CrcCordState::PrefixCrc(100, crc));
+        EXPECT_EQ(c.Checksum(), crc);
+        EXPECT_EQ(a.Checksum(), absl::crc32c_t{0});
+
+        c = absl::crc_internal::CrcCordState();
+        EXPECT_EQ(c.Checksum(), absl::crc32c_t{0});
+      }
+    });
+  }
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
 }
 
 TEST(CrcCordState, Normalize) {
