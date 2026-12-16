@@ -121,6 +121,32 @@ struct has_Resize_and_overwrite<
 
 #endif  // ifndef ABSL_INTERNAL_HAS_RESIZE_AND_OVERWRITE
 
+// Returns a prvalue copy of `v` (equivalent to C++23 `auto(v)`). Used so
+// callbacks receive prvalues matching C++23
+// `basic_string::resize_and_overwrite` even on MSVC in C++17 mode, where `T{x}`
+// on scalar/pointer types can preserve lvalue category.
+template <typename U>
+constexpr U DecayCopy(U v) noexcept {
+  return v;
+}
+
+// Wraps `op` so that invoking it checks that the return value is in `[0, n]`.
+template <typename T, typename Op>
+auto WrapResizeAndOverwriteOp(Op operation) {
+  using ValuePtr = typename T::value_type*;
+  using SizeType = typename T::size_type;
+  return [op = std::move(operation)](ValuePtr buf, const SizeType n) mutable {
+    auto raw_size = std::move(op)(DecayCopy(buf), DecayCopy(n));
+    using ReturnType = decltype(raw_size);
+    if constexpr (std::is_signed_v<ReturnType>) {
+      absl::base_internal::HardeningAssertGE(raw_size, ReturnType{0});
+    }
+    absl::base_internal::HardeningAssertLE(
+        static_cast<std::make_unsigned_t<ReturnType>>(raw_size), n);
+    return static_cast<SizeType>(raw_size);
+  };
+}
+
 // A less-efficient fallback implementation that uses resize().
 template <typename T, typename Op>
 void StringResizeAndOverwriteFallback(T& str, typename T::size_type n, Op op) {
@@ -137,9 +163,8 @@ void StringResizeAndOverwriteFallback(T& str, typename T::size_type n, Op op) {
   }
 #endif
   typename T::size_type new_size =
-      static_cast<typename T::size_type>(std::move(op)(str.data(), n));
-  absl::base_internal::HardeningAssertGE(new_size, typename T::size_type{0});
-  absl::base_internal::HardeningAssertLE(new_size, n);
+      strings_internal::WrapResizeAndOverwriteOp<T>(std::move(op))(str.data(),
+                                                                   n);
   absl::base_internal::HardeningAssert(str.data()[n] ==
                                        typename T::value_type{});
   str.erase(new_size);
@@ -148,20 +173,24 @@ void StringResizeAndOverwriteFallback(T& str, typename T::size_type n, Op op) {
 template <typename T, typename Op>
 void StringResizeAndOverwriteImpl(T& str, typename T::size_type n, Op op) {
 #ifdef ABSL_INTERNAL_HAS_RESIZE_AND_OVERWRITE
-  str.resize_and_overwrite(n, std::move(op));
+  str.resize_and_overwrite(
+      n, strings_internal::WrapResizeAndOverwriteOp<T>(std::move(op)));
 #else
   if constexpr (strings_internal::
                     has__google_nonstandard_backport_resize_and_overwrite<
                         T>::value) {
-    str.__google_nonstandard_backport_resize_and_overwrite(n, std::move(op));
+    str.__google_nonstandard_backport_resize_and_overwrite(
+        n, strings_internal::WrapResizeAndOverwriteOp<T>(std::move(op)));
   } else if constexpr (strings_internal::has__resize_and_overwrite<T>::value) {
-    str.__resize_and_overwrite(n, std::move(op));
+    str.__resize_and_overwrite(
+        n, strings_internal::WrapResizeAndOverwriteOp<T>(std::move(op)));
   } else if constexpr (strings_internal::has__resize_default_init<T>::value) {
     str.__resize_default_init(n);
-    str.__resize_default_init(
-        static_cast<typename T::size_type>(std::move(op)(str.data(), n)));
+    str.__resize_default_init(strings_internal::WrapResizeAndOverwriteOp<T>(
+        std::move(op))(str.data(), n));
   } else if constexpr (strings_internal::has_Resize_and_overwrite<T>::value) {
-    str._Resize_and_overwrite(n, std::move(op));
+    str._Resize_and_overwrite(
+        n, strings_internal::WrapResizeAndOverwriteOp<T>(std::move(op)));
   } else {
     strings_internal::StringResizeAndOverwriteFallback(str, n, std::move(op));
   }

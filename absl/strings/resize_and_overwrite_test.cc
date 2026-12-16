@@ -20,6 +20,7 @@
 
 #include "gtest/gtest.h"
 #include "absl/base/dynamic_annotations.h"
+#include "absl/base/macros.h"
 #include "absl/log/absl_check.h"
 
 namespace {
@@ -150,5 +151,42 @@ INSTANTIATE_TEST_SUITE_P(StringResizeAndOverwriteTestSuite,
                              {10, 15, 0},
                          }));
 // clang-format on
+
+TEST(StringResizeAndOverwriteCallbackTest, RvalueRefArguments) {
+  // Use a functor struct rather than a captureless lambda to avoid an MSVC
+  // /std:c++20 (/Zc:lambda) bug with rvalue-reference lambda parameters.
+  struct Callback {
+    size_t operator()(char*&& p, size_t&& n) const {
+      EXPECT_EQ(n, 5);
+      std::fill(p, p + 3, 'a');
+      return size_t{3};
+    }
+  };
+  std::string s;
+  absl::StringResizeAndOverwrite(s, 5, Callback{});
+  EXPECT_EQ(s, "aaa");
+}
+
+bool IsHardened() {
+  bool hardened = false;
+  ABSL_HARDENING_ASSERT([&hardened]() {
+    hardened = true;
+    return true;
+  }());
+  return hardened;
+}
+
+TEST(StringResizeAndOverwriteDeathTest, OutOfBoundsReturn) {
+  if (!IsHardened()) {
+    GTEST_SKIP() << "Skipping test without hardening.";
+  }
+  std::string s;
+  EXPECT_DEATH_IF_SUPPORTED(
+      absl::StringResizeAndOverwrite(s, 5, [](char*, size_t) { return -1; }),
+      "");
+  EXPECT_DEATH_IF_SUPPORTED(absl::StringResizeAndOverwrite(
+                                s, 5, [](char*, size_t) { return size_t{6}; }),
+                            "");
+}
 
 }  // namespace
