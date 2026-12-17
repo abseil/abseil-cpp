@@ -1591,7 +1591,7 @@ ABSL_ATTRIBUTE_NOINLINE static bool TryAcquireWithSpinning(
 }
 
 // Target duration of TryAcquireWithSpinning() on multi-CPU hosts.
-static constexpr int64_t kSpinNanoseconds = 800;
+static constexpr int64_t kSpinNanoseconds = 1300;
 
 ABSL_ATTRIBUTE_NOINLINE static void ProbeMutexSpinLoop(int iterations) {
   std::atomic<intptr_t> mu{kMuWriter};
