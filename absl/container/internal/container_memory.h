@@ -54,6 +54,10 @@ namespace container_internal {
 // - In order to prevent user code from depending on iteration order for small
 //   tables, we would need to randomize the iteration order somehow.
 constexpr size_t HashtableSooCapacity() { return 1; }
+// Initial heap capacity allocated when growing past 1 element or when
+// forced-sampling an SOO table.
+inline constexpr size_t kInitialAllocatedCapacity =
+    2 * HashtableSooCapacity() + 1;
 
 // HashtableTypeInfo bundles the numeric properties of a raw_hash_set<T, ...>
 // instantiation. It is defined here (rather than in raw_hash_set.h) so that
