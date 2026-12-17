@@ -261,7 +261,7 @@ struct Mallocator {
   };
   Mallocator() = default;
   template <class U>
-  Mallocator(const Mallocator<U>&) {}  // NOLINT(runtime/explicit)
+  Mallocator(const Mallocator<U>&) {}  // NOLINT(google-explicit-constructor)
 
   T* allocate(size_t n) { return static_cast<T*>(std::malloc(n * sizeof(T))); }
   void deallocate(T* p, size_t) { std::free(p); }

@@ -1117,7 +1117,7 @@ TEST(HashTest, StandardHashContainerUsage) {
 }
 
 struct ConvertibleFromNoOp {
-  ConvertibleFromNoOp(NoOp) {}  // NOLINT(runtime/explicit)
+  ConvertibleFromNoOp(NoOp) {}  // NOLINT(google-explicit-constructor)
 
   template <typename H>
   friend H AbslHashValue(H hash_state, ConvertibleFromNoOp) {

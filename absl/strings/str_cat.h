@@ -353,13 +353,14 @@ class AlphaNum {
 
   // Prevent brace initialization
   template <typename T>
-  AlphaNum(std::initializer_list<T>) = delete;  // NOLINT(runtime/explicit)
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  AlphaNum(std::initializer_list<T>) = delete;
 
-  AlphaNum(int x)  // NOLINT(runtime/explicit)
+  AlphaNum(int x)  // NOLINT(google-explicit-constructor)
       : piece_(digits_, static_cast<size_t>(
                             numbers_internal::FastIntToBuffer(x, digits_) -
                             &digits_[0])) {}
-  AlphaNum(unsigned int x)  // NOLINT(runtime/explicit)
+  AlphaNum(unsigned int x)  // NOLINT(google-explicit-constructor)
       : piece_(digits_, static_cast<size_t>(
                             numbers_internal::FastIntToBuffer(x, digits_) -
                             &digits_[0])) {}
@@ -380,44 +381,44 @@ class AlphaNum {
                             numbers_internal::FastIntToBuffer(x, digits_) -
                             &digits_[0])) {}
 
-  AlphaNum(float f)  // NOLINT(runtime/explicit)
+  AlphaNum(float f)  // NOLINT(google-explicit-constructor)
       : piece_(digits_, numbers_internal::SixDigitsToBuffer(
                             static_cast<double>(f), digits_)) {}
-  AlphaNum(double f)  // NOLINT(runtime/explicit)
+  AlphaNum(double f)  // NOLINT(google-explicit-constructor)
       : piece_(digits_, numbers_internal::SixDigitsToBuffer(f, digits_)) {}
 
-  AlphaNum(Hex hex)  // NOLINT(runtime/explicit)
+  AlphaNum(Hex hex)  // NOLINT(google-explicit-constructor)
       : piece_(hex.FormatToBuffer(digits_)) {}
-  AlphaNum(Dec dec)  // NOLINT(runtime/explicit)
+  AlphaNum(Dec dec)  // NOLINT(google-explicit-constructor)
       : piece_(dec.FormatToBuffer(digits_)) {}
 
   template <size_t size>
-  AlphaNum(  // NOLINT(runtime/explicit)
+  AlphaNum(  // NOLINT(google-explicit-constructor)
       const strings_internal::AlphaNumBuffer<size>& buf
           ABSL_ATTRIBUTE_LIFETIME_BOUND)
       : piece_(&buf.data[0], buf.size) {}
 
-  AlphaNum(const char* absl_nullable c_str  // NOLINT(runtime/explicit)
-               ABSL_ATTRIBUTE_LIFETIME_BOUND)
+  AlphaNum(  // NOLINT(google-explicit-constructor)
+      const char* absl_nullable c_str ABSL_ATTRIBUTE_LIFETIME_BOUND)
       : piece_(NullSafeStringView(c_str)) {}
-  AlphaNum(absl::string_view pc  // NOLINT(runtime/explicit)
+  AlphaNum(absl::string_view pc  // NOLINT(google-explicit-constructor)
                ABSL_ATTRIBUTE_LIFETIME_BOUND)
       : piece_(pc) {}
 
   template <typename T, typename = std::enable_if_t<HasAbslStringify<T>::value>>
-  AlphaNum(  // NOLINT(runtime/explicit)
+  AlphaNum(  // NOLINT(google-explicit-constructor)
       const T& v ABSL_ATTRIBUTE_LIFETIME_BOUND,
       strings_internal::StringifySink&& sink ABSL_ATTRIBUTE_LIFETIME_BOUND = {})
       : piece_(strings_internal::ExtractStringification(sink, v)) {}
 
   template <typename Allocator>
-  AlphaNum(  // NOLINT(runtime/explicit)
+  AlphaNum(  // NOLINT(google-explicit-constructor)
       const std::basic_string<char, std::char_traits<char>, Allocator>& str
           ABSL_ATTRIBUTE_LIFETIME_BOUND)
       : piece_(str) {}
 
   // Use string literals ":" instead of character literals ':'.
-  AlphaNum(char c) = delete;  // NOLINT(runtime/explicit)
+  AlphaNum(char c) = delete;  // NOLINT(google-explicit-constructor)
 
   AlphaNum(const AlphaNum&) = delete;
   AlphaNum& operator=(const AlphaNum&) = delete;
@@ -432,7 +433,7 @@ class AlphaNum {
             typename = std::enable_if_t<std::is_enum<T>{} &&
                                         std::is_convertible<T, int>{} &&
                                         !HasAbslStringify<T>::value>>
-  AlphaNum(T e)  // NOLINT(runtime/explicit)
+  AlphaNum(T e)  // NOLINT(google-explicit-constructor)
       : AlphaNum(+e) {}
 
   // This overload matches scoped enums.  We must explicitly cast to the
@@ -441,7 +442,7 @@ class AlphaNum {
                                              !std::is_convertible<T, int>{} &&
                                              !HasAbslStringify<T>::value,
                                          char*> = nullptr>
-  AlphaNum(T e)  // NOLINT(runtime/explicit)
+  AlphaNum(T e)  // NOLINT(google-explicit-constructor)
       : AlphaNum(+static_cast<std::underlying_type_t<T>>(e)) {}
 
   // vector<bool>::reference and const_reference require special help to
@@ -452,7 +453,8 @@ class AlphaNum {
           std::is_class_v<T> &&
           (std::is_same_v<T, std::vector<bool>::reference> ||
            std::is_same_v<T, std::vector<bool>::const_reference>)>* = nullptr>
-  AlphaNum(T e) : AlphaNum(static_cast<bool>(e)) {}  // NOLINT(runtime/explicit)
+  AlphaNum(T e)  // NOLINT(google-explicit-constructor)
+      : AlphaNum(static_cast<bool>(e)) {}
 
  private:
   absl::string_view piece_;

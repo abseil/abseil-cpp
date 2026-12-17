@@ -4522,7 +4522,7 @@ TEST(Table, StringViewConversionCount) {
     absl::string_view value;
     mutable int num_conversions = 0;
 
-    operator absl::string_view() const {  // NOLINT(runtime/explicit)
+    operator absl::string_view() const {  // NOLINT(google-explicit-constructor)
       ++num_conversions;
       return value;
     }

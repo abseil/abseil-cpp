@@ -57,17 +57,18 @@ namespace strings_internal {
 // string might cause memory lifetime issues.
 class ConvertibleToStringView {
  public:
-  ConvertibleToStringView(const char* s)  // NOLINT(runtime/explicit)
+  ConvertibleToStringView(const char* s)  // NOLINT(google-explicit-constructor)
       : value_(s) {
     assert(s != nullptr);
   }
-  ConvertibleToStringView(char* s) : value_(s) {  // NOLINT(runtime/explicit)
+  ConvertibleToStringView(char* s)  // NOLINT(google-explicit-constructor)
+      : value_(s) {
     assert(s != nullptr);
   }
-  ConvertibleToStringView(absl::string_view s)     // NOLINT(runtime/explicit)
-      : value_(s) {}
-  ConvertibleToStringView(const std::string& s)  // NOLINT(runtime/explicit)
-      : value_(s) {}
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  ConvertibleToStringView(absl::string_view s) : value_(s) {}
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  ConvertibleToStringView(const std::string& s) : value_(s) {}
 
   // Disable conversion from rvalue strings.
   ConvertibleToStringView(std::string&& s) = delete;
@@ -423,9 +424,8 @@ class Splitter {
       struct raw_view {
         const char* data;
         size_t size;
-        operator absl::string_view() const {  // NOLINT(runtime/explicit)
-          return {data, size};
-        }
+        // NOLINTNEXTLINE(google-explicit-constructor)
+        operator absl::string_view() const { return {data, size}; }
       };
       std::vector<absl::string_view, A> v;
       std::array<raw_view, 16> ar;

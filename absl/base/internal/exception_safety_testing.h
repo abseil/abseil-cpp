@@ -224,7 +224,8 @@ extern exceptions_internal::StrongGuaranteeTagType strong_guarantee;
 // instrumented to throw at a controlled time.
 class ThrowingBool {
  public:
-  ThrowingBool(bool b) noexcept : b_(b) {}  // NOLINT(runtime/explicit)
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  ThrowingBool(bool b) noexcept : b_(b) {}
   operator bool() const {                   // NOLINT
     exceptions_internal::MaybeThrow(ABSL_INTERNAL_PRETTY_FUNCTION);
     return b_;
