@@ -1395,6 +1395,7 @@ cc_test(
     copts = ABSL_TEST_COPTS,
     linkopts = ABSL_DEFAULT_LINKOPTS,
     deps = [
+        ":flat_hash_set",
         ":hash_generator_testing",
         ":hash_policy_testing",
         ":heterogeneous_lookup_testing",
@@ -1448,6 +1449,7 @@ cc_test(
     copts = ABSL_TEST_COPTS,
     linkopts = ABSL_DEFAULT_LINKOPTS,
     deps = [
+        ":flat_hash_set",
         ":hash_generator_testing",
         ":hash_policy_testing",
         ":heterogeneous_lookup_testing",

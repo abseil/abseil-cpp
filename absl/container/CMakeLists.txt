@@ -1200,6 +1200,7 @@ absl_cc_test(
     ${ABSL_DEFAULT_LINKOPTS}
   DEPS
     absl::config
+    absl::flat_hash_set
     absl::hash_generator_testing
     absl::hash_policy_testing
     absl::heterogeneous_lookup_testing
@@ -1243,6 +1244,7 @@ absl_cc_test(
   DEPS
     absl::config
     absl::exception_testing
+    absl::flat_hash_set
     absl::hash_generator_testing
     absl::hash_policy_testing
     absl::heterogeneous_lookup_testing

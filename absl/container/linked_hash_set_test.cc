@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -28,6 +29,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/base/config.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/container/internal/hash_generator_testing.h"
 #include "absl/container/internal/hash_policy_testing.h"
 #include "absl/container/internal/heterogeneous_lookup_testing.h"
@@ -1118,6 +1120,17 @@ TEST(LinkedHashSetTest, HashCountInOptBuilds) {
     EXPECT_LE(src_count, 200);
     EXPECT_LE(dst_count, 200);
   }
+}
+
+TEST(LinkedHashSetTest, EmptyFunctorOptimization) {
+#if !defined(_MSC_VER) || _MSC_VER >= 1929
+  EXPECT_EQ(sizeof(linked_hash_set<int>),
+            sizeof(flat_hash_set<void*>) + sizeof(std::list<int>));
+  EXPECT_EQ(sizeof(linked_hash_set<std::string>),
+            sizeof(flat_hash_set<void*>) + sizeof(std::list<std::string>));
+#else
+  GTEST_SKIP() << "ABSL_ATTRIBUTE_NO_UNIQUE_ADDRESS is a no-op.";
+#endif
 }
 
 }  // namespace
