@@ -46,19 +46,13 @@ absl_cc_library(
   SRCS
     "crc32c.cc"
     "internal/crc32c_inline.h"
-    "internal/crc_memcpy_fallback.cc"
-    "internal/crc_memcpy_x86_arm_combined.cc"
-    "internal/crc_non_temporal_memcpy.cc"
   COPTS
     ${ABSL_DEFAULT_COPTS}
   DEPS
     absl::base_cpu_detect
     absl::config
-    absl::core_headers
     absl::crc_internal
     absl::endian
-    absl::non_temporal_memcpy
-    absl::prefetch
     absl::str_format
     absl::string_view
 )

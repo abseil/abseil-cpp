@@ -64,9 +64,6 @@ cc_library(
     srcs = [
         "crc32c.cc",
         "internal/crc32c_inline.h",
-        "internal/crc_memcpy_fallback.cc",
-        "internal/crc_memcpy_x86_arm_combined.cc",
-        "internal/crc_non_temporal_memcpy.cc",
     ],
     hdrs = [
         "crc32c.h",
@@ -78,12 +75,9 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":crc_internal",
-        ":non_temporal_memcpy",
         "//absl/base:config",
-        "//absl/base:core_headers",
         "//absl/base:cpu_detect",
         "//absl/base:endian",
-        "//absl/base:prefetch",
         "//absl/strings:str_format",
         "//absl/strings:string_view",
     ],

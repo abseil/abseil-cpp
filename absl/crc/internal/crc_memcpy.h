@@ -18,37 +18,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 
 #include "absl/base/config.h"
 #include "absl/crc/crc32c.h"
 #include "absl/crc/internal/crc.h"
-#include "absl/crc/internal/crc32_x86_arm_combined_simd.h"
 #include "absl/crc/internal/crc32c_inline.h"
-
-// Defined if the class AcceleratedCrcMemcpyEngine exists.
-// TODO(b/299127771): Consider relaxing the pclmul requirement once the other
-// intrinsics are conditionally compiled without it.
-#if defined(ABSL_CRC_INTERNAL_HAVE_X86_SIMD)
-#define ABSL_INTERNAL_HAVE_X86_64_ACCELERATED_CRC_MEMCPY_ENGINE 1
-#elif defined(ABSL_CRC_INTERNAL_HAVE_ARM_SIMD)
-#define ABSL_INTERNAL_HAVE_ARM_ACCELERATED_CRC_MEMCPY_ENGINE 1
-#endif
 
 namespace absl {
 ABSL_NAMESPACE_BEGIN
 namespace crc_internal {
-
-class CrcMemcpyEngine {
- public:
-  virtual ~CrcMemcpyEngine() = default;
-
-  virtual crc32c_t Compute(void* __restrict dst, const void* __restrict src,
-                           std::size_t length, crc32c_t initial_crc) const = 0;
-
- protected:
-  CrcMemcpyEngine() = default;
-};
 
 class CrcMemcpy {
  public:
@@ -68,53 +46,6 @@ class CrcMemcpy {
     crc ^= 0xffffffffU;
     return crc32c_t{crc};
   }
-
-  // For testing only: get an architecture-specific engine for tests.
-  static std::unique_ptr<CrcMemcpyEngine> GetTestEngine(int vector,
-                                                        int integer);
-
- private:
-  struct ArchSpecificEngines {
-    CrcMemcpyEngine* temporal;
-    CrcMemcpyEngine* non_temporal;
-  };
-
-  static ArchSpecificEngines GetArchSpecificEngines();
-};
-
-// Fallback CRC-memcpy engine.
-class FallbackCrcMemcpyEngine : public CrcMemcpyEngine {
- public:
-  FallbackCrcMemcpyEngine() = default;
-  FallbackCrcMemcpyEngine(const FallbackCrcMemcpyEngine&) = delete;
-  FallbackCrcMemcpyEngine operator=(const FallbackCrcMemcpyEngine&) = delete;
-
-  crc32c_t Compute(void* __restrict dst, const void* __restrict src,
-                   std::size_t length, crc32c_t initial_crc) const override;
-};
-
-// CRC Non-Temporal-Memcpy engine.
-class CrcNonTemporalMemcpyEngine : public CrcMemcpyEngine {
- public:
-  CrcNonTemporalMemcpyEngine() = default;
-  CrcNonTemporalMemcpyEngine(const CrcNonTemporalMemcpyEngine&) = delete;
-  CrcNonTemporalMemcpyEngine operator=(const CrcNonTemporalMemcpyEngine&) =
-      delete;
-
-  crc32c_t Compute(void* __restrict dst, const void* __restrict src,
-                   std::size_t length, crc32c_t initial_crc) const override;
-};
-
-// CRC Non-Temporal-Memcpy AVX engine.
-class CrcNonTemporalMemcpyAVXEngine : public CrcMemcpyEngine {
- public:
-  CrcNonTemporalMemcpyAVXEngine() = default;
-  CrcNonTemporalMemcpyAVXEngine(const CrcNonTemporalMemcpyAVXEngine&) = delete;
-  CrcNonTemporalMemcpyAVXEngine operator=(
-      const CrcNonTemporalMemcpyAVXEngine&) = delete;
-
-  crc32c_t Compute(void* __restrict dst, const void* __restrict src,
-                   std::size_t length, crc32c_t initial_crc) const override;
 };
 
 // Copy source to destination and return the CRC32C of the data copied.  If an
