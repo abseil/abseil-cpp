@@ -2949,7 +2949,8 @@ class raw_hash_set_base {
 #endif
   }
 
-  ABSL_ATTRIBUTE_ALWAYS_INLINE static void prefetch_slot(const void* slot) {
+  ABSL_ATTRIBUTE_ALWAYS_INLINE static void prefetch_slot(
+      [[maybe_unused]] const void* slot) {
 #ifndef ABSL_HAVE_MEMORY_SANITIZER
     absl::PrefetchToLocalCache(slot);
 #endif
