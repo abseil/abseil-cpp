@@ -18,6 +18,7 @@
 #include <memory>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -27,7 +28,6 @@
 #include "absl/status/status.h"
 #include "absl/strings/cord.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/source_location.h"
 
@@ -83,7 +83,7 @@ StatusBuilder::Rep::Rep(const Rep& r)
 void StatusBuilder::Rep::InitStream() { stream.emplace(stream_message); }
 
 bool StatusBuilder::HasPayload() const {
-  static constexpr absl::string_view kMessageSetUrl =
+  static constexpr std::string_view kMessageSetUrl =
       "type.googleapis.com/util.MessageSetPayload";
   return rep_ != nullptr && rep_->status.GetPayload(kMessageSetUrl).has_value();
 }
@@ -97,11 +97,11 @@ ABSL_ATTRIBUTE_WEAK StatusBuilder& StatusBuilder::SetCode(
   }
   if (rep_ == nullptr) {
     rep_ = std::make_unique<StatusBuilder::Rep>(
-        absl::Status(code, absl::string_view(), absl::SourceLocation()));
+        absl::Status(code, std::string_view(), absl::SourceLocation()));
   } else {
-    absl::Status status(code, absl::string_view(), absl::SourceLocation());
+    absl::Status status(code, std::string_view(), absl::SourceLocation());
     rep_->status.ForEachPayload(
-        [&status](absl::string_view type_url, const absl::Cord& payload) {
+        [&status](std::string_view type_url, const absl::Cord& payload) {
           status.SetPayload(type_url, payload);
         });
     rep_->status = std::move(status);
@@ -117,7 +117,7 @@ ABSL_ATTRIBUTE_WEAK void AbslInternalSetErrorCode(StatusBuilder& builder,
 class status_internal::StatusPrivateAccessorForStatusBuilder {
  public:
   static absl::Status SetMessage(const absl::Status& status,
-                                 absl::string_view message) {
+                                 std::string_view message) {
     ABSL_ASSERT(!status.ok());
 
     if (message.empty()) {
@@ -137,10 +137,10 @@ class status_internal::StatusPrivateAccessorForStatusBuilder {
     return absl::Status(Status::PointerToRep(rep));
   }
 
-  static absl::Status JoinMessageToStatus(absl::Status s, absl::string_view msg,
+  static absl::Status JoinMessageToStatus(absl::Status s, std::string_view msg,
                                           MessageJoinStyle style) {
     if (s.ok() || msg.empty()) return s;
-    const absl::string_view original_message = s.message();
+    const std::string_view original_message = s.message();
     switch (style) {
       case MessageJoinStyle::kAnnotate: {
         std::string annotated;

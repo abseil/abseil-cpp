@@ -64,7 +64,6 @@ absl_cc_test(
     absl::source_location
     absl::status
     absl::str_format
-    absl::string_view
     absl::strings
     GTest::gmock_main
 )
@@ -109,7 +108,6 @@ absl_cc_test(
     absl::status
     absl::status_matchers
     absl::statusor
-    absl::string_view
     absl::strings
     GTest::gmock_main
 )
@@ -161,7 +159,6 @@ absl_cc_test(
     absl::status_builder
     absl::status_matchers
     absl::statusor
-    absl::string_view
     absl::strings
     absl::time
     GTest::gmock_main
@@ -199,7 +196,6 @@ absl_cc_test(
     absl::status_builder
     absl::status_macros
     absl::statusor
-    absl::string_view
     GTest::gmock_main
 )
 
@@ -238,7 +234,6 @@ absl_cc_test(
     absl::status
     absl::status_matchers
     absl::statusor
-    absl::string_view
     GTest::gmock_main
 )
 
@@ -255,6 +250,5 @@ absl_cc_test(
     absl::status
     absl::status_matchers
     absl::statusor
-    absl::string_view
     GTest::gmock_main
 )

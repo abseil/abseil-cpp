@@ -21,6 +21,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -32,7 +33,6 @@
 #include "absl/status/status_payload_printer.h"
 #include "absl/strings/cord.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/string_view.h"
 #include "absl/types/source_location.h"
 #include "absl/types/span.h"
 
@@ -47,7 +47,7 @@ std::string StatusCodeToString(StatusCode code) {
   return std::string(absl::StatusCodeToStringView(code));
 }
 
-absl::string_view StatusCodeToStringView(StatusCode code) {
+std::string_view StatusCodeToStringView(StatusCode code) {
   switch (code) {
     case StatusCode::kOk:
       return "OK";
@@ -102,8 +102,7 @@ const std::string* absl_nonnull Status::MovedFromString() {
   return kMovedFrom.get();
 }
 
-absl::Status absl::Status::MakeNonOkStatusWithOkCode(
-    absl::string_view message) {
+absl::Status absl::Status::MakeNonOkStatusWithOkCode(std::string_view message) {
   return absl::Status(
       absl::Status::PointerToRep(new absl::status_internal::StatusRep(
           absl::StatusCode::kOk, message, nullptr)));
@@ -112,7 +111,7 @@ absl::Status absl::Status::MakeNonOkStatusWithOkCode(
 template <typename StringOrView>
 uintptr_t MakeStatusRepImpl(uintptr_t inlined_rep, StringOrView msg,
                             absl::SourceLocation loc) {
-  static_assert(std::is_same_v<StringOrView, absl::string_view> ||
+  static_assert(std::is_same_v<StringOrView, std::string_view> ||
                 std::is_same_v<StringOrView, std::string&&>);
   bool ok = inlined_rep == Status::CodeToInlinedRep(absl::StatusCode::kOk);
   if (ok) return inlined_rep;
@@ -130,9 +129,9 @@ uintptr_t MakeStatusRepImpl(uintptr_t inlined_rep, StringOrView msg,
 }
 
 uintptr_t Status::MakeRepFromStringView(uintptr_t inlined_rep,
-                                        absl::string_view msg,
+                                        std::string_view msg,
                                         absl::SourceLocation loc) {
-  return MakeStatusRepImpl<absl::string_view>(inlined_rep, msg, loc);
+  return MakeStatusRepImpl<std::string_view>(inlined_rep, msg, loc);
 }
 
 #ifndef SWIG
@@ -152,7 +151,7 @@ uintptr_t Status::AddSourceLocationImpl(uintptr_t rep,
   return PointerToRep(rep_ptr);
 }
 
-uintptr_t Status::WithContextImpl(uintptr_t rep, absl::string_view context) {
+uintptr_t Status::WithContextImpl(uintptr_t rep, std::string_view context) {
   if (context.empty()) return rep;
   status_internal::StatusRep* rep_ptr = PrepareToModify(rep);
   if (rep_ptr->message_.empty()) {
@@ -167,7 +166,7 @@ status_internal::StatusRep* absl_nonnull Status::PrepareToModify(
     uintptr_t rep) {
   if (IsInlined(rep)) {
     return new status_internal::StatusRep(InlinedRepToCode(rep),
-                                          absl::string_view(), nullptr);
+                                          std::string_view(), nullptr);
   }
   return RepToPointer(rep)->CloneAndUnref();
 }
@@ -187,7 +186,7 @@ std::ostream& operator<<(std::ostream& os, const Status& x) {
 namespace status_internal {
 // We use an int in the template parameter to shorten mangled names.
 template <int error_code>
-Status MakeErrorStringViewImpl(string_view message, SourceLocation loc) {
+Status MakeErrorStringViewImpl(std::string_view message, SourceLocation loc) {
   return Status(static_cast<StatusCode>(error_code), message, loc);
 }
 
@@ -195,22 +194,22 @@ Status MakeErrorStringViewImpl(string_view message, SourceLocation loc) {
 // If we add more error code, we need to add their values on this list.
 // Using ints here instead of static_cast<int>(StatusCode::kFoo) makes it easier
 // to see that the list is complete.
-template Status MakeErrorStringViewImpl<1>(string_view, SourceLocation);
-template Status MakeErrorStringViewImpl<2>(string_view, SourceLocation);
-template Status MakeErrorStringViewImpl<3>(string_view, SourceLocation);
-template Status MakeErrorStringViewImpl<4>(string_view, SourceLocation);
-template Status MakeErrorStringViewImpl<5>(string_view, SourceLocation);
-template Status MakeErrorStringViewImpl<6>(string_view, SourceLocation);
-template Status MakeErrorStringViewImpl<7>(string_view, SourceLocation);
-template Status MakeErrorStringViewImpl<8>(string_view, SourceLocation);
-template Status MakeErrorStringViewImpl<9>(string_view, SourceLocation);
-template Status MakeErrorStringViewImpl<10>(string_view, SourceLocation);
-template Status MakeErrorStringViewImpl<11>(string_view, SourceLocation);
-template Status MakeErrorStringViewImpl<12>(string_view, SourceLocation);
-template Status MakeErrorStringViewImpl<13>(string_view, SourceLocation);
-template Status MakeErrorStringViewImpl<14>(string_view, SourceLocation);
-template Status MakeErrorStringViewImpl<15>(string_view, SourceLocation);
-template Status MakeErrorStringViewImpl<16>(string_view, SourceLocation);
+template Status MakeErrorStringViewImpl<1>(std::string_view, SourceLocation);
+template Status MakeErrorStringViewImpl<2>(std::string_view, SourceLocation);
+template Status MakeErrorStringViewImpl<3>(std::string_view, SourceLocation);
+template Status MakeErrorStringViewImpl<4>(std::string_view, SourceLocation);
+template Status MakeErrorStringViewImpl<5>(std::string_view, SourceLocation);
+template Status MakeErrorStringViewImpl<6>(std::string_view, SourceLocation);
+template Status MakeErrorStringViewImpl<7>(std::string_view, SourceLocation);
+template Status MakeErrorStringViewImpl<8>(std::string_view, SourceLocation);
+template Status MakeErrorStringViewImpl<9>(std::string_view, SourceLocation);
+template Status MakeErrorStringViewImpl<10>(std::string_view, SourceLocation);
+template Status MakeErrorStringViewImpl<11>(std::string_view, SourceLocation);
+template Status MakeErrorStringViewImpl<12>(std::string_view, SourceLocation);
+template Status MakeErrorStringViewImpl<13>(std::string_view, SourceLocation);
+template Status MakeErrorStringViewImpl<14>(std::string_view, SourceLocation);
+template Status MakeErrorStringViewImpl<15>(std::string_view, SourceLocation);
+template Status MakeErrorStringViewImpl<16>(std::string_view, SourceLocation);
 
 // Same as above, but for rvalue strings.
 #ifndef SWIG
@@ -448,13 +447,13 @@ StatusCode ErrnoToStatusCode(int error_number) {
 
 namespace {
 std::string MessageForErrnoToStatus(int error_number,
-                                    absl::string_view message) {
+                                    std::string_view message) {
   return absl::StrCat(message, ": ",
                       absl::base_internal::StrError(error_number));
 }
 }  // namespace
 
-Status ErrnoToStatus(int error_number, absl::string_view message,
+Status ErrnoToStatus(int error_number, std::string_view message,
                      absl::SourceLocation loc) {
   return Status(ErrnoToStatusCode(error_number),
                 MessageForErrnoToStatus(error_number, message), loc);
@@ -462,7 +461,7 @@ Status ErrnoToStatus(int error_number, absl::string_view message,
 
 const char* absl_nonnull StatusMessageAsCStr(const Status& status) {
   // As an internal implementation detail, we guarantee that if status.message()
-  // is non-empty, then the resulting string_view is null terminated.
+  // is non-empty, then the resulting std::string_view is null terminated.
   auto sv_message = status.message();
   return sv_message.empty() ? "" : sv_message.data();
 }
