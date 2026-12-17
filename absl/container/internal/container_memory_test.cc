@@ -21,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <typeindex>
@@ -34,7 +35,6 @@
 #include "absl/functional/overload.h"
 #include "absl/hash/hash.h"
 #include "absl/meta/type_traits.h"
-#include "absl/strings/string_view.h"
 
 namespace absl {
 ABSL_NAMESPACE_BEGIN
@@ -164,9 +164,9 @@ TEST(PairArgs, Piecewise) {
 }
 
 TEST(WithConstructed, Simple) {
-  EXPECT_EQ(1, WithConstructed<absl::string_view>(
+  EXPECT_EQ(1, WithConstructed<std::string_view>(
                    std::make_tuple(std::string("a")),
-                   [](absl::string_view str) { return str.size(); }));
+                   [](std::string_view str) { return str.size(); }));
 }
 
 template <class F, class Arg>

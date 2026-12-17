@@ -21,6 +21,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -36,7 +37,6 @@
 #include "absl/container/internal/unordered_set_lookup_test.h"
 #include "absl/container/internal/unordered_set_members_test.h"
 #include "absl/container/internal/unordered_set_modifiers_test.h"
-#include "absl/strings/string_view.h"
 
 namespace absl {
 ABSL_NAMESPACE_BEGIN
@@ -177,12 +177,12 @@ TEST(LinkedHashSetTest, CanEmplaceMoveOnly) {
 
 TEST(LinkedHashSetTest, CanInsertTransparent) {
   linked_hash_set<std::string> s;
-  s.insert(absl::string_view("foo"));
-  s.insert(absl::string_view("bar"));
-  s.insert(absl::string_view("foo"));
+  s.insert(std::string_view("foo"));
+  s.insert(std::string_view("bar"));
+  s.insert(std::string_view("foo"));
   EXPECT_THAT(s, ElementsAre("foo", "bar"));
 
-  std::vector<absl::string_view> svs = {"baz", "qux", "baz"};
+  std::vector<std::string_view> svs = {"baz", "qux", "baz"};
   linked_hash_set<std::string> ranged(svs.begin(), svs.end());
   EXPECT_THAT(ranged, ElementsAre("baz", "qux"));
 }
@@ -716,7 +716,7 @@ TEST(LinkedHashSetTest, HeterogeneousStringViewLookup) {
   set.insert("blah");
 
   {
-    absl::string_view lookup("foo");
+    std::string_view lookup("foo");
     auto itr = set.find(lookup);
     ASSERT_NE(itr, set.end());
     EXPECT_EQ("foo", *itr);
@@ -724,12 +724,12 @@ TEST(LinkedHashSetTest, HeterogeneousStringViewLookup) {
 
   // Not found.
   {
-    absl::string_view lookup("foobar");
+    std::string_view lookup("foobar");
     EXPECT_EQ(set.end(), set.find(lookup));
   }
 
   {
-    absl::string_view lookup("blah");
+    std::string_view lookup("blah");
     auto itr = set.find(lookup);
     ASSERT_NE(itr, set.end());
     EXPECT_EQ("blah", *itr);
@@ -738,7 +738,7 @@ TEST(LinkedHashSetTest, HeterogeneousStringViewLookup) {
 
 TEST(LinkedHashSetTest, EmplaceString) {
   std::vector<std::string> v = {"a", "b"};
-  linked_hash_set<absl::string_view> hs(v.begin(), v.end());
+  linked_hash_set<std::string_view> hs(v.begin(), v.end());
   EXPECT_THAT(hs, ElementsAreArray(v));
 }
 

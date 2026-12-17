@@ -22,6 +22,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -40,7 +41,6 @@
 #include "absl/container/internal/unordered_map_lookup_test.h"
 #include "absl/container/internal/unordered_map_members_test.h"
 #include "absl/container/internal/unordered_map_modifiers_test.h"
-#include "absl/strings/string_view.h"
 
 namespace absl {
 ABSL_NAMESPACE_BEGIN
@@ -756,7 +756,7 @@ TEST(LinkedHashMapTest, HeterogeneousStringViewLookup) {
   map["blah"] = 3;
 
   {
-    absl::string_view lookup("foo");
+    std::string_view lookup("foo");
     auto itr = map.find(lookup);
     ASSERT_NE(itr, map.end());
     EXPECT_EQ(1, itr->second);
@@ -764,12 +764,12 @@ TEST(LinkedHashMapTest, HeterogeneousStringViewLookup) {
 
   // Not found.
   {
-    absl::string_view lookup("foobar");
+    std::string_view lookup("foobar");
     EXPECT_EQ(map.end(), map.find(lookup));
   }
 
   {
-    absl::string_view lookup("blah");
+    std::string_view lookup("blah");
     auto itr = map.find(lookup);
     ASSERT_NE(itr, map.end());
     EXPECT_EQ(3, itr->second);

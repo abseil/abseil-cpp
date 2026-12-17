@@ -3016,7 +3016,7 @@ class raw_hash_set_base {
                                      NonConstKey>::Hash>) ||
            // Note: this is useful (in addition to the above case) for cases of
            // `absl_container_hash =
-           // DefaultHashContainerHash<absl::string_view>`.
+           // DefaultHashContainerHash<std::string_view>`.
            std::is_same_v<Hash, absl::container_internal::StringHash> ||
            // TODO(b/384509507): resolve `no header providing
            // "absl::hash_internal::TransparentHash" is directly included`.
@@ -4679,16 +4679,16 @@ class raw_hash_set : public raw_hash_set_base {
  private:
   friend struct RawHashSetTestOnlyAccess;
 
-  // For string-like keys, we convert to string_view when calling find*_large()
-  // operations to (a) avoid repeatedly (i) branching on SSO or (ii) calling
-  // strlen(), (b) share code between the string-like types. For pointer keys,
-  // we similarly convert to `const T*` to share code between `T*`, `const T*`,
-  // and derived-pointer lookups. Note that we avoid passing FindLargeKey to
-  // find*_small() to avoid unnecessarily constructing string_view for small
-  // empty tables. Note: we use type_identity_t and static_asserts to ensure
-  // that the key type in find*_large is FindLargeKey. (type_identity_t ensures
-  // that the template argument is not deduced and must be specified
-  // explicitly.)
+  // For string-like keys, we convert to std::string_view when calling
+  // find*_large() operations to (a) avoid repeatedly (i) branching on SSO or
+  // (ii) calling strlen(), (b) share code between the string-like types. For
+  // pointer keys, we similarly convert to `const T*` to share code between
+  // `T*`, `const T*`, and derived-pointer lookups. Note that we avoid passing
+  // FindLargeKey to find*_small() to avoid unnecessarily constructing
+  // std::string_view for small empty tables. Note: we use type_identity_t and
+  // static_asserts to ensure that the key type in find*_large is FindLargeKey.
+  // (type_identity_t ensures that the template argument is not deduced and must
+  // be specified explicitly.)
   template <class K, class RemoveCvrefK = absl::remove_cvref_t<K>,
             bool IsStringHashEqAndConvertibleToStringView =
                 std::is_same_v<hasher, absl::container_internal::StringHash> &&

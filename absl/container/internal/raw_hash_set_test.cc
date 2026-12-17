@@ -74,7 +74,6 @@
 #include "absl/numeric/int128.h"
 #include "absl/random/random.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/string_view.h"
 
 namespace absl {
 ABSL_NAMESPACE_BEGIN
@@ -1514,13 +1513,13 @@ class AlignedValue {
 class StringPolicy {
   template <class F, class K, class V,
             class = std::enable_if_t<
-                std::is_convertible_v<const K&, absl::string_view>>>
+                std::is_convertible_v<const K&, std::string_view>>>
   decltype(std::declval<F>()(
-      std::declval<const absl::string_view&>(), std::piecewise_construct,
+      std::declval<const std::string_view&>(), std::piecewise_construct,
       std::declval<std::tuple<K>>(),
       std::declval<V>())) static apply_impl(F&& f,
                                             std::pair<std::tuple<K>, V> p) {
-    const absl::string_view& key = std::get<0>(p.first);
+    const std::string_view& key = std::get<0>(p.first);
     return std::forward<F>(f)(key, std::piecewise_construct, std::move(p.first),
                               std::move(p.second));
   }
@@ -1578,10 +1577,10 @@ class StringPolicy {
   }
 };
 
-struct StringHash : absl::Hash<absl::string_view> {
+struct StringHash : absl::Hash<std::string_view> {
   using is_transparent = void;
 };
-struct StringEq : std::equal_to<absl::string_view> {
+struct StringEq : std::equal_to<std::string_view> {
   using is_transparent = void;
 };
 
@@ -1750,7 +1749,7 @@ using NonMemcpyableSooIntCustomAllocTable =
                ChangingSizeAndTrackingTypeAlloc<int64_t>>;
 
 TEST(Table, EmptyFunctorOptimization) {
-  static_assert(std::is_empty_v<std::equal_to<absl::string_view>>);
+  static_assert(std::is_empty_v<std::equal_to<std::string_view>>);
   static_assert(std::is_empty_v<std::allocator<int>>);
 #if defined(_MSC_VER) && _MSC_VER < 1929
   // ABSL_ATTRIBUTE_NO_UNIQUE_ADDRESS expands to nothing for MSVC compatibility
@@ -1764,7 +1763,7 @@ TEST(Table, EmptyFunctorOptimization) {
     void* ctrl;
   };
   struct StatelessHash {
-    size_t operator()(absl::string_view) const { return 0; }
+    size_t operator()(std::string_view) const { return 0; }
   };
   struct StatefulHash : StatelessHash {
     uint64_t dummy;
@@ -1793,18 +1792,18 @@ TEST(Table, EmptyFunctorOptimization) {
       mock_size + generation_size,
       sizeof(
           raw_hash_set<StringPolicy, StatelessHash,
-                       std::equal_to<absl::string_view>, std::allocator<int>>));
+                       std::equal_to<std::string_view>, std::allocator<int>>));
 
   EXPECT_EQ(
       mock_size + sizeof(StatefulHash) + generation_size,
       sizeof(
           raw_hash_set<StringPolicy, StatefulHash,
-                       std::equal_to<absl::string_view>, std::allocator<int>>));
+                       std::equal_to<std::string_view>, std::allocator<int>>));
 }
 
 TEST(Table, StandardLayout) {
   struct StatelessHash {
-    size_t operator()(absl::string_view) const { return 0; }
+    size_t operator()(std::string_view) const { return 0; }
   };
   struct StatefulHash : StatelessHash {
     uint64_t dummy;
@@ -1822,12 +1821,12 @@ TEST(Table, StandardLayout) {
   EXPECT_EQ(
       (std::is_standard_layout_v<
           raw_hash_set<StringPolicy, StatelessHash,
-                       std::equal_to<absl::string_view>, std::allocator<int>>>),
+                       std::equal_to<std::string_view>, std::allocator<int>>>),
       expected);
   EXPECT_EQ(
       (std::is_standard_layout_v<
           raw_hash_set<StringPolicy, StatefulHash,
-                       std::equal_to<absl::string_view>, std::allocator<int>>>),
+                       std::equal_to<std::string_view>, std::allocator<int>>>),
       expected);
   EXPECT_EQ(std::is_standard_layout_v<IntTable>, expected);
   EXPECT_EQ(std::is_standard_layout_v<SooIntTable>, expected);
@@ -4402,17 +4401,17 @@ TEST(Table, EqualityComparesValueWhenUsingAbslContainerEq) {
 
 TEST(Table, NoThrowMoveConstruct) {
   ASSERT_TRUE(
-      std::is_nothrow_copy_constructible_v<absl::Hash<absl::string_view>>);
+      std::is_nothrow_copy_constructible_v<absl::Hash<std::string_view>>);
   ASSERT_TRUE(
-      std::is_nothrow_copy_constructible_v<std::equal_to<absl::string_view>>);
+      std::is_nothrow_copy_constructible_v<std::equal_to<std::string_view>>);
   ASSERT_TRUE(std::is_nothrow_copy_constructible_v<std::allocator<int>>);
   EXPECT_TRUE(std::is_nothrow_move_constructible_v<StringTable>);
 }
 
 TEST(Table, NoThrowMoveAssign) {
-  ASSERT_TRUE(std::is_nothrow_move_assignable_v<absl::Hash<absl::string_view>>);
+  ASSERT_TRUE(std::is_nothrow_move_assignable_v<absl::Hash<std::string_view>>);
   ASSERT_TRUE(
-      std::is_nothrow_move_assignable_v<std::equal_to<absl::string_view>>);
+      std::is_nothrow_move_assignable_v<std::equal_to<std::string_view>>);
   ASSERT_TRUE(std::is_nothrow_move_assignable_v<std::allocator<int>>);
   ASSERT_TRUE(
       std::allocator_traits<std::allocator<int>>::is_always_equal::value);
@@ -4420,8 +4419,8 @@ TEST(Table, NoThrowMoveAssign) {
 }
 
 TEST(Table, NoThrowSwappable) {
-  ASSERT_TRUE(std::is_nothrow_swappable<absl::Hash<absl::string_view>>());
-  ASSERT_TRUE(std::is_nothrow_swappable<std::equal_to<absl::string_view>>());
+  ASSERT_TRUE(std::is_nothrow_swappable<absl::Hash<std::string_view>>());
+  ASSERT_TRUE(std::is_nothrow_swappable<std::equal_to<std::string_view>>());
   ASSERT_TRUE(std::is_nothrow_swappable<std::allocator<int>>());
   EXPECT_TRUE(std::is_nothrow_swappable<StringTable>());
 }
@@ -4495,8 +4494,8 @@ struct VerifyResultOf<C, Table, std::void_t<C<Table>>> : std::true_type {};
 
 TEST(Table, HeterogeneousLookupOverloads) {
   using NonTransparentTable =
-      raw_hash_set<StringPolicy, absl::Hash<absl::string_view>,
-                   std::equal_to<absl::string_view>, std::allocator<int>>;
+      raw_hash_set<StringPolicy, absl::Hash<std::string_view>,
+                   std::equal_to<std::string_view>, std::allocator<int>>;
 
   EXPECT_FALSE((VerifyResultOf<CallFind, NonTransparentTable>()));
   EXPECT_FALSE((VerifyResultOf<CallErase, NonTransparentTable>()));
@@ -4505,8 +4504,8 @@ TEST(Table, HeterogeneousLookupOverloads) {
   EXPECT_FALSE((VerifyResultOf<CallCount, NonTransparentTable>()));
 
   using TransparentTable =
-      raw_hash_set<StringPolicy, hash_default_hash<absl::string_view>,
-                   hash_default_eq<absl::string_view>, std::allocator<int>>;
+      raw_hash_set<StringPolicy, hash_default_hash<std::string_view>,
+                   hash_default_eq<std::string_view>, std::allocator<int>>;
 
   EXPECT_TRUE((VerifyResultOf<CallFind, TransparentTable>()));
   EXPECT_TRUE((VerifyResultOf<CallErase, TransparentTable>()));
@@ -4519,19 +4518,19 @@ TEST(Table, StringViewConversionCount) {
   DisableSampling();
 
   struct ConvertibleToStringView {
-    absl::string_view value;
+    std::string_view value;
     mutable int num_conversions = 0;
 
-    operator absl::string_view() const {  // NOLINT(google-explicit-constructor)
+    operator std::string_view() const {  // NOLINT(google-explicit-constructor)
       ++num_conversions;
       return value;
     }
   };
 
   const auto test_table = [] {
-    using Policy = ValuePolicy<absl::string_view, /*kTransferable=*/true>;
-    using Table = raw_hash_set<Policy, hash_default_hash<absl::string_view>,
-                               hash_default_eq<absl::string_view>>;
+    using Policy = ValuePolicy<std::string_view, /*kTransferable=*/true>;
+    using Table = raw_hash_set<Policy, hash_default_hash<std::string_view>,
+                               hash_default_eq<std::string_view>>;
     Table t;
 
     // Empty table: no conversion to string_view.
@@ -4649,7 +4648,7 @@ TEST(Table, MergeSmall) {
 
 TEST(Table, IteratorEmplaceConstructibleRequirement) {
   struct Value {
-    explicit Value(absl::string_view view) : value(view) {}
+    explicit Value(std::string_view view) : value(view) {}
     std::string value;
 
     bool operator==(const Value& other) const { return value == other.value; }
@@ -6537,7 +6536,7 @@ TEST(Table, PolicyFunctionsAreSharedForRelocatableSlots) {
             (GetPolicyFunctionsPtr<absl::flat_hash_map<int8_t, int8_t>>()));
   // Same slot size, but different slot hash function.
   EXPECT_NE(intptr_pair_policy,
-            GetPolicyFunctionsPtr<absl::flat_hash_set<absl::string_view>>());
+            GetPolicyFunctionsPtr<absl::flat_hash_set<std::string_view>>());
   // Custom allocators have a distinct `AllocPolicy`, so `PolicyFunctions` is
   // not shared, but the transfer function is still shared.
   using CustomAllocTable = absl::flat_hash_map<

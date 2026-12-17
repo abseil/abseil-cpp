@@ -73,8 +73,8 @@ struct HashEq {
 struct StringHash {
   using is_transparent = void;
 
-  size_t operator()(absl::string_view v) const {
-    return absl::Hash<absl::string_view>{}(v);
+  size_t operator()(std::string_view v) const {
+    return absl::Hash<std::string_view>{}(v);
   }
   size_t operator()(const absl::Cord& v) const {
     return absl::Hash<absl::Cord>{}(v);
@@ -83,9 +83,9 @@ struct StringHash {
  private:
   friend struct absl::hash_internal::HashWithSeed;
 
-  size_t hash_with_seed(absl::string_view v, size_t seed) const {
+  size_t hash_with_seed(std::string_view v, size_t seed) const {
     return absl::hash_internal::HashWithSeed().hash(
-        absl::Hash<absl::string_view>{}, v, seed);
+        absl::Hash<std::string_view>{}, v, seed);
   }
   size_t hash_with_seed(const absl::Cord& v, size_t seed) const {
     return absl::hash_internal::HashWithSeed().hash(absl::Hash<absl::Cord>{}, v,
@@ -95,16 +95,16 @@ struct StringHash {
 
 struct StringEq {
   using is_transparent = void;
-  bool operator()(absl::string_view lhs, absl::string_view rhs) const {
+  bool operator()(std::string_view lhs, std::string_view rhs) const {
     return lhs == rhs;
   }
   bool operator()(const absl::Cord& lhs, const absl::Cord& rhs) const {
     return lhs == rhs;
   }
-  bool operator()(const absl::Cord& lhs, absl::string_view rhs) const {
+  bool operator()(const absl::Cord& lhs, std::string_view rhs) const {
     return lhs == rhs;
   }
-  bool operator()(absl::string_view lhs, const absl::Cord& rhs) const {
+  bool operator()(std::string_view lhs, const absl::Cord& rhs) const {
     return lhs == rhs;
   }
 };
@@ -118,7 +118,7 @@ struct StringHashEq {
 template <>
 struct HashEq<std::string> : StringHashEq {};
 template <>
-struct HashEq<absl::string_view> : StringHashEq {};
+struct HashEq<std::string_view> : StringHashEq {};
 template <>
 struct HashEq<absl::Cord> : StringHashEq {};
 
