@@ -18,7 +18,6 @@
 #include "absl/status/status_matchers.h"
 
 #include <string>
-#include <string_view>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -26,6 +25,7 @@
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 
 namespace {
 
@@ -85,7 +85,7 @@ TEST(StatusMatcherTest, StatusOrIsNotOk) {
 
 TEST(StatusMatcherTest, IsOkAndHolds) {
   absl::StatusOr<int> ok_int = {4};
-  absl::StatusOr<std::string_view> ok_str = {"text"};
+  absl::StatusOr<absl::string_view> ok_str = {"text"};
   EXPECT_THAT(ok_int, IsOkAndHolds(4));
   EXPECT_THAT(ok_int, IsOkAndHolds(Gt(0)));
   EXPECT_THAT(ok_str, IsOkAndHolds("text"));
@@ -94,7 +94,7 @@ TEST(StatusMatcherTest, IsOkAndHolds) {
 TEST(StatusMatcherTest, IsOkAndHoldsFailure) {
   absl::StatusOr<int> ok_int = {502};
   absl::StatusOr<int> error = absl::UnknownError("Smigla");
-  absl::StatusOr<std::string_view> ok_str = {"actual"};
+  absl::StatusOr<absl::string_view> ok_str = {"actual"};
   EXPECT_NONFATAL_FAILURE(EXPECT_THAT(ok_int, IsOkAndHolds(0)), "502");
   EXPECT_NONFATAL_FAILURE(EXPECT_THAT(error, IsOkAndHolds(0)), "Smigla");
   EXPECT_NONFATAL_FAILURE(EXPECT_THAT(ok_str, IsOkAndHolds("expected")),
@@ -138,7 +138,7 @@ TEST(StatusMatcherTest, StatusIs) {
 TEST(StatusMatcherTest, StatusOrIs) {
   absl::StatusOr<int> ok = {42};
   absl::StatusOr<int> unknown = absl::UnknownError("unbekannt");
-  absl::StatusOr<std::string_view> invalid =
+  absl::StatusOr<absl::string_view> invalid =
       absl::InvalidArgumentError("ungueltig");
   EXPECT_THAT(ok, StatusIs(absl::StatusCode::kOk));
   EXPECT_THAT(ok, StatusIs(0));

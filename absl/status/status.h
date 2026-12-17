@@ -32,7 +32,7 @@
 //
 // Example:
 //
-// absl::Status myFunction(std::string_view fname, ...) {
+// absl::Status myFunction(absl::string_view fname, ...) {
 //   ...
 //   // encounter error
 //   if (error condition) {
@@ -295,7 +295,7 @@ std::string StatusCodeToString(StatusCode code);
 // StatusCodeToStringView()
 //
 // Same as StatusCodeToString(), but returns a string_view.
-std::string_view StatusCodeToStringView(StatusCode code);
+absl::string_view StatusCodeToStringView(StatusCode code);
 
 // operator<<
 //
@@ -374,7 +374,7 @@ inline StatusToStringMode& operator^=(StatusToStringMode& lhs,
 //
 // Example:
 //
-// absl::Status myFunction(std::string_view fname, ...) {
+// absl::Status myFunction(absl::string_view fname, ...) {
 //   ...
 //   // encounter error
 //   if (error condition) {
@@ -434,7 +434,7 @@ inline StatusToStringMode& operator^=(StatusToStringMode& lhs,
 //     info.retry_delay().seconds() = 30;
 //     // Payloads require a unique key (a URL to ensure no collisions with
 //     // other payloads), and an `absl::Cord` to hold the encoded data.
-//     std::string_view url = "type.googleapis.com/google.rpc.RetryInfo";
+//     absl::string_view url = "type.googleapis.com/google.rpc.RetryInfo";
 //     result.SetPayload(url, info.SerializeAsCord());
 //     return result;
 //   }
@@ -462,14 +462,13 @@ class ABSL_ATTRIBUTE_TRIVIAL_ABI Status final {
   //
   // The `loc` is the SourceLocation of the callsite. It will be stored in the
   // Status iff `code != absl::StatusCode::kOk` and `!msg.empty()`.
-  Status(absl::StatusCode code, std::string_view msg,
+  Status(absl::StatusCode code, absl::string_view msg,
          absl::SourceLocation loc = SourceLocation::current());
 
 #ifndef SWIG
   // Same as above but for rvalue string.
-  // Note: using a template to disambiguate the case of matching
-  // std::string_view and string&& (e.g. char*) as a template lowers the
-  // priority of the overload.
+  // Note: using a template to disambiguate the case of matching string_view and
+  // string&& (e.g. char*) as a template lowers the priority of the overload.
   template <typename String, typename = status_internal::EnableIfString<String>>
   Status(absl::StatusCode code, String&& msg,
          absl::SourceLocation loc = SourceLocation::current());
@@ -554,7 +553,7 @@ class ABSL_ATTRIBUTE_TRIVIAL_ABI Status final {
   // Note that this message rarely describes the error code.  It is not unusual
   // for the error message to be the empty string. As a result, prefer
   // `operator<<` or `Status::ToString()` for debug logging.
-  std::string_view message() const;
+  absl::string_view message() const;
 #endif  // SWIG
 
   friend bool operator==(const Status&, const Status&);
@@ -638,7 +637,7 @@ class ABSL_ATTRIBUTE_TRIVIAL_ABI Status final {
   // Status::GetPayload()
   //
   // Gets the payload of a status given its unique `type_url` key, if present.
-  std::optional<absl::Cord> GetPayload(std::string_view type_url) const;
+  std::optional<absl::Cord> GetPayload(absl::string_view type_url) const;
 
   // Status::SetPayload()
   //
@@ -646,13 +645,13 @@ class ABSL_ATTRIBUTE_TRIVIAL_ABI Status final {
   // any existing payload for that `type_url`.
   //
   // NOTE: This function does nothing if the Status is ok.
-  void SetPayload(std::string_view type_url, absl::Cord payload);
+  void SetPayload(absl::string_view type_url, absl::Cord payload);
 
   // Status::ErasePayload()
   //
   // Erases the payload corresponding to the `type_url` key.  Returns `true` if
   // the payload was present.
-  bool ErasePayload(std::string_view type_url);
+  bool ErasePayload(absl::string_view type_url);
 
   // Status::ForEachPayload()
   //
@@ -669,7 +668,7 @@ class ABSL_ATTRIBUTE_TRIVIAL_ABI Status final {
   // supported.
 #ifndef SWIG
   void ForEachPayload(
-      absl::FunctionRef<void(std::string_view, const absl::Cord&)> visitor)
+      absl::FunctionRef<void(absl::string_view, const absl::Cord&)> visitor)
       const;
 #endif  // SWIG
 
@@ -737,7 +736,7 @@ class ABSL_ATTRIBUTE_TRIVIAL_ABI Status final {
   // `code() == absl::StatusCode::kOk`. This is necessary to be compatible with
   // `Status` objects created with an error code in a custom `ErrorSpace` that
   // is mapped to the canonical code `absl::StatusCode::kOk`.
-  static Status MakeNonOkStatusWithOkCode(std::string_view message);
+  static Status MakeNonOkStatusWithOkCode(absl::string_view message);
 
   friend class absl::status_internal::StatusPrivateAccessor;
   friend class absl::status_internal::StatusPrivateAccessorForStatusBuilder;
@@ -752,7 +751,7 @@ class ABSL_ATTRIBUTE_TRIVIAL_ABI Status final {
   // Delegate factory in header that ensures CodeToInlinedRep is inlined
   // where possible.
   static uintptr_t MakeRepFromStringView(uintptr_t inlined_rep,
-                                         std::string_view msg,
+                                         absl::string_view msg,
                                          absl::SourceLocation loc);
 
 #ifndef SWIG
@@ -772,7 +771,7 @@ class ABSL_ATTRIBUTE_TRIVIAL_ABI Status final {
   // An out-of-line AddSourceLocation that mutates rep directly.
   static uintptr_t AddSourceLocationImpl(uintptr_t rep,
                                          absl::SourceLocation loc);
-  static uintptr_t WithContextImpl(uintptr_t rep, std::string_view context);
+  static uintptr_t WithContextImpl(uintptr_t rep, absl::string_view context);
 
   static void Ref(uintptr_t rep);
   static void Unref(uintptr_t rep);
@@ -892,11 +891,11 @@ ABSL_MUST_USE_RESULT bool IsUnknown(const Status& status);
 // code as indicated by the associated function name, using the error message
 // passed in `message`.
 // Note: using a template for the rvalue message overload to disambiguate the
-// case of matching std::string_view and string&& (e.g. char*) as a template
-// lowers the priority of the overload.
+// case of matching string_view and string&& (e.g. char*) as a template lowers
+// the priority of the overload.
 
 // AbortedError
-Status AbortedError(std::string_view message,
+Status AbortedError(absl::string_view message,
                     absl::SourceLocation loc = SourceLocation::current());
 
 #ifndef SWIG
@@ -906,7 +905,7 @@ Status AbortedError(String&& message,
 #endif  // SWIG
 
 // AlreadyExistsError
-Status AlreadyExistsError(std::string_view message,
+Status AlreadyExistsError(absl::string_view message,
                           absl::SourceLocation loc = SourceLocation::current());
 
 #ifndef SWIG
@@ -916,7 +915,7 @@ Status AlreadyExistsError(String&& message,
 #endif  // SWIG
 
 // CancelledError
-Status CancelledError(std::string_view message,
+Status CancelledError(absl::string_view message,
                       absl::SourceLocation loc = SourceLocation::current());
 
 #ifndef SWIG
@@ -926,7 +925,7 @@ Status CancelledError(String&& message,
 #endif  // SWIG
 
 // DataLossError
-Status DataLossError(std::string_view message,
+Status DataLossError(absl::string_view message,
                      absl::SourceLocation loc = SourceLocation::current());
 
 #ifndef SWIG
@@ -937,7 +936,7 @@ Status DataLossError(String&& message,
 
 // DeadlineExceededError
 Status DeadlineExceededError(
-    std::string_view message,
+    absl::string_view message,
     absl::SourceLocation loc = SourceLocation::current());
 
 #ifndef SWIG
@@ -948,7 +947,7 @@ Status DeadlineExceededError(
 
 // FailedPreconditionError
 Status FailedPreconditionError(
-    std::string_view message,
+    absl::string_view message,
     absl::SourceLocation loc = SourceLocation::current());
 
 #ifndef SWIG
@@ -958,7 +957,7 @@ Status FailedPreconditionError(
 #endif  // SWIG
 
 // InternalError
-Status InternalError(std::string_view message,
+Status InternalError(absl::string_view message,
                      absl::SourceLocation loc = SourceLocation::current());
 
 #ifndef SWIG
@@ -969,7 +968,7 @@ Status InternalError(String&& message,
 
 // InvalidArgumentError
 Status InvalidArgumentError(
-    std::string_view message,
+    absl::string_view message,
     absl::SourceLocation loc = SourceLocation::current());
 
 #ifndef SWIG
@@ -979,7 +978,7 @@ Status InvalidArgumentError(
 #endif  // SWIG
 
 // NotFoundError
-Status NotFoundError(std::string_view message,
+Status NotFoundError(absl::string_view message,
                      absl::SourceLocation loc = SourceLocation::current());
 
 #ifndef SWIG
@@ -989,7 +988,7 @@ Status NotFoundError(String&& message,
 #endif  // SWIG
 
 // OutOfRangeError
-Status OutOfRangeError(std::string_view message,
+Status OutOfRangeError(absl::string_view message,
                        absl::SourceLocation loc = SourceLocation::current());
 
 #ifndef SWIG
@@ -1000,7 +999,7 @@ Status OutOfRangeError(String&& message,
 
 // PermissionDeniedError
 Status PermissionDeniedError(
-    std::string_view message,
+    absl::string_view message,
     absl::SourceLocation loc = SourceLocation::current());
 
 #ifndef SWIG
@@ -1011,7 +1010,7 @@ Status PermissionDeniedError(
 
 // ResourceExhaustedError
 Status ResourceExhaustedError(
-    std::string_view message,
+    absl::string_view message,
     absl::SourceLocation loc = SourceLocation::current());
 
 #ifndef SWIG
@@ -1022,7 +1021,7 @@ Status ResourceExhaustedError(
 
 // UnauthenticatedError
 Status UnauthenticatedError(
-    std::string_view message,
+    absl::string_view message,
     absl::SourceLocation loc = SourceLocation::current());
 
 #ifndef SWIG
@@ -1032,7 +1031,7 @@ Status UnauthenticatedError(
 #endif  // SWIG
 
 // UnavailableError
-Status UnavailableError(std::string_view message,
+Status UnavailableError(absl::string_view message,
                         absl::SourceLocation loc = SourceLocation::current());
 
 #ifndef SWIG
@@ -1042,7 +1041,7 @@ Status UnavailableError(String&& message,
 #endif  // SWIG
 
 // UnimplementedError
-Status UnimplementedError(std::string_view message,
+Status UnimplementedError(absl::string_view message,
                           absl::SourceLocation loc = SourceLocation::current());
 
 #ifndef SWIG
@@ -1052,7 +1051,7 @@ Status UnimplementedError(String&& message,
 #endif  // SWIG
 
 // UnknownError
-Status UnknownError(std::string_view message,
+Status UnknownError(absl::string_view message,
                     absl::SourceLocation loc = SourceLocation::current());
 
 #ifndef SWIG
@@ -1072,7 +1071,7 @@ absl::StatusCode ErrnoToStatusCode(int error_number);
 //
 // Convenience function that creates a `absl::Status` using an `error_number`,
 // which should be an `errno` value.
-Status ErrnoToStatus(int error_number, std::string_view message,
+Status ErrnoToStatus(int error_number, absl::string_view message,
                      absl::SourceLocation loc = SourceLocation::current());
 
 //------------------------------------------------------------------------------
@@ -1083,7 +1082,7 @@ inline Status::Status() : Status(absl::StatusCode::kOk) {}
 
 inline Status::Status(absl::StatusCode code) : Status(CodeToInlinedRep(code)) {}
 
-inline Status::Status(absl::StatusCode code, std::string_view msg,
+inline Status::Status(absl::StatusCode code, absl::string_view msg,
                       absl::SourceLocation loc)
     : Status(MakeRepFromStringView(CodeToInlinedRep(code), msg, loc)) {}
 
@@ -1152,11 +1151,11 @@ inline int Status::raw_code() const {
   return static_cast<int>(RepToPointer(rep_)->code());
 }
 
-inline std::string_view Status::message() const {
+inline absl::string_view Status::message() const {
   return !IsInlined(rep_)
              ? RepToPointer(rep_)->message()
-             : (IsMovedFrom(rep_) ? std::string_view(kMovedFromString)
-                                  : std::string_view());
+             : (IsMovedFrom(rep_) ? absl::string_view(kMovedFromString)
+                                  : absl::string_view());
 }
 
 inline bool operator==(const Status& lhs, const Status& rhs) {
@@ -1191,19 +1190,19 @@ inline void swap(absl::Status& a, absl::Status& b) {
 #endif  // SWIG
 
 inline std::optional<absl::Cord> Status::GetPayload(
-    std::string_view type_url) const {
+    absl::string_view type_url) const {
   if (IsInlined(rep_)) return std::nullopt;
   return RepToPointer(rep_)->GetPayload(type_url);
 }
 
-inline void Status::SetPayload(std::string_view type_url, absl::Cord payload) {
+inline void Status::SetPayload(absl::string_view type_url, absl::Cord payload) {
   if (ok()) return;
   status_internal::StatusRep* rep = PrepareToModify(rep_);
   rep->SetPayload(type_url, std::move(payload));
   rep_ = PointerToRep(rep);
 }
 
-inline bool Status::ErasePayload(std::string_view type_url) {
+inline bool Status::ErasePayload(absl::string_view type_url) {
   if (IsInlined(rep_)) return false;
   status_internal::StatusRep* rep = PrepareToModify(rep_);
   auto res = rep->ErasePayload(type_url);
@@ -1212,7 +1211,7 @@ inline bool Status::ErasePayload(std::string_view type_url) {
 }
 
 inline void Status::ForEachPayload(
-    absl::FunctionRef<void(std::string_view, const absl::Cord&)> visitor)
+    absl::FunctionRef<void(absl::string_view, const absl::Cord&)> visitor)
     const {
   if (IsInlined(rep_)) return;
   RepToPointer(rep_)->ForEachPayload(visitor);
@@ -1275,45 +1274,29 @@ const char* absl_nonnull StatusMessageAsCStr(
 namespace status_internal {
 // We use an int in the template parameter to shorten mangled names.
 template <int error_code>
-Status MakeErrorStringViewImpl(std::string_view message, SourceLocation loc);
+Status MakeErrorStringViewImpl(string_view message, SourceLocation loc);
 // Make the instantiations extern to reduce bloat on callers.
 #ifndef SWIG
-extern template Status MakeErrorStringViewImpl<1>(std::string_view,
-                                                  SourceLocation);
-extern template Status MakeErrorStringViewImpl<2>(std::string_view,
-                                                  SourceLocation);
-extern template Status MakeErrorStringViewImpl<3>(std::string_view,
-                                                  SourceLocation);
-extern template Status MakeErrorStringViewImpl<4>(std::string_view,
-                                                  SourceLocation);
-extern template Status MakeErrorStringViewImpl<5>(std::string_view,
-                                                  SourceLocation);
-extern template Status MakeErrorStringViewImpl<6>(std::string_view,
-                                                  SourceLocation);
-extern template Status MakeErrorStringViewImpl<7>(std::string_view,
-                                                  SourceLocation);
-extern template Status MakeErrorStringViewImpl<8>(std::string_view,
-                                                  SourceLocation);
-extern template Status MakeErrorStringViewImpl<9>(std::string_view,
-                                                  SourceLocation);
-extern template Status MakeErrorStringViewImpl<10>(std::string_view,
-                                                   SourceLocation);
-extern template Status MakeErrorStringViewImpl<11>(std::string_view,
-                                                   SourceLocation);
-extern template Status MakeErrorStringViewImpl<12>(std::string_view,
-                                                   SourceLocation);
-extern template Status MakeErrorStringViewImpl<13>(std::string_view,
-                                                   SourceLocation);
-extern template Status MakeErrorStringViewImpl<14>(std::string_view,
-                                                   SourceLocation);
-extern template Status MakeErrorStringViewImpl<15>(std::string_view,
-                                                   SourceLocation);
-extern template Status MakeErrorStringViewImpl<16>(std::string_view,
-                                                   SourceLocation);
+extern template Status MakeErrorStringViewImpl<1>(string_view, SourceLocation);
+extern template Status MakeErrorStringViewImpl<2>(string_view, SourceLocation);
+extern template Status MakeErrorStringViewImpl<3>(string_view, SourceLocation);
+extern template Status MakeErrorStringViewImpl<4>(string_view, SourceLocation);
+extern template Status MakeErrorStringViewImpl<5>(string_view, SourceLocation);
+extern template Status MakeErrorStringViewImpl<6>(string_view, SourceLocation);
+extern template Status MakeErrorStringViewImpl<7>(string_view, SourceLocation);
+extern template Status MakeErrorStringViewImpl<8>(string_view, SourceLocation);
+extern template Status MakeErrorStringViewImpl<9>(string_view, SourceLocation);
+extern template Status MakeErrorStringViewImpl<10>(string_view, SourceLocation);
+extern template Status MakeErrorStringViewImpl<11>(string_view, SourceLocation);
+extern template Status MakeErrorStringViewImpl<12>(string_view, SourceLocation);
+extern template Status MakeErrorStringViewImpl<13>(string_view, SourceLocation);
+extern template Status MakeErrorStringViewImpl<14>(string_view, SourceLocation);
+extern template Status MakeErrorStringViewImpl<15>(string_view, SourceLocation);
+extern template Status MakeErrorStringViewImpl<16>(string_view, SourceLocation);
 #endif  // SWIG
 
 template <StatusCode error_code>
-Status MakeErrorFromStringView(std::string_view message, SourceLocation loc) {
+Status MakeErrorFromStringView(string_view message, SourceLocation loc) {
   static_assert(error_code != StatusCode::kOk, "expecting non-OK code");
   Status out =
       MakeErrorStringViewImpl<static_cast<int>(error_code)>(message, loc);
@@ -1384,7 +1367,8 @@ Status MakeErrorFromStringRvalue(String&& message, SourceLocation loc) {
 // objects.
 
 // AbortedError
-inline Status AbortedError(std::string_view message, absl::SourceLocation loc) {
+inline Status AbortedError(absl::string_view message,
+                           absl::SourceLocation loc) {
   return status_internal::MakeErrorFromStringView<StatusCode::kAborted>(message,
                                                                         loc);
 }
@@ -1398,7 +1382,7 @@ Status AbortedError(String&& message, absl::SourceLocation loc) {
 #endif  // SWIG
 
 // AlreadyExistsError
-inline Status AlreadyExistsError(std::string_view message,
+inline Status AlreadyExistsError(absl::string_view message,
                                  absl::SourceLocation loc) {
   return status_internal::MakeErrorFromStringView<StatusCode::kAlreadyExists>(
       message, loc);
@@ -1413,7 +1397,7 @@ Status AlreadyExistsError(String&& message, absl::SourceLocation loc) {
 #endif  // SWIG
 
 // CancelledError
-inline Status CancelledError(std::string_view message,
+inline Status CancelledError(absl::string_view message,
                              absl::SourceLocation loc) {
   return status_internal::MakeErrorFromStringView<StatusCode::kCancelled>(
       message, loc);
@@ -1428,7 +1412,7 @@ Status CancelledError(String&& message, absl::SourceLocation loc) {
 #endif  // SWIG
 
 // DataLossError
-inline Status DataLossError(std::string_view message,
+inline Status DataLossError(absl::string_view message,
                             absl::SourceLocation loc) {
   return status_internal::MakeErrorFromStringView<StatusCode::kDataLoss>(
       message, loc);
@@ -1443,7 +1427,7 @@ Status DataLossError(String&& message, absl::SourceLocation loc) {
 #endif  // SWIG
 
 // DeadlineExceededError
-inline Status DeadlineExceededError(std::string_view message,
+inline Status DeadlineExceededError(absl::string_view message,
                                     absl::SourceLocation loc) {
   return status_internal::MakeErrorFromStringView<
       StatusCode::kDeadlineExceeded>(message, loc);
@@ -1458,7 +1442,7 @@ Status DeadlineExceededError(String&& message, absl::SourceLocation loc) {
 #endif  // SWIG
 
 // FailedPreconditionError
-inline Status FailedPreconditionError(std::string_view message,
+inline Status FailedPreconditionError(absl::string_view message,
                                       absl::SourceLocation loc) {
   return status_internal::MakeErrorFromStringView<
       StatusCode::kFailedPrecondition>(message, loc);
@@ -1473,7 +1457,7 @@ Status FailedPreconditionError(String&& message, absl::SourceLocation loc) {
 #endif  // SWIG
 
 // InternalError
-inline Status InternalError(std::string_view message,
+inline Status InternalError(absl::string_view message,
                             absl::SourceLocation loc) {
   return status_internal::MakeErrorFromStringView<StatusCode::kInternal>(
       message, loc);
@@ -1488,7 +1472,7 @@ Status InternalError(String&& message, absl::SourceLocation loc) {
 #endif  // SWIG
 
 // InvalidArgumentError
-inline Status InvalidArgumentError(std::string_view message,
+inline Status InvalidArgumentError(absl::string_view message,
                                    absl::SourceLocation loc) {
   return status_internal::MakeErrorFromStringView<StatusCode::kInvalidArgument>(
       message, loc);
@@ -1503,7 +1487,7 @@ Status InvalidArgumentError(String&& message, absl::SourceLocation loc) {
 #endif  // SWIG
 
 // NotFoundError
-inline Status NotFoundError(std::string_view message,
+inline Status NotFoundError(absl::string_view message,
                             absl::SourceLocation loc) {
   return status_internal::MakeErrorFromStringView<StatusCode::kNotFound>(
       message, loc);
@@ -1518,7 +1502,7 @@ Status NotFoundError(String&& message, absl::SourceLocation loc) {
 #endif  // SWIG
 
 // OutOfRangeError
-inline Status OutOfRangeError(std::string_view message,
+inline Status OutOfRangeError(absl::string_view message,
                               absl::SourceLocation loc) {
   return status_internal::MakeErrorFromStringView<StatusCode::kOutOfRange>(
       message, loc);
@@ -1533,7 +1517,7 @@ Status OutOfRangeError(String&& message, absl::SourceLocation loc) {
 #endif  // SWIG
 
 // PermissionDeniedError
-inline Status PermissionDeniedError(std::string_view message,
+inline Status PermissionDeniedError(absl::string_view message,
                                     absl::SourceLocation loc) {
   return status_internal::MakeErrorFromStringView<
       StatusCode::kPermissionDenied>(message, loc);
@@ -1548,7 +1532,7 @@ Status PermissionDeniedError(String&& message, absl::SourceLocation loc) {
 #endif  // SWIG
 
 // ResourceExhaustedError
-inline Status ResourceExhaustedError(std::string_view message,
+inline Status ResourceExhaustedError(absl::string_view message,
                                      absl::SourceLocation loc) {
   return status_internal::MakeErrorFromStringView<
       StatusCode::kResourceExhausted>(message, loc);
@@ -1563,7 +1547,7 @@ Status ResourceExhaustedError(String&& message, absl::SourceLocation loc) {
 #endif  // SWIG
 
 // UnauthenticatedError
-inline Status UnauthenticatedError(std::string_view message,
+inline Status UnauthenticatedError(absl::string_view message,
                                    absl::SourceLocation loc) {
   return status_internal::MakeErrorFromStringView<StatusCode::kUnauthenticated>(
       message, loc);
@@ -1578,7 +1562,7 @@ Status UnauthenticatedError(String&& message, absl::SourceLocation loc) {
 #endif  // SWIG
 
 // UnavailableError
-inline Status UnavailableError(std::string_view message,
+inline Status UnavailableError(absl::string_view message,
                                absl::SourceLocation loc) {
   return status_internal::MakeErrorFromStringView<StatusCode::kUnavailable>(
       message, loc);
@@ -1593,7 +1577,7 @@ Status UnavailableError(String&& message, absl::SourceLocation loc) {
 #endif  // SWIG
 
 // UnimplementedError
-inline Status UnimplementedError(std::string_view message,
+inline Status UnimplementedError(absl::string_view message,
                                  absl::SourceLocation loc) {
   return status_internal::MakeErrorFromStringView<StatusCode::kUnimplemented>(
       message, loc);
@@ -1608,7 +1592,8 @@ Status UnimplementedError(String&& message, absl::SourceLocation loc) {
 #endif  // SWIG
 
 // UnknownError
-inline Status UnknownError(std::string_view message, absl::SourceLocation loc) {
+inline Status UnknownError(absl::string_view message,
+                           absl::SourceLocation loc) {
   return status_internal::MakeErrorFromStringView<StatusCode::kUnknown>(message,
                                                                         loc);
 }
