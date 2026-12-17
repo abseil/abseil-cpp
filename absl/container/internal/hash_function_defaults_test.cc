@@ -27,7 +27,6 @@
 
 #include "gtest/gtest.h"
 #include "absl/base/config.h"
-#include "absl/base/port.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/hash/hash.h"
@@ -636,12 +635,8 @@ ABSL_NAMESPACE_END
 }  // namespace absl
 
 enum Hash : size_t {
-  kStd = 0x1,  // std::hash
-#ifdef _MSC_VER
-  kExtension = kStd,  // In MSVC, std::hash == ::hash
-#else                 // _MSC_VER
+  kStd = 0x1,        // std::hash
   kExtension = 0x2,  // ::hash (GCC extension)
-#endif                // _MSC_VER
 };
 
 // H is a bitmask of Hash enumerations.
