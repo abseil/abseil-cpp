@@ -458,13 +458,13 @@ H AbslHashValue(H hash_state, T (&)[N]) {
   static_assert(
       sizeof(T) == -1,
       "Hashing C arrays is not allowed. For string literals, wrap the literal "
-      "in absl::string_view(). To hash the array contents, use "
+      "in std::string_view(). To hash the array contents, use "
       "absl::MakeSpan() or make the array an std::array. To hash the array "
       "address, use &array[0].");
   return hash_state;
 }
 
-// This overload prevents `char*` from matching the `absl::string_view`
+// This overload prevents `char*` from matching the `std::string_view`
 // overload.
 template <typename H, typename T>
 void AbslHashValue(H hash_state, const T* ptr);
@@ -566,7 +566,7 @@ H AbslHashValue(H hash_state, const std::shared_ptr<T>& ptr) {
 //  - `std::string` (and std::basic_string<T, std::char_traits<T>, A> for
 //      any allocator A and any T in {char, wchar_t, char8_t, char16_t,
 //      char32_t})
-//  - `absl::string_view`, `std::string_view`, `std::wstring_view`,
+//  - `std::string_view`, `std::wstring_view`,
 //    `std::u8string_view`, `std::u16string_view`, and `std::u32_string_view`.
 //
 // For simplicity, we currently support only strings built on `char`, `wchar_t`,
