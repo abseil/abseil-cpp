@@ -21,7 +21,8 @@
 
 #include "absl/base/config.h"
 #include "absl/strings/charconv.h"
-#include "absl/strings/internal/memutil.h"
+#include "absl/strings/match.h"
+#include "absl/strings/string_view.h"
 
 namespace absl {
 ABSL_NAMESPACE_BEGIN
@@ -307,12 +308,12 @@ bool ParseInfinityOrNan(const char* begin, const char* end,
     case 'I': {
       // An infinity string consists of the characters "inf" or "infinity",
       // case insensitive.
-      if (strings_internal::memcasecmp(begin + 1, "nf", 2) != 0) {
+      if (!absl::EqualsIgnoreCase(absl::string_view(begin + 1, 2), "nf")) {
         return false;
       }
       out->type = strings_internal::FloatType::kInfinity;
       if (end - begin >= 8 &&
-          strings_internal::memcasecmp(begin + 3, "inity", 5) == 0) {
+          absl::EqualsIgnoreCase(absl::string_view(begin + 3, 5), "inity")) {
         out->end = begin + 8;
       } else {
         out->end = begin + 3;
@@ -324,7 +325,7 @@ bool ParseInfinityOrNan(const char* begin, const char* end,
       // A NaN consists of the characters "nan", case insensitive, optionally
       // followed by a parenthesized sequence of zero or more alphanumeric
       // characters and/or underscores.
-      if (strings_internal::memcasecmp(begin + 1, "an", 2) != 0) {
+      if (!absl::EqualsIgnoreCase(absl::string_view(begin + 1, 2), "an")) {
         return false;
       }
       out->type = strings_internal::FloatType::kNan;
