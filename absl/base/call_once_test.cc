@@ -14,6 +14,11 @@
 
 #include "absl/base/call_once.h"
 
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <future>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -102,6 +107,94 @@ TEST(CallOnceTest, ExecutionCount) {
   EXPECT_EQ(call_once_return_count, 10);
   counters_mu.unlock();
 }
+
+#ifdef ABSL_HAVE_EXCEPTIONS
+
+// Runs `body` on its own thread, so that a caller stuck in call_once() fails
+// the test rather than hanging it. A stuck thread can be neither joined nor
+// safely left running, so a timeout ends the process.
+void RunWithTimeout(void (*body)()) {
+  std::promise<void> finished;
+  std::future<void> future = finished.get_future();
+  std::thread thread([&] {
+    body();
+    finished.set_value();
+  });
+  if (future.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+    ADD_FAILURE() << "Timed out; a thread is stuck in call_once()";
+    std::abort();
+  }
+  thread.join();
+}
+
+void RetryAfterExceptionBody() {
+  absl::once_flag flag;
+  int invoke_count = 0;
+  EXPECT_THROW(absl::call_once(flag,
+                               [&] {
+                                 ++invoke_count;
+                                 throw std::runtime_error("failed");
+                               }),
+               std::runtime_error);
+  EXPECT_EQ(invoke_count, 1);
+
+  absl::call_once(flag, [&] { ++invoke_count; });
+  EXPECT_EQ(invoke_count, 2);
+
+  // The flag is now done, so nothing further is invoked.
+  absl::call_once(flag, [&] { ++invoke_count; });
+  EXPECT_EQ(invoke_count, 2);
+}
+
+TEST(CallOnceTest, RetriesAfterException) {
+  RunWithTimeout(RetryAfterExceptionBody);
+}
+
+void WaitersRecoverAfterExceptionBody() {
+  constexpr int kThreads = 10;
+  constexpr int kFailures = 3;
+  absl::once_flag flag;
+  // Deliberately not atomic: call_once() must order each attempt after the
+  // previous one, and every return after the successful attempt.
+  int invoke_count = 0;
+  std::atomic<int> throw_count{0};
+  std::atomic<int> return_count{0};
+
+  std::vector<std::thread> threads;
+  for (int i = 0; i < kThreads; ++i) {
+    threads.emplace_back([&] {
+      try {
+        absl::call_once(flag, [&] {
+          if (++invoke_count > kFailures) return;
+          // Fail only once another caller is waiting on this attempt.
+          while (base_internal::ControlWord(&flag)->load(
+                     std::memory_order_relaxed) != base_internal::kOnceWaiter) {
+            std::this_thread::yield();
+          }
+          throw std::runtime_error("failed");
+        });
+        EXPECT_EQ(invoke_count, kFailures + 1);
+        ++return_count;
+      } catch (const std::runtime_error&) {
+        ++throw_count;
+      }
+    });
+  }
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+
+  // Each failure is reported only to the caller whose attempt failed.
+  EXPECT_EQ(invoke_count, kFailures + 1);
+  EXPECT_EQ(throw_count.load(), kFailures);
+  EXPECT_EQ(return_count.load(), kThreads - kFailures);
+}
+
+TEST(CallOnceTest, WaitersRecoverAfterException) {
+  RunWithTimeout(WaitersRecoverAfterExceptionBody);
+}
+
+#endif  // ABSL_HAVE_EXCEPTIONS
 
 }  // namespace
 ABSL_NAMESPACE_END
