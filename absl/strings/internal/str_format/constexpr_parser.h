@@ -24,6 +24,7 @@
 #include "absl/base/const_init.h"
 #include "absl/base/optimization.h"
 #include "absl/strings/internal/str_format/extension.h"
+#include "absl/strings/string_view.h"
 
 namespace absl {
 ABSL_NAMESPACE_BEGIN
@@ -193,15 +194,16 @@ constexpr bool CheckFastPathSetting(const UnboundConversion& conv) {
   return true;
 }
 
-constexpr int ParseDigits(char& c, const char*& pos, const char* const end) {
+constexpr int ParseDigits(char& c, string_view& pos) {
   int digits = c - '0';
   // We do not want to overflow `digits` so we consume at most digits10
   // digits. If there are more digits the parsing will fail later on when the
   // digit doesn't match the expected characters.
   int num_digits = std::numeric_limits<int>::digits10;
   for (;;) {
-    if (ABSL_PREDICT_FALSE(pos == end)) break;
-    c = *pos++;
+    if (ABSL_PREDICT_FALSE(pos.empty())) break;
+    c = pos.front();
+    pos.remove_prefix(1);
     if ('0' > c || c > '9') break;
     --num_digits;
     if (ABSL_PREDICT_FALSE(!num_digits)) break;
@@ -211,25 +213,25 @@ constexpr int ParseDigits(char& c, const char*& pos, const char* const end) {
 }
 
 template <bool is_positional>
-constexpr const char* ConsumeConversion(const char* pos, const char* const end,
-                                        UnboundConversion* conv,
-                                        int* next_arg) {
-  const char* const original_pos = pos;
+constexpr bool ConsumeConversion(string_view& pos, UnboundConversion* conv,
+                                 int* next_arg) {
+  const string_view original_pos = pos;
   char c = 0;
   // Read the next char into `c` and update `pos`. Returns false if there are
   // no more chars to read.
-#define ABSL_FORMAT_PARSER_INTERNAL_GET_CHAR()          \
-  do {                                                  \
-    if (ABSL_PREDICT_FALSE(pos == end)) return nullptr; \
-    c = *pos++;                                         \
+#define ABSL_FORMAT_PARSER_INTERNAL_GET_CHAR()         \
+  do {                                                 \
+    if (ABSL_PREDICT_FALSE(pos.empty())) return false; \
+    c = pos.front();                                   \
+    pos.remove_prefix(1);                              \
   } while (0)
 
   if (is_positional) {
     ABSL_FORMAT_PARSER_INTERNAL_GET_CHAR();
-    if (ABSL_PREDICT_FALSE(c < '1' || c > '9')) return nullptr;
-    conv->arg_position = ParseDigits(c, pos, end);
+    if (ABSL_PREDICT_FALSE(c < '1' || c > '9')) return false;
+    conv->arg_position = ParseDigits(c, pos);
     assert(conv->arg_position > 0);
-    if (ABSL_PREDICT_FALSE(c != '$')) return nullptr;
+    if (ABSL_PREDICT_FALSE(c != '$')) return false;
   }
 
   ABSL_FORMAT_PARSER_INTERNAL_GET_CHAR();
@@ -253,12 +255,13 @@ constexpr const char* ConsumeConversion(const char* pos, const char* const end,
 
     if (c <= '9') {
       if (c >= '0') {
-        int maybe_width = ParseDigits(c, pos, end);
+        int maybe_width = ParseDigits(c, pos);
         if (!is_positional && c == '$') {
-          if (ABSL_PREDICT_FALSE(*next_arg != 0)) return nullptr;
+          if (ABSL_PREDICT_FALSE(*next_arg != 0)) return false;
           // Positional conversion.
           *next_arg = -1;
-          return ConsumeConversion<true>(original_pos, end, conv, next_arg);
+          pos = original_pos;
+          return ConsumeConversion<true>(pos, conv, next_arg);
         }
         conv->flags = conv->flags | Flags::kNonBasic;
         conv->width.set_value(maybe_width);
@@ -266,9 +269,9 @@ constexpr const char* ConsumeConversion(const char* pos, const char* const end,
         conv->flags = conv->flags | Flags::kNonBasic;
         ABSL_FORMAT_PARSER_INTERNAL_GET_CHAR();
         if (is_positional) {
-          if (ABSL_PREDICT_FALSE(c < '1' || c > '9')) return nullptr;
-          conv->width.set_from_arg(ParseDigits(c, pos, end));
-          if (ABSL_PREDICT_FALSE(c != '$')) return nullptr;
+          if (ABSL_PREDICT_FALSE(c < '1' || c > '9')) return false;
+          conv->width.set_from_arg(ParseDigits(c, pos));
+          if (ABSL_PREDICT_FALSE(c != '$')) return false;
           ABSL_FORMAT_PARSER_INTERNAL_GET_CHAR();
         } else {
           conv->width.set_from_arg(++*next_arg);
@@ -280,13 +283,13 @@ constexpr const char* ConsumeConversion(const char* pos, const char* const end,
       conv->flags = conv->flags | Flags::kNonBasic;
       ABSL_FORMAT_PARSER_INTERNAL_GET_CHAR();
       if ('0' <= c && c <= '9') {
-        conv->precision.set_value(ParseDigits(c, pos, end));
+        conv->precision.set_value(ParseDigits(c, pos));
       } else if (c == '*') {
         ABSL_FORMAT_PARSER_INTERNAL_GET_CHAR();
         if (is_positional) {
-          if (ABSL_PREDICT_FALSE(c < '1' || c > '9')) return nullptr;
-          conv->precision.set_from_arg(ParseDigits(c, pos, end));
-          if (c != '$') return nullptr;
+          if (ABSL_PREDICT_FALSE(c < '1' || c > '9')) return false;
+          conv->precision.set_from_arg(ParseDigits(c, pos));
+          if (c != '$') return false;
           ABSL_FORMAT_PARSER_INTERNAL_GET_CHAR();
         } else {
           conv->precision.set_from_arg(++*next_arg);
@@ -300,11 +303,11 @@ constexpr const char* ConsumeConversion(const char* pos, const char* const end,
   auto tag = GetTagForChar(c);
 
   if (ABSL_PREDICT_FALSE(c == 'v' && conv->flags != Flags::kBasic)) {
-    return nullptr;
+    return false;
   }
 
   if (ABSL_PREDICT_FALSE(!tag.is_conv())) {
-    if (ABSL_PREDICT_FALSE(!tag.is_length())) return nullptr;
+    if (ABSL_PREDICT_FALSE(!tag.is_length())) return false;
 
     // It is a length modifier.
     LengthMod length_mod = tag.as_length();
@@ -320,8 +323,8 @@ constexpr const char* ConsumeConversion(const char* pos, const char* const end,
     }
     tag = GetTagForChar(c);
 
-    if (ABSL_PREDICT_FALSE(c == 'v')) return nullptr;
-    if (ABSL_PREDICT_FALSE(!tag.is_conv())) return nullptr;
+    if (ABSL_PREDICT_FALSE(c == 'v')) return false;
+    if (ABSL_PREDICT_FALSE(!tag.is_conv())) return false;
 
     // `wchar_t` args are marked non-basic so `Bind()` will copy the length mod.
     if (conv->length_mod == LengthMod::l && c == 'c') {
@@ -335,19 +338,19 @@ constexpr const char* ConsumeConversion(const char* pos, const char* const end,
 
   conv->conv = tag.as_conv();
   if (!is_positional) conv->arg_position = ++*next_arg;
-  return pos;
+  return true;
 }
 
-// Consume conversion spec prefix (not including '%') of [p, end) if valid.
+// Consume conversion spec prefix (not including '%') of `src` if valid.
 // Examples of valid specs would be e.g.: "s", "d", "-12.6f".
-// If valid, it returns the first character following the conversion spec,
-// and the spec part is broken down and returned in 'conv'.
-// If invalid, returns nullptr.
-constexpr const char* ConsumeUnboundConversion(const char* p, const char* end,
-                                               UnboundConversion* conv,
-                                               int* next_arg) {
-  if (*next_arg < 0) return ConsumeConversion<true>(p, end, conv, next_arg);
-  return ConsumeConversion<false>(p, end, conv, next_arg);
+// If valid, it removes the consumed prefix from `src`, breaks down the spec
+// part into `conv`, and returns true.
+// If invalid, returns false.
+constexpr bool ConsumeUnboundConversion(string_view& src,
+                                        UnboundConversion* conv,
+                                        int* next_arg) {
+  if (*next_arg < 0) return ConsumeConversion<true>(src, conv, next_arg);
+  return ConsumeConversion<false>(src, conv, next_arg);
 }
 
 }  // namespace str_format_internal
