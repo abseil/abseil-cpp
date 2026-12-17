@@ -5097,6 +5097,8 @@ TEST(RawHashSamplerTest, SooTableRehashShrinkWhenSizeFitsInSoo) {
     ASSERT_EQ(info->num_erases, 0);
     ASSERT_EQ(info->max_probe_length, 0);
     ASSERT_EQ(info->total_probe_length, 0);
+    ASSERT_EQ(info->num_compactions.load(std::memory_order_relaxed), 1);
+    ASSERT_GT(info->bytes_reclaimed.load(std::memory_order_relaxed), 0);
   }
 }
 
@@ -5194,6 +5196,7 @@ TEST_F(RawHashSooSamplerTest, StaysSooCapacityWithoutGrowthOrReserve) {
   // These operations don't change reported capacity to non-SOO.
   expect_stays_soo([&] { t.erase(t.begin(), t.end()); });
   EXPECT_EQ(info->size, 0);
+  expect_stays_soo([&] { t.rehash(0); });
   expect_stays_soo([&] { t.insert(2); });
   expect_stays_soo([&] { t.rehash(0); });
   expect_stays_soo([&] { t.rehash(1); });
@@ -5203,6 +5206,8 @@ TEST_F(RawHashSooSamplerTest, StaysSooCapacityWithoutGrowthOrReserve) {
   EXPECT_EQ(info->size, 1);
   EXPECT_EQ(info->max_reserve, 0);
   EXPECT_EQ(info->num_rehashes, 0);
+  EXPECT_EQ(info->num_compactions.load(std::memory_order_relaxed), 0);
+  EXPECT_EQ(info->bytes_reclaimed.load(std::memory_order_relaxed), 0);
 }
 
 TEST_F(RawHashSooSamplerTest, LeavesSooCapacityOnGrowth) {
@@ -5300,11 +5305,72 @@ TEST(RawHashSamplerTest, GtlReclaimExcessCapacityRecordsCompaction) {
 
   for (const HashtablezInfo* info : infos) {
     EXPECT_EQ(info->capacity.load(std::memory_order_relaxed),
-              2 * SizeToCapacity(1) + 1);
+              ReservedSizeToCapacity(1));
     EXPECT_EQ(info->num_compactions.load(std::memory_order_relaxed), 1);
     EXPECT_GT(info->bytes_reclaimed.load(std::memory_order_relaxed), 0);
     EXPECT_EQ(info->max_reserve.load(std::memory_order_relaxed), 64);
   }
+}
+
+std::pair<size_t, size_t> CompactionStats(const HashtablezInfo& info) {
+  return {info.num_compactions.load(std::memory_order_relaxed),
+          info.bytes_reclaimed.load(std::memory_order_relaxed)};
+}
+
+TEST(RawHashSamplerTest, RehashZeroRecordsCompaction) {
+  SampleEveryTable sample_all;
+  NonSooIntTable t;
+  t.reserve(100);
+  for (int i = 0; i < 10; ++i) t.insert(i);
+  const HashtablezInfo* info = HashtablezInfoHandlePeer::GetInfo(t);
+  ASSERT_NE(info, nullptr);
+  const size_t peak_cap = t.capacity();
+
+  t.rehash(0);
+  ASSERT_LT(t.capacity(), peak_cap);
+  const auto [count, reclaimed] = CompactionStats(*info);
+  EXPECT_EQ(count, 1);
+  EXPECT_GT(reclaimed, 0);
+
+  // Repeating at minimal capacity or growing does not record compaction.
+  t.rehash(0);
+  EXPECT_THAT(CompactionStats(*info), Pair(1, reclaimed));
+  t.rehash(peak_cap * 2);
+  EXPECT_THAT(CompactionStats(*info), Pair(1, reclaimed));
+}
+
+TEST(RawHashSamplerTest, RehashZeroEmptyNonSooRecordsCompaction) {
+  SampleEveryTable sample_all;
+  NonSooIntTable t;
+  t.reserve(100);
+  static const HashtablezInfo* expected_info;
+  static std::pair<size_t, size_t> disposed;
+  expected_info = HashtablezInfoHandlePeer::GetInfo(t);
+  ASSERT_NE(expected_info, nullptr);
+  disposed = {};
+  auto& sampler = GlobalHashtablezSampler();
+  auto prev_cb = sampler.SetDisposeCallback([](const HashtablezInfo& info) {
+    if (&info == expected_info) disposed = CompactionStats(info);
+  });
+  t.rehash(0);
+  sampler.SetDisposeCallback(prev_cb);
+  expected_info = nullptr;
+  EXPECT_EQ(HashtablezInfoHandlePeer::GetInfo(t), nullptr);
+  EXPECT_THAT(disposed, Pair(1, testing::Gt(0)));
+}
+
+TEST_F(RawHashSooSamplerTest, RehashZeroEmptyPreservesSampling) {
+  SooInt32Table t;
+  t.reserve(100);
+  const HashtablezInfo* info = HashtablezInfoHandlePeer::GetInfo(t);
+  ASSERT_NE(info, nullptr);
+
+  t.rehash(0);
+  EXPECT_EQ(t.capacity(), kInitialAllocatedCapacity);
+  EXPECT_EQ(HashtablezInfoHandlePeer::GetInfo(t), info);
+  EXPECT_EQ(info->capacity.load(std::memory_order_relaxed),
+            kInitialAllocatedCapacity);
+  EXPECT_THAT(CompactionStats(*info), Pair(1, testing::Gt(0)));
 }
 
 #endif  // ABSL_INTERNAL_HASHTABLEZ_SAMPLE
@@ -6539,7 +6605,7 @@ TEST(Table, GtlReclaimExcessCapacitySingleElementNonSoo) {
 
   GtlReclaimExcessCapacity(non_soo_map);
   const size_t compacted_non_soo_cap = non_soo_map.capacity();
-  EXPECT_EQ(compacted_non_soo_cap, 2 * SizeToCapacity(1) + 1);
+  EXPECT_EQ(compacted_non_soo_cap, ReservedSizeToCapacity(1));
   const std::string* val_ptr_before = &non_soo_map.find("0")->second;
   // Back-to-back call on a compacted 1-element non-SOO table must not rehash or
   // invalidate references.
@@ -6549,25 +6615,48 @@ TEST(Table, GtlReclaimExcessCapacitySingleElementNonSoo) {
 }
 
 TEST(Table, GtlReclaimExcessCapacityThreshold) {
-  CustomAllocIntTable table;
-  table.reserve(100);
-  const size_t peak_capacity = table.capacity();
-  const size_t compacted_capacity = SizeToCapacity(100) / 2;
-  const size_t shrink_size = CapacityToGrowth(compacted_capacity / 2);
-  const size_t no_shrink_size = shrink_size + 1;
+  auto check_threshold = [](auto table, size_t reserve_n, int keep_n,
+                            int shrink_n, bool below_threshold) {
+    table.reserve(reserve_n);
+    const size_t peak = table.capacity();
+    EXPECT_EQ(peak < 4 * kSmallTableDoubleThreshold, below_threshold);
+    for (int i = 0; i < keep_n; ++i) table.insert(i);
+    GtlReclaimExcessCapacity(table);
+    EXPECT_EQ(table.capacity(), peak);
 
-  for (int i = 0; i < static_cast<int>(no_shrink_size); ++i) {
-    table.insert(i);
+    for (int i = shrink_n; i < keep_n; ++i) table.erase(i);
+    GtlReclaimExcessCapacity(table);
+    return table.capacity();
+  };
+
+  // Below `4 * kSmallTableDoubleThreshold` (2x growth) requires >= 60% savings;
+  // at/above (1.25x growth) requires >= 50%. Both compact below power-of-two.
+  const size_t small_cap = check_threshold(absl::flat_hash_set<int>{}, 400, 200,
+                                           64, /*below_threshold=*/true);
+  EXPECT_GE(small_cap, ReservedSizeToCapacity(64));
+  EXPECT_LT(small_cap, SizeToCapacity(64));
+
+  const size_t large_cap = check_threshold(
+      absl::flat_hash_set<int>{}, 3000, 1800, 1000, /*below_threshold=*/false);
+  EXPECT_GE(large_cap, ReservedSizeToCapacity(1000));
+  EXPECT_LT(large_cap, SizeToCapacity(1000));
+
+  // Custom allocators bypass size-class estimation and use raw layout sizes.
+  EXPECT_EQ(check_threshold(CustomAllocIntTable{}, 3000, 1800, 1000,
+                            /*below_threshold=*/false),
+            ReservedSizeToCapacity(1000));
+
+  // Strictly expanding tables never compact across both growth regimes.
+  absl::flat_hash_set<int> growing;
+  size_t prev_cap = growing.capacity();
+  for (int i = 0; i < 3000; ++i) {
+    growing.insert(i);
+    if (growing.capacity() != prev_cap) {
+      prev_cap = growing.capacity();
+      GtlReclaimExcessCapacity(growing);
+      ASSERT_EQ(growing.capacity(), prev_cap) << "size=" << growing.size();
+    }
   }
-  GtlReclaimExcessCapacity(table);
-  EXPECT_EQ(table.capacity(), peak_capacity);
-
-  // Removing one more element crosses the shrink threshold and compacts to
-  // `2 * SizeToCapacity(shrink_size) + 1`.
-  table.erase(static_cast<int>(no_shrink_size - 1));
-  EXPECT_EQ(table.size(), shrink_size);
-  GtlReclaimExcessCapacity(table);
-  EXPECT_EQ(table.capacity(), compacted_capacity);
 }
 
 TEST(Table, GtlReclaimExcessCapacityPreservesGrowthHeadroom) {
@@ -6581,7 +6670,7 @@ TEST(Table, GtlReclaimExcessCapacityPreservesGrowthHeadroom) {
   GtlReclaimExcessCapacity(table);
   const size_t compacted_capacity = table.capacity();
   EXPECT_LT(compacted_capacity, peak_capacity);
-  EXPECT_GE(compacted_capacity, 2 * SizeToCapacity(table.size()) + 1);
+  EXPECT_GE(compacted_capacity, ReservedSizeToCapacity(table.size()));
   const std::string* val_ptr = &table.find("0")->second;
 
   // Calling again without intervening mutations does not rehash again.
@@ -6618,7 +6707,7 @@ TEST(Table, GtlReclaimExcessCapacityBelowMinimumCapacityDoesNotShrink) {
   small_map.emplace("a", "1");
   const size_t initial_capacity = small_map.capacity();
   ASSERT_TRUE(is_single_group(initial_capacity));
-  ASSERT_GT(initial_capacity, 2 * SizeToCapacity(small_map.size()) + 1);
+  ASSERT_GT(initial_capacity, ReservedSizeToCapacity(small_map.size()));
   const std::string* val_ptr = &small_map.find("a")->second;
   GtlReclaimExcessCapacity(small_map);
   EXPECT_EQ(small_map.capacity(), initial_capacity);
@@ -6639,31 +6728,37 @@ TEST(Table, GtlReclaimExcessCapacityBelowMinimumCapacityDoesNotShrink) {
 
 TEST_F(RawHashSooSamplerTest,
        GtlReclaimExcessCapacityUnsampledSooDoesNotResample) {
-  DisableSampling();
-  SooInt32Table empty_after_reclaim;
-  empty_after_reclaim.insert(1);
-  empty_after_reclaim.insert(2);
-  empty_after_reclaim.erase(1);
-  empty_after_reclaim.erase(2);
-  GtlReclaimExcessCapacity(empty_after_reclaim);
-  EXPECT_EQ(empty_after_reclaim.capacity(), SooCapacity());
-  EXPECT_EQ(HashtablezInfoHandlePeer::GetInfo(empty_after_reclaim), nullptr);
+  for (bool use_rehash_zero : {false, true}) {
+    SCOPED_TRACE(use_rehash_zero);
+    auto reclaim = [use_rehash_zero](SooInt32Table& t) {
+      use_rehash_zero ? t.rehash(0) : GtlReclaimExcessCapacity(t);
+    };
+    DisableSampling();
+    SooInt32Table empty_after_reclaim;
+    empty_after_reclaim.insert(1);
+    empty_after_reclaim.insert(2);
+    empty_after_reclaim.erase(1);
+    empty_after_reclaim.erase(2);
+    reclaim(empty_after_reclaim);
+    EXPECT_EQ(empty_after_reclaim.capacity(), SooCapacity());
+    EXPECT_EQ(HashtablezInfoHandlePeer::GetInfo(empty_after_reclaim), nullptr);
 
-  SooInt32Table full_after_reclaim;
-  full_after_reclaim.reserve(100);
-  full_after_reclaim.insert(1);
-  GtlReclaimExcessCapacity(full_after_reclaim);
-  EXPECT_EQ(full_after_reclaim.capacity(), SooCapacity());
-  full_after_reclaim.erase(1);
+    SooInt32Table full_after_reclaim;
+    full_after_reclaim.reserve(100);
+    full_after_reclaim.insert(1);
+    reclaim(full_after_reclaim);
+    EXPECT_EQ(full_after_reclaim.capacity(), SooCapacity());
+    full_after_reclaim.erase(1);
 
-  SampleEveryTable sample_all;
-  empty_after_reclaim.insert(1);
-  EXPECT_EQ(empty_after_reclaim.capacity(), SooCapacity());
-  EXPECT_EQ(HashtablezInfoHandlePeer::GetInfo(empty_after_reclaim), nullptr);
+    SampleEveryTable sample_all;
+    empty_after_reclaim.insert(1);
+    EXPECT_EQ(empty_after_reclaim.capacity(), SooCapacity());
+    EXPECT_EQ(HashtablezInfoHandlePeer::GetInfo(empty_after_reclaim), nullptr);
 
-  full_after_reclaim.insert(2);
-  EXPECT_EQ(full_after_reclaim.capacity(), SooCapacity());
-  EXPECT_EQ(HashtablezInfoHandlePeer::GetInfo(full_after_reclaim), nullptr);
+    full_after_reclaim.insert(2);
+    EXPECT_EQ(full_after_reclaim.capacity(), SooCapacity());
+    EXPECT_EQ(HashtablezInfoHandlePeer::GetInfo(full_after_reclaim), nullptr);
+  }
 }
 
 TEST(RawHashSamplerTest, SooTableRepeatedInsertEraseReclaimDoesNotResample) {
