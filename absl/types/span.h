@@ -18,8 +18,8 @@
 // -----------------------------------------------------------------------------
 //
 // This header file defines a `Span<T>` type for holding a reference to existing
-// array data. The `Span` object, much like the `absl::string_view` object,
-// does not own such data itself, and the data being referenced by the span must
+// array data. The `Span` object, much like the `std::string_view` object, does
+// not own such data itself, and the data being referenced by the span must
 // outlive the span itself. Unlike `view` type references, a span can hold a
 // reference to mutable data (and can mutate it for underlying types of
 // non-const T.) A span provides a lightweight way to pass a reference to such
@@ -123,8 +123,8 @@ ABSL_NAMESPACE_BEGIN
 // spans which can mutate their values (of type `T`) must use explicit
 // constructors.
 //
-// A `Span<T>` is somewhat analogous to an `absl::string_view`, but for an array
-// of elements of type `T`, and unlike an `absl::string_view`, a span can hold a
+// A `Span<T>` is somewhat analogous to a `std::string_view`, but for an array
+// of elements of type `T`, and unlike a `std::string_view`, a span can hold a
 // reference to mutable data. A user of `Span` must ensure that the data being
 // pointed to outlives the `Span` itself.
 //
