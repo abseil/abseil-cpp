@@ -291,13 +291,13 @@ class ABSL_MUST_USE_RESULT StatusBuilder {
   // Note that this is equivalent to `Status::SetPayload`, to attach protos to
   // the MessageSet payload, use `util::AttachPayload`. Returns '*this' to allow
   // method chaining.
-  StatusBuilder& SetPayload(absl::string_view type_url, absl::Cord payload) &;
-  ABSL_MUST_USE_RESULT StatusBuilder&& SetPayload(absl::string_view type_url,
+  StatusBuilder& SetPayload(std::string_view type_url, absl::Cord payload) &;
+  ABSL_MUST_USE_RESULT StatusBuilder&& SetPayload(std::string_view type_url,
                                                   absl::Cord payload) && {
     return std::move(SetPayload(type_url, std::move(payload)));
   }
 
-  std::optional<absl::Cord> GetPayload(absl::string_view type_url) const;
+  std::optional<absl::Cord> GetPayload(std::string_view type_url) const;
 
   // INTERNAL API. NOT FOR PUBLIC USE.
   template <typename MessageSetExtension, typename ExtensionIdentifier>
@@ -476,7 +476,7 @@ class ABSL_MUST_USE_RESULT StatusBuilder {
   //     // ...
   //   };
   //
-  //   void Read(absl::string_view name, util::Task* task) {
+  //   void Read(std::string_view name, util::Task* task) {
   //     int64 id;
   //     ABSL_RETURN_IF_ERROR(GetIdForName(name, &id)).With(TaskReturn(task));
   //     ABSL_RETURN_IF_ERROR(ReadForId(id)).With(TaskReturn(task));
@@ -932,7 +932,7 @@ StatusBuilder&& StatusBuilder::operator<<(const T& value) && {
   return std::move(operator<<(value));
 }
 
-inline StatusBuilder& StatusBuilder::SetPayload(absl::string_view type_url,
+inline StatusBuilder& StatusBuilder::SetPayload(std::string_view type_url,
                                                 absl::Cord payload) & {
   if (rep_ != nullptr) {
     rep_->status.SetPayload(type_url, std::move(payload));
@@ -941,7 +941,7 @@ inline StatusBuilder& StatusBuilder::SetPayload(absl::string_view type_url,
 }
 
 inline std::optional<absl::Cord> StatusBuilder::GetPayload(
-    absl::string_view type_url) const {
+    std::string_view type_url) const {
   return rep_ == nullptr ? std::nullopt : rep_->status.GetPayload(type_url);
 }
 
