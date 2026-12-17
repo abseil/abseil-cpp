@@ -556,6 +556,7 @@ cc_library(
     deps = [
         ":string_view",
         ":strings",
+        "//absl/algorithm:container",
         "//absl/base:config",
         "//absl/base:core_headers",
         "//absl/base:endian",
@@ -1464,7 +1465,6 @@ cc_library(
         "//absl/algorithm:container",
         "//absl/base:config",
         "//absl/base:core_headers",
-        "//absl/container:fixed_array",
         "//absl/container:inlined_vector",
         "//absl/functional:function_ref",
         "//absl/meta:type_traits",

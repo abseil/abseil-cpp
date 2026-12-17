@@ -609,7 +609,6 @@ absl_cc_library(
     absl::bits
     absl::config
     absl::core_headers
-    absl::fixed_array
     absl::inlined_vector
     absl::int128
     absl::numeric_representation
@@ -808,6 +807,7 @@ absl_cc_library(
   COPTS
     ${ABSL_DEFAULT_COPTS}
   DEPS
+    absl::algorithm_container
     absl::compare
     absl::compressed_tuple
     absl::config
@@ -1088,6 +1088,7 @@ absl_cc_library(
   COPTS
     ${ABSL_DEFAULT_COPTS}
   DEPS
+    absl::algorithm_container
     absl::base
     absl::config
     absl::cord_internal
