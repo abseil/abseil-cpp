@@ -15,7 +15,9 @@
 #include "absl/strings/internal/charconv_bigint.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <string>
@@ -45,13 +47,18 @@ constexpr int kLargePowerOfFiveStep = 27;
 // In other words, the largest precomputed power of 5 is 5**(27*20).
 constexpr int kLargestPowerOfFiveIndex = 20;
 
+constexpr size_t kLargePowersOfFiveArraySize =
+    static_cast<size_t>(kLargestPowerOfFiveIndex *
+                        (kLargestPowerOfFiveIndex + 1));
+
 // Table of powers of (5**27), up to (5**27)**20 == 5**540.
 //
 // Used to generate large powers of 5 while limiting the number of repeated
 // multiplications required.
 //
 // clang-format off
-const uint32_t kLargePowersOfFive[] = {
+constexpr std::array<uint32_t, kLargePowersOfFiveArraySize>
+    kLargePowersOfFive = {
 // 5**27 (i=1), start=0, end=2
   0xfa10079dU, 0x6765c793U,
 // 5**54 (i=2), start=2, end=6
@@ -151,12 +158,12 @@ const uint32_t kLargePowersOfFive[] = {
   0x573e6fbaU, 0xfb4866b8U, 0x54002148U, 0x00000039U,
 };
 // clang-format on
+static_assert(kLargePowersOfFive.back() != 0,
+              "kLargePowersOfFive has unexpected zero padding");
 
-// Returns a pointer to the big integer data for (5**27)**i.  i must be
+// Returns the starting offset in kLargePowersOfFive for (5**27)**i.  i must be
 // between 1 and 20, inclusive.
-const uint32_t* LargePowerOfFiveData(int i) {
-  return kLargePowersOfFive + i * (i - 1);
-}
+int LargePowerOfFiveStart(int i) { return i * (i - 1); }
 
 // Returns the size of the big integer data for (5**27)**i, in words.  i must be
 // between 1 and 20, inclusive.
@@ -299,43 +306,25 @@ template <int max_words>
   while (n >= kLargePowerOfFiveStep) {
     int big_power =
         std::min(n / kLargePowerOfFiveStep, kLargestPowerOfFiveIndex);
+    const int start = LargePowerOfFiveStart(big_power);
+    const int size = LargePowerOfFiveSize(big_power);
     if (first_pass) {
       // just copy, rather than multiplying by 1
-      std::copy_n(LargePowerOfFiveData(big_power),
-                  LargePowerOfFiveSize(big_power), answer.words_);
-      answer.size_ = LargePowerOfFiveSize(big_power);
+      const int copy_size = std::min(size, max_words);
+      for (int i = 0; i < copy_size; ++i) {
+        answer.words_[i] = kLargePowersOfFive[static_cast<size_t>(start + i)];
+      }
+      answer.size_ = copy_size;
       first_pass = false;
     } else {
-      answer.MultiplyBy(LargePowerOfFiveSize(big_power),
-                        LargePowerOfFiveData(big_power));
+      answer.MultiplyByWords(size, [start](int i) {
+        return kLargePowersOfFive[static_cast<size_t>(start + i)];
+      });
     }
     n -= kLargePowerOfFiveStep * big_power;
   }
   answer.MultiplyByFiveToTheNth(n);
   return answer;
-}
-
-template <int max_words>
-void BigUnsigned<max_words>::MultiplyStep(int original_size,
-                                          const uint32_t* other_words,
-                                          int other_size, int step) {
-  int this_i = std::min(original_size - 1, step);
-  int other_i = step - this_i;
-
-  uint64_t this_word = 0;
-  uint64_t carry = 0;
-  for (; this_i >= 0 && other_i < other_size; --this_i, ++other_i) {
-    uint64_t product = words_[this_i];
-    product *= other_words[other_i];
-    this_word += product;
-    carry += (this_word >> 32);
-    this_word &= 0xffffffff;
-  }
-  AddWithCarry(step + 1, carry);
-  words_[step] = this_word & 0xffffffff;
-  if (this_word > 0 && size_ <= step) {
-    size_ = step + 1;
-  }
 }
 
 template <int max_words>
