@@ -1371,8 +1371,10 @@ cc_library(
     deps = [
         ":common",
         ":flat_hash_set",
+        ":hash_function_defaults",
         "//absl/base:config",
         "//absl/base:core_headers",
+        "//absl/hash",
     ],
 )
 

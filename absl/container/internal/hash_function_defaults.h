@@ -286,6 +286,30 @@ using hash_default_hash = typename container_internal::HashEq<T>::Hash;
 template <class T>
 using hash_default_eq = typename container_internal::HashEq<T>::Eq;
 
+template <typename T, template <typename...> class Template>
+struct is_instance_of : std::false_type {};
+template <template <typename...> class Template, typename... Args>
+struct is_instance_of<Template<Args...>, Template> : std::true_type {};
+
+template <class Hash, class KeyType>
+constexpr bool IsAbslHash() {
+  // Strip `const` so const slot key types match non-const `absl::Hash<K>`.
+  using NonConstKey = std::remove_const_t<KeyType>;
+  return std::is_same_v<Hash, absl::Hash<NonConstKey>> ||
+         (!absl::container_internal::HasAbslContainerHash<NonConstKey>::value &&
+          std::is_same_v<
+              Hash,
+              typename absl::container_internal::HashEq<NonConstKey>::Hash>) ||
+         // Note: this is useful (in addition to the above case) for cases of
+         // `absl_container_hash = DefaultHashContainerHash<std::string_view>`.
+         std::is_same_v<Hash, absl::container_internal::StringHash> ||
+         // TODO(b/384509507): resolve `no header providing
+         // "absl::hash_internal::TransparentHash" is directly included`.
+         // Maybe we should make "internal/hash.h" be a separate library.
+         absl::container_internal::is_instance_of<
+             Hash, absl::hash_internal::TransparentHash>::value;
+}
+
 }  // namespace container_internal
 ABSL_NAMESPACE_END
 }  // namespace absl
