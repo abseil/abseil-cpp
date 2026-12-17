@@ -19,13 +19,14 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <ostream>
 #include <string>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/config.h"
 #include "absl/strings/internal/str_format/output.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 
 namespace absl {
 ABSL_NAMESPACE_BEGIN
@@ -70,15 +71,15 @@ class FormatSinkImpl {
   ~FormatSinkImpl() { Flush(); }
 
   void Flush() {
-    raw_.Write(string_view(buf_, static_cast<size_t>(pos_ - buf_)));
-    pos_ = buf_;
+    raw_.Write(string_view(buf_, sizeof(buf_)).substr(0, pos_));
+    pos_ = 0;
   }
 
   void Append(size_t n, char c) {
     if (n == 0) return;
     size_ += n;
     auto raw_append = [&](size_t count) {
-      memset(pos_, c, count);
+      absl::c_fill(absl::MakeSpan(buf_).subspan(pos_, count), c);
       pos_ += count;
     };
     while (n > Avail()) {
@@ -100,7 +101,7 @@ class FormatSinkImpl {
       raw_.Write(v);
       return;
     }
-    memcpy(pos_, v.data(), n);
+    absl::c_copy(v, absl::MakeSpan(buf_).subspan(pos_, n).begin());
     pos_ += n;
   }
 
@@ -120,13 +121,11 @@ class FormatSinkImpl {
   }
 
  private:
-  size_t Avail() const {
-    return static_cast<size_t>(buf_ + sizeof(buf_) - pos_);
-  }
+  size_t Avail() const { return sizeof(buf_) - pos_; }
 
   FormatRawSinkImpl raw_;
   size_t size_ = 0;
-  char* pos_ = buf_;
+  size_t pos_ = 0;
   char buf_[1024];
 };
 
