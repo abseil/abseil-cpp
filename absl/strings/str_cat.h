@@ -233,7 +233,7 @@ struct Hex {
                                              : spec - absl::kZeroPad2 + 2),
         fill(spec >= absl::kSpacePad2 ? ' ' : '0') {}
 
-  absl::string_view FormatToBuffer(char* absl_nonnull buffer) const {
+  std::string_view FormatToBuffer(char* absl_nonnull buffer) const {
     static_assert(
         numbers_internal::kFastToBufferSize >= 32,
         "This function only works when output buffer >= 32 bytes long");
@@ -241,14 +241,14 @@ struct Hex {
     auto real_width =
         absl::numbers_internal::FastHexToBufferZeroPad16(value, end - 16);
     if (real_width >= width) {
-      return absl::string_view(end - real_width, real_width);
+      return std::string_view(end - real_width, real_width);
     } else {
       // Pad first 16 chars because FastHexToBufferZeroPad16 pads only to 16 and
       // max pad width can be up to 20.
       std::memset(end - 32, fill, 16);
       // Patch up everything else up to the real_width.
       std::memset(end - real_width - 16, fill, 16);
-      return absl::string_view(end - width, width);
+      return std::string_view(end - width, width);
     }
   }
 };
@@ -286,7 +286,7 @@ struct Dec {
  private:
   friend class AlphaNum;
 
-  absl::string_view FormatToBuffer(char* absl_nonnull buffer) const {
+  std::string_view FormatToBuffer(char* absl_nonnull buffer) const {
     assert(width <= numbers_internal::kFastToBufferSize);
     char* const end = &buffer[numbers_internal::kFastToBufferSize];
     char* const minfill = end - width;
@@ -313,7 +313,7 @@ struct Dec {
       if (add_sign_again) *--writer = '-';
     }
 
-    return absl::string_view(writer, static_cast<size_t>(end - writer));
+    return std::string_view(writer, static_cast<size_t>(end - writer));
   }
 };
 
@@ -401,7 +401,7 @@ class AlphaNum {
   AlphaNum(  // NOLINT(google-explicit-constructor)
       const char* absl_nullable c_str ABSL_ATTRIBUTE_LIFETIME_BOUND)
       : piece_(NullSafeStringView(c_str)) {}
-  AlphaNum(absl::string_view pc  // NOLINT(google-explicit-constructor)
+  AlphaNum(std::string_view pc  // NOLINT(google-explicit-constructor)
                ABSL_ATTRIBUTE_LIFETIME_BOUND)
       : piece_(pc) {}
 
@@ -423,9 +423,9 @@ class AlphaNum {
   AlphaNum(const AlphaNum&) = delete;
   AlphaNum& operator=(const AlphaNum&) = delete;
 
-  absl::string_view::size_type size() const { return piece_.size(); }
+  std::string_view::size_type size() const { return piece_.size(); }
   const char* absl_nullable data() const { return piece_.data(); }
-  absl::string_view Piece() const { return piece_; }
+  std::string_view Piece() const { return piece_; }
 
   // Match unscoped enums.  Use integral promotion so that a `char`-backed
   // enum becomes a wider integral type AlphaNum will accept.
@@ -457,7 +457,7 @@ class AlphaNum {
       : AlphaNum(static_cast<bool>(e)) {}
 
  private:
-  absl::string_view piece_;
+  std::string_view piece_;
   char digits_[numbers_internal::kFastToBufferSize];
 };
 
@@ -492,9 +492,9 @@ class AlphaNum {
 namespace strings_internal {
 
 // Do not call directly - this is not part of the public API.
-std::string CatPieces(std::initializer_list<absl::string_view> pieces);
+std::string CatPieces(std::initializer_list<std::string_view> pieces);
 void AppendPieces(std::string* absl_nonnull dest,
-                  std::initializer_list<absl::string_view> pieces);
+                  std::initializer_list<std::string_view> pieces);
 
 // `SingleArgStrCat` overloads take built-in `int`, `long` and `long long` types
 // (signed / unsigned) to avoid ambiguity on the call side. If we used int32_t
@@ -584,11 +584,11 @@ template <typename... AV>
 //   std::string s = "foo";
 //   StrAppend(&s, s);
 //
-// This output is undefined as well, since `absl::string_view` does not own its
+// This output is undefined as well, since `std::string_view` does not own its
 // data:
 //
 //   std::string s = "foobar";
-//   absl::string_view p = s;
+//   std::string_view p = s;
 //   StrAppend(&s, p);
 
 inline void StrAppend(std::string* absl_nonnull) {}
