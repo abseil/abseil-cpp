@@ -22,7 +22,9 @@
 #include <string>
 #include <type_traits>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/config.h"
+#include "absl/base/internal/hardening.h"
 #include "absl/base/internal/raw_logging.h"
 #include "absl/base/nullability.h"
 #include "absl/strings/ascii.h"
@@ -104,22 +106,29 @@ void SubstituteAndAppendArray(std::string* absl_nonnull output,
   strings_internal::StringAppendAndOverwrite(
       *output, size, [format, args_array](char* const buf, size_t buf_size) {
         char* target = buf;
+        size_t remaining = buf_size;
         for (size_t i = 0; i < format.size(); i++) {
           if (format[i] == '$') {
             if (absl::ascii_isdigit(
                     static_cast<unsigned char>(format[i + 1]))) {
               const absl::string_view src = args_array[format[i + 1] - '0'];
-              target = std::copy(src.begin(), src.end(), target);
+              absl::base_internal::HardeningAssertLE(src.size(), remaining);
+              target = absl::c_copy(src, target);
+              remaining -= src.size();
               ++i;  // Skip next char.
             } else if (format[i + 1] == '$') {
-              *target++ = '$';
+              absl::base_internal::HardeningAssertGE(remaining, size_t{1});
+              target = std::fill_n(target, 1, '$');
+              --remaining;
               ++i;  // Skip next char.
             }
           } else {
-            *target++ = format[i];
+            absl::base_internal::HardeningAssertGE(remaining, size_t{1});
+            target = std::fill_n(target, 1, format[i]);
+            --remaining;
           }
         }
-        assert(target == buf + buf_size);
+        assert(remaining == 0);
         return buf_size;
       });
 }
@@ -130,57 +139,57 @@ Arg::Arg(const void* absl_nullable value) {
   if (value == nullptr) {
     piece_ = "NULL";
   } else {
-    char* ptr = scratch_ + sizeof(scratch_);
+    size_t pos = sizeof(scratch_);
     uintptr_t num = reinterpret_cast<uintptr_t>(value);
     do {
-      *--ptr = absl::numbers_internal::kHexChar[num & 0xf];
+      scratch_[--pos] = absl::numbers_internal::kHexChar[num & 0xf];
       num >>= 4;
     } while (num != 0);
-    *--ptr = 'x';
-    *--ptr = '0';
-    piece_ = absl::string_view(
-        ptr, static_cast<size_t>(scratch_ + sizeof(scratch_) - ptr));
+    scratch_[--pos] = 'x';
+    scratch_[--pos] = '0';
+    piece_ = absl::string_view(scratch_, sizeof(scratch_)).substr(pos);
   }
 }
 
 // TODO(jorg): Don't duplicate so much code between here and str_cat.cc
 Arg::Arg(Hex hex) {
-  char* const end = &scratch_[numbers_internal::kFastToBufferSize];
-  char* writer = end;
+  size_t writer = sizeof(scratch_);
   uint64_t value = hex.value;
   do {
-    *--writer = absl::numbers_internal::kHexChar[value & 0xF];
+    scratch_[--writer] = absl::numbers_internal::kHexChar[value & 0xF];
     value >>= 4;
   } while (value != 0);
 
-  char* beg;
-  if (end - writer < hex.width) {
-    beg = end - hex.width;
-    std::fill_n(beg, writer - beg, hex.fill);
+  size_t beg;
+  if (sizeof(scratch_) - writer < hex.width) {
+    assert(hex.width <= sizeof(scratch_));
+    beg = sizeof(scratch_) - hex.width;
+    for (size_t i = beg; i < writer; ++i) {
+      scratch_[i] = hex.fill;
+    }
   } else {
     beg = writer;
   }
 
-  piece_ = absl::string_view(beg, static_cast<size_t>(end - beg));
+  piece_ = absl::string_view(scratch_, sizeof(scratch_)).substr(beg);
 }
 
 // TODO(jorg): Don't duplicate so much code between here and str_cat.cc
 Arg::Arg(Dec dec) {
   assert(dec.width <= numbers_internal::kFastToBufferSize);
-  char* const end = &scratch_[numbers_internal::kFastToBufferSize];
-  char* const minfill = end - dec.width;
-  char* writer = end;
+  const size_t minfill = sizeof(scratch_) - dec.width;
+  size_t writer = sizeof(scratch_);
   uint64_t value = dec.value;
   bool neg = dec.neg;
   while (value > 9) {
-    *--writer = '0' + (value % 10);
+    scratch_[--writer] = '0' + (value % 10);
     value /= 10;
   }
-  *--writer = '0' + static_cast<char>(value);
-  if (neg) *--writer = '-';
+  scratch_[--writer] = '0' + static_cast<char>(value);
+  if (neg) scratch_[--writer] = '-';
 
-  ptrdiff_t fillers = writer - minfill;
-  if (fillers > 0) {
+  if (writer > minfill) {
+    const size_t fillers = writer - minfill;
     // Tricky: if the fill character is ' ', then it's <fill><+/-><digits>
     // But...: if the fill character is '0', then it's <+/-><fill><digits>
     bool add_sign_again = false;
@@ -189,11 +198,13 @@ Arg::Arg(Dec dec) {
       add_sign_again = true;       // and re-add the sign later.
     }
     writer -= fillers;
-    std::fill_n(writer, fillers, dec.fill);
-    if (add_sign_again) *--writer = '-';
+    for (size_t i = 0; i < fillers; ++i) {
+      scratch_[writer + i] = dec.fill;
+    }
+    if (add_sign_again) scratch_[--writer] = '-';
   }
 
-  piece_ = absl::string_view(writer, static_cast<size_t>(end - writer));
+  piece_ = absl::string_view(scratch_, sizeof(scratch_)).substr(writer);
 }
 
 }  // namespace substitute_internal

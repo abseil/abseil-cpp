@@ -19,11 +19,11 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <iostream>
 #include <ostream>
 #include <string>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
 #include "absl/base/config.h"
 #include "absl/base/internal/raw_logging.h"
@@ -173,13 +173,14 @@ inline absl::string_view Consume(absl::string_view s, size_t n) {
 }
 
 template <EdgeType edge_type>
-inline absl::string_view Consume(char* dst, absl::string_view s, size_t n) {
+inline absl::string_view Consume(absl::Span<char> dst, absl::string_view s,
+                                 size_t n) {
   if (edge_type == kBack) {
-    memcpy(dst, s.data(), n);
+    absl::c_copy(s.substr(0, n), dst);
     return s.substr(n);
   } else {
     const size_t offset = s.size() - n;
-    memcpy(dst, s.data() + offset, n);
+    absl::c_copy(s.substr(offset, n), dst);
     return s.substr(0, offset);
   }
 }
@@ -546,7 +547,8 @@ CordRepBtree* CordRepBtree::NewLeaf<kBack>(absl::string_view data,
     flat->length = (std::min)(data.length(), flat->Capacity());
     length += flat->length;
     leaf->edges_[end++] = flat;
-    data = Consume<kBack>(flat->Data(), data, flat->length);
+    data = Consume<kBack>(absl::Span<char>(flat->Data(), flat->Capacity()),
+                          data, flat->length);
   }
   leaf->length = length;
   leaf->set_end(end);
@@ -565,7 +567,8 @@ CordRepBtree* CordRepBtree::NewLeaf<kFront>(absl::string_view data,
     flat->length = (std::min)(data.length(), flat->Capacity());
     length += flat->length;
     leaf->edges_[--begin] = flat;
-    data = Consume<kFront>(flat->Data(), data, flat->length);
+    data = Consume<kFront>(absl::Span<char>(flat->Data(), flat->Capacity()),
+                           data, flat->length);
   }
   leaf->length = length;
   leaf->set_begin(begin);
@@ -584,7 +587,8 @@ absl::string_view CordRepBtree::AddData<kBack>(absl::string_view data,
     const size_t n = (std::min)(data.length(), flat->Capacity());
     flat->length = n;
     edges_[fetch_add_end(1)] = flat;
-    data = Consume<kBack>(flat->Data(), data, n);
+    data = Consume<kBack>(absl::Span<char>(flat->Data(), flat->Capacity()),
+                          data, n);
   } while (!data.empty() && end() != cap);
   return data;
 }
@@ -600,7 +604,8 @@ absl::string_view CordRepBtree::AddData<kFront>(absl::string_view data,
     const size_t n = (std::min)(data.length(), flat->Capacity());
     flat->length = n;
     edges_[sub_fetch_begin(1)] = flat;
-    data = Consume<kFront>(flat->Data(), data, n);
+    data = Consume<kFront>(absl::Span<char>(flat->Data(), flat->Capacity()),
+                           data, n);
   } while (!data.empty() && begin() != 0);
   return data;
 }
@@ -1036,7 +1041,8 @@ Span<char> CordRepBtree::GetAppendBufferSlow(size_t size) {
 
   // Build span on remaining capacity.
   size_t delta = (std::min)(size, avail);
-  Span<char> span = {edge->flat()->Data() + edge->length, delta};
+  Span<char> span = Span<char>(edge->flat()->Data(), edge->flat()->Capacity())
+                        .subspan(edge->length, delta);
   edge->length += delta;
   this->length += delta;
   for (int i = 0; i < depth; ++i) {
@@ -1106,7 +1112,7 @@ template CordRepBtree* CordRepBtree::AddData<kBack>(CordRepBtree* tree,
                                                     absl::string_view data,
                                                     size_t extra);
 
-void CordRepBtree::Rebuild(CordRepBtree** stack, CordRepBtree* tree,
+void CordRepBtree::Rebuild(absl::Span<CordRepBtree*> stack, CordRepBtree* tree,
                            bool consume) {
   bool owned = consume && tree->refcount.IsOne();
   if (tree->height() == 0) {
@@ -1153,7 +1159,7 @@ CordRepBtree* CordRepBtree::Rebuild(CordRepBtree* tree) {
   CordRepBtree* stack[CordRepBtree::kMaxDepth + 1] = {node};
 
   // Recursively build the tree, consuming the input tree.
-  Rebuild(stack, tree, /* consume reference */ true);
+  Rebuild(absl::MakeSpan(stack), tree, /* consume reference */ true);
 
   // Return top most node
   for (CordRepBtree* parent : stack) {

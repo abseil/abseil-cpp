@@ -131,51 +131,63 @@ class Arg {
     piece_ = absl::string_view(scratch_, 1);
   }
   Arg(short value)  // NOLINT(*)
-      : piece_(scratch_,
-               static_cast<size_t>(
-                   numbers_internal::FastIntToBuffer(value, scratch_) -
-                   scratch_)) {}
+      : piece_(absl::string_view(scratch_, sizeof(scratch_))
+                   .substr(0, static_cast<size_t>(
+                                  numbers_internal::FastIntToBuffer(value,
+                                                                    scratch_) -
+                                  scratch_))) {}
   Arg(unsigned short value)  // NOLINT(*)
-      : piece_(scratch_,
-               static_cast<size_t>(
-                   numbers_internal::FastIntToBuffer(value, scratch_) -
-                   scratch_)) {}
+      : piece_(absl::string_view(scratch_, sizeof(scratch_))
+                   .substr(0, static_cast<size_t>(
+                                  numbers_internal::FastIntToBuffer(value,
+                                                                    scratch_) -
+                                  scratch_))) {}
   Arg(int value)  // NOLINT(google-explicit-constructor)
-      : piece_(scratch_,
-               static_cast<size_t>(
-                   numbers_internal::FastIntToBuffer(value, scratch_) -
-                   scratch_)) {}
+      : piece_(absl::string_view(scratch_, sizeof(scratch_))
+                   .substr(0, static_cast<size_t>(
+                                  numbers_internal::FastIntToBuffer(value,
+                                                                    scratch_) -
+                                  scratch_))) {}
   Arg(unsigned int value)  // NOLINT(google-explicit-constructor)
-      : piece_(scratch_,
-               static_cast<size_t>(
-                   numbers_internal::FastIntToBuffer(value, scratch_) -
-                   scratch_)) {}
+      : piece_(absl::string_view(scratch_, sizeof(scratch_))
+                   .substr(0, static_cast<size_t>(
+                                  numbers_internal::FastIntToBuffer(value,
+                                                                    scratch_) -
+                                  scratch_))) {}
   Arg(long value)  // NOLINT(*)
-      : piece_(scratch_,
-               static_cast<size_t>(
-                   numbers_internal::FastIntToBuffer(value, scratch_) -
-                   scratch_)) {}
+      : piece_(absl::string_view(scratch_, sizeof(scratch_))
+                   .substr(0, static_cast<size_t>(
+                                  numbers_internal::FastIntToBuffer(value,
+                                                                    scratch_) -
+                                  scratch_))) {}
   Arg(unsigned long value)  // NOLINT(*)
-      : piece_(scratch_,
-               static_cast<size_t>(
-                   numbers_internal::FastIntToBuffer(value, scratch_) -
-                   scratch_)) {}
+      : piece_(absl::string_view(scratch_, sizeof(scratch_))
+                   .substr(0, static_cast<size_t>(
+                                  numbers_internal::FastIntToBuffer(value,
+                                                                    scratch_) -
+                                  scratch_))) {}
   Arg(long long value)  // NOLINT(*)
-      : piece_(scratch_,
-               static_cast<size_t>(
-                   numbers_internal::FastIntToBuffer(value, scratch_) -
-                   scratch_)) {}
+      : piece_(absl::string_view(scratch_, sizeof(scratch_))
+                   .substr(0, static_cast<size_t>(
+                                  numbers_internal::FastIntToBuffer(value,
+                                                                    scratch_) -
+                                  scratch_))) {}
   Arg(unsigned long long value)  // NOLINT(*)
-      : piece_(scratch_,
-               static_cast<size_t>(
-                   numbers_internal::FastIntToBuffer(value, scratch_) -
-                   scratch_)) {}
+      : piece_(absl::string_view(scratch_, sizeof(scratch_))
+                   .substr(0, static_cast<size_t>(
+                                  numbers_internal::FastIntToBuffer(value,
+                                                                    scratch_) -
+                                  scratch_))) {}
   Arg(float value)  // NOLINT(google-explicit-constructor)
-      : piece_(scratch_, numbers_internal::SixDigitsToBuffer(value, scratch_)) {
-  }
+      : piece_(absl::string_view(scratch_, sizeof(scratch_))
+                   .substr(
+                       0, numbers_internal::SixDigitsToBuffer(value,
+                                                              scratch_))) {}
   Arg(double value)  // NOLINT(google-explicit-constructor)
-      : piece_(scratch_, numbers_internal::SixDigitsToBuffer(value, scratch_)) {
-  }
+      : piece_(absl::string_view(scratch_, sizeof(scratch_))
+                   .substr(
+                       0, numbers_internal::SixDigitsToBuffer(value,
+                                                              scratch_))) {}
   Arg(bool value)  // NOLINT(google-explicit-constructor)
       : piece_(value ? "true" : "false") {}
 

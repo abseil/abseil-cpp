@@ -34,6 +34,7 @@
 #include "absl/strings/internal/str_format/constexpr_parser.h"
 #include "absl/strings/internal/str_format/extension.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 
 namespace absl {
 ABSL_NAMESPACE_BEGIN
@@ -42,9 +43,9 @@ namespace str_format_internal {
 // Define the array for non-constexpr uses.
 constexpr ConvTag ConvTagHolder::value[256];
 
-ABSL_ATTRIBUTE_NOINLINE const char* ConsumeUnboundConversionNoInline(
-    const char* p, const char* end, UnboundConversion* conv, int* next_arg) {
-  return ConsumeUnboundConversion(p, end, conv, next_arg);
+ABSL_ATTRIBUTE_NOINLINE bool ConsumeUnboundConversionNoInline(
+    string_view& src, UnboundConversion* conv, int* next_arg) {
+  return ConsumeUnboundConversion(src, conv, next_arg);
 }
 
 std::string LengthModToString(LengthMod v) {
@@ -75,7 +76,7 @@ std::string LengthModToString(LengthMod v) {
 
 struct ParsedFormatBase::ParsedFormatConsumer {
   explicit ParsedFormatConsumer(ParsedFormatBase *parsedformat)
-      : parsed(parsedformat), data_pos(parsedformat->data_.get()) {}
+      : parsed(parsedformat) {}
 
   bool Append(string_view s) {
     if (s.empty()) return true;
@@ -99,13 +100,11 @@ struct ParsedFormatBase::ParsedFormatConsumer {
   }
 
   size_t AppendText(string_view s) {
-    memcpy(data_pos, s.data(), s.size());
-    data_pos += s.size();
-    return static_cast<size_t>(data_pos - parsed->data_.get());
+    parsed->data_.append(s.begin(), s.end());
+    return parsed->data_.size();
   }
 
   ParsedFormatBase *parsed;
-  char* data_pos;
 };
 
 ParsedFormatBase::ParsedFormatBase(const ParsedFormatBase& other) {
@@ -120,11 +119,7 @@ ParsedFormatBase& ParsedFormatBase::operator=(const ParsedFormatBase& other) {
   if (this == &other) return *this;
   has_error_ = other.has_error_;
   items_ = other.items_;
-  size_t text_size = items_.empty() ? 0 : items_.back().text_end;
-  data_ = std::make_unique<char[]>(text_size);
-  if (text_size > 0) {
-    memcpy(data_.get(), other.data_.get(), text_size);
-  }
+  data_ = other.data_;
   return *this;
 }
 
@@ -140,8 +135,8 @@ ParsedFormatBase& ParsedFormatBase::operator=(ParsedFormatBase&& other) {
 
 ParsedFormatBase::ParsedFormatBase(
     string_view format, bool allow_ignored,
-    std::initializer_list<FormatConversionCharSet> convs)
-    : data_(format.empty() ? nullptr : new char[format.size()]) {
+    std::initializer_list<FormatConversionCharSet> convs) {
+  data_.reserve(format.size());
   has_error_ = !ParseFormatString(format, ParsedFormatConsumer(this)) ||
                !MatchesConversions(allow_ignored, convs);
 }
@@ -150,9 +145,10 @@ bool ParsedFormatBase::MatchesConversions(
     bool allow_ignored,
     std::initializer_list<FormatConversionCharSet> convs) const {
   std::unordered_set<int> used;
+  const absl::Span<const FormatConversionCharSet> convs_span(convs);
   auto add_if_valid_conv = [&](int pos, char c) {
-    if (static_cast<size_t>(pos) > convs.size() ||
-        !Contains(convs.begin()[pos - 1], c))
+    if (pos <= 0 || static_cast<size_t>(pos) > convs_span.size() ||
+        !Contains(convs_span[static_cast<size_t>(pos - 1)], c))
       return false;
     used.insert(pos);
     return true;

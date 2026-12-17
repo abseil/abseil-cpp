@@ -18,12 +18,14 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <string>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/config.h"
+#include "absl/base/internal/hardening.h"
 #include "absl/base/internal/raw_logging.h"
 #include "absl/base/macros.h"
 #include "absl/base/nullability.h"
@@ -45,16 +47,22 @@ ABSL_NAMESPACE_BEGIN
 // ----------------------------------------------------------------------
 
 namespace {
-// Append is merely a version of memcpy that returns the address of the byte
-// after the area just overwritten.
-inline char* absl_nonnull Append(char* absl_nonnull out, const AlphaNum& x) {
-  // memcpy is allowed to overwrite arbitrary memory, so doing this after the
-  // call would force an extra fetch of x.size().
-  char* after = out + x.size();
-  if (x.size() != 0) {
-    memcpy(out, x.data(), x.size());
+// Append copies `piece` to `out`, decrements `remaining`, and returns the
+// address of the byte after the area just overwritten.
+inline char* absl_nonnull Append(char* absl_nonnull out, size_t& remaining,
+                                 absl::string_view piece) {
+  const size_t size = piece.size();
+  absl::base_internal::HardeningAssertLE(size, remaining);
+  remaining -= size;
+  if (size != 0) {
+    return absl::c_copy(piece, out);
   }
-  return after;
+  return out;
+}
+
+inline char* absl_nonnull Append(char* absl_nonnull out, size_t& remaining,
+                                 const AlphaNum& x) {
+  return Append(out, remaining, x.Piece());
 }
 
 // Safely adds size_t values, throwing std::length_error if overflow occurs.
@@ -112,16 +120,18 @@ std::string FloatToString(Float f) {
 strings_internal::AlphaNumBuffer<numbers_internal::kFastToBufferSize>
 HighPrecision(float f) {
   strings_internal::AlphaNumBuffer<numbers_internal::kFastToBufferSize> result;
-  result.size =
-      strlen(numbers_internal::RoundTripFloatToBuffer(f, &result.data[0]));
+  numbers_internal::RoundTripFloatToBuffer(f, result.data.data());
+  result.size = static_cast<size_t>(
+      std::distance(result.data.begin(), absl::c_find(result.data, '\0')));
   return result;
 }
 
 strings_internal::AlphaNumBuffer<numbers_internal::kFastToBufferSize>
 HighPrecision(double d) {
   strings_internal::AlphaNumBuffer<numbers_internal::kFastToBufferSize> result;
-  result.size =
-      strlen(numbers_internal::RoundTripDoubleToBuffer(d, &result.data[0]));
+  numbers_internal::RoundTripDoubleToBuffer(d, result.data.data());
+  result.size = static_cast<size_t>(
+      std::distance(result.data.begin(), absl::c_find(result.data, '\0')));
   return result;
 }
 
@@ -135,10 +145,10 @@ std::string StrCat(const AlphaNum& a, const AlphaNum& b) {
   ABSL_INTERNAL_CHECK(result_size <= kMaxSize, "size_t overflow");
   absl::StringResizeAndOverwrite(result, static_cast<size_t>(result_size),
                                  [&a, &b](char* const begin, size_t buf_size) {
-                                   char* out = begin;
-                                   out = Append(out, a);
-                                   out = Append(out, b);
-                                   assert(out == begin + buf_size);
+                                   size_t remaining = buf_size;
+                                   char* out = Append(begin, remaining, a);
+                                   Append(out, remaining, b);
+                                   assert(remaining == 0);
                                    return buf_size;
                                  });
   return result;
@@ -156,11 +166,11 @@ std::string StrCat(const AlphaNum& a, const AlphaNum& b, const AlphaNum& c) {
   absl::StringResizeAndOverwrite(
       result, static_cast<size_t>(result_size),
       [&a, &b, &c](char* const begin, size_t buf_size) {
-        char* out = begin;
-        out = Append(out, a);
-        out = Append(out, b);
-        out = Append(out, c);
-        assert(out == begin + buf_size);
+        size_t remaining = buf_size;
+        char* out = Append(begin, remaining, a);
+        out = Append(out, remaining, b);
+        Append(out, remaining, c);
+        assert(remaining == 0);
         return buf_size;
       });
   return result;
@@ -179,12 +189,12 @@ std::string StrCat(const AlphaNum& a, const AlphaNum& b, const AlphaNum& c,
   absl::StringResizeAndOverwrite(
       result, static_cast<size_t>(result_size),
       [&a, &b, &c, &d](char* const begin, size_t buf_size) {
-        char* out = begin;
-        out = Append(out, a);
-        out = Append(out, b);
-        out = Append(out, c);
-        out = Append(out, d);
-        assert(out == begin + buf_size);
+        size_t remaining = buf_size;
+        char* out = Append(begin, remaining, a);
+        out = Append(out, remaining, b);
+        out = Append(out, remaining, c);
+        Append(out, remaining, d);
+        assert(remaining == 0);
         return buf_size;
       });
   return result;
@@ -204,16 +214,12 @@ std::string CatPieces(std::initializer_list<absl::string_view> pieces) {
   }
   ABSL_INTERNAL_CHECK(total_size <= kMaxSize, "size_t overflow");
   absl::StringResizeAndOverwrite(result, static_cast<size_t>(total_size),
-                                 [&pieces](char* const begin, size_t buf_size) {
-                                   char* out = begin;
+                                 [&pieces](char* out, size_t buf_size) {
+                                   size_t remaining = buf_size;
                                    for (absl::string_view piece : pieces) {
-                                     const size_t this_size = piece.size();
-                                     if (this_size != 0) {
-                                       memcpy(out, piece.data(), this_size);
-                                       out += this_size;
-                                     }
+                                     out = Append(out, remaining, piece);
                                    }
-                                   assert(out == begin + buf_size);
+                                   assert(remaining == 0);
                                    return buf_size;
                                  });
   return result;
@@ -236,16 +242,12 @@ void AppendPieces(std::string* absl_nonnull dest,
     to_append = SafeAdd(to_append, piece.size());
   }
   StringAppendAndOverwrite(*dest, to_append,
-                           [&pieces](char* const buf, size_t buf_size) {
-                             char* out = buf;
+                           [&pieces](char* out, size_t buf_size) {
+                             size_t remaining = buf_size;
                              for (absl::string_view piece : pieces) {
-                               const size_t this_size = piece.size();
-                               if (this_size != 0) {
-                                 memcpy(out, piece.data(), this_size);
-                                 out += this_size;
-                               }
+                               out = Append(out, remaining, piece);
                              }
-                             assert(out == buf + buf_size);
+                             assert(remaining == 0);
                              return buf_size;
                            });
 }
@@ -269,9 +271,9 @@ void StrAppend(std::string* absl_nonnull dest, const AlphaNum& a) {
   ASSERT_NO_OVERLAP(*dest, a);
   strings_internal::StringAppendAndOverwrite(
       *dest, a.size(), [&a](char* const buf, size_t buf_size) {
-        char* out = buf;
-        out = Append(out, a);
-        assert(out == buf + buf_size);
+        size_t remaining = buf_size;
+        Append(buf, remaining, a);
+        assert(remaining == 0);
         return buf_size;
       });
 }
@@ -283,10 +285,10 @@ void StrAppend(std::string* absl_nonnull dest, const AlphaNum& a,
   strings_internal::StringAppendAndOverwrite(
       *dest, SafeAdd(a.size(), b.size()),
       [&a, &b](char* const buf, size_t buf_size) {
-        char* out = buf;
-        out = Append(out, a);
-        out = Append(out, b);
-        assert(out == buf + buf_size);
+        size_t remaining = buf_size;
+        char* out = Append(buf, remaining, a);
+        Append(out, remaining, b);
+        assert(remaining == 0);
         return buf_size;
       });
 }
@@ -299,11 +301,11 @@ void StrAppend(std::string* absl_nonnull dest, const AlphaNum& a,
   strings_internal::StringAppendAndOverwrite(
       *dest, SafeAdd({a.size(), b.size(), c.size()}),
       [&a, &b, &c](char* const buf, size_t buf_size) {
-        char* out = buf;
-        out = Append(out, a);
-        out = Append(out, b);
-        out = Append(out, c);
-        assert(out == buf + buf_size);
+        size_t remaining = buf_size;
+        char* out = Append(buf, remaining, a);
+        out = Append(out, remaining, b);
+        Append(out, remaining, c);
+        assert(remaining == 0);
         return buf_size;
       });
 }
@@ -317,12 +319,12 @@ void StrAppend(std::string* absl_nonnull dest, const AlphaNum& a,
   strings_internal::StringAppendAndOverwrite(
       *dest, SafeAdd({a.size(), b.size(), c.size(), d.size()}),
       [&a, &b, &c, &d](char* const buf, size_t buf_size) {
-        char* out = buf;
-        out = Append(out, a);
-        out = Append(out, b);
-        out = Append(out, c);
-        out = Append(out, d);
-        assert(out == buf + buf_size);
+        size_t remaining = buf_size;
+        char* out = Append(buf, remaining, a);
+        out = Append(out, remaining, b);
+        out = Append(out, remaining, c);
+        Append(out, remaining, d);
+        assert(remaining == 0);
         return buf_size;
       });
 }

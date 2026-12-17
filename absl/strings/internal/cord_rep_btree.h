@@ -504,7 +504,8 @@ class CordRepBtree : public CordRep {
   // function will consume a reference on `tree`. `stack` is a null terminated
   // array containing the new tree's state, with the current leaf node at
   // stack[0], and parent nodes above that, or null for 'top of tree'.
-  static void Rebuild(CordRepBtree** stack, CordRepBtree* tree, bool consume);
+  static void Rebuild(absl::Span<CordRepBtree*> stack, CordRepBtree* tree,
+                      bool consume);
 
   // Aligns existing edges to start at index 0, to allow for a new edge to be
   // added to the back of the current edges.
@@ -626,7 +627,7 @@ inline CordRep* CordRepBtree::Edge(EdgeType edge_type) const {
 }
 
 inline absl::Span<CordRep* const> CordRepBtree::Edges() const {
-  return {edges_ + begin(), size()};
+  return absl::MakeConstSpan(edges_).subspan(begin(), size());
 }
 
 inline absl::Span<CordRep* const> CordRepBtree::Edges(size_t begin,
@@ -634,7 +635,7 @@ inline absl::Span<CordRep* const> CordRepBtree::Edges(size_t begin,
   assert(begin <= end);
   assert(begin >= this->begin());
   assert(end <= this->end());
-  return {edges_ + begin, static_cast<size_t>(end - begin)};
+  return absl::MakeConstSpan(edges_).subspan(begin, end - begin);
 }
 
 inline absl::string_view CordRepBtree::Data(size_t index) const {
@@ -885,7 +886,9 @@ inline Span<char> CordRepBtree::GetAppendBuffer(size_t size) {
       size_t avail = edge->flat()->Capacity() - edge->length;
       if (avail == 0) return {};
       size_t delta = (std::min)(size, avail);
-      Span<char> span = {edge->flat()->Data() + edge->length, delta};
+      Span<char> span =
+          Span<char>(edge->flat()->Data(), edge->flat()->Capacity())
+              .subspan(edge->length, delta);
       edge->length += delta;
       switch (height) {
         case 3:
