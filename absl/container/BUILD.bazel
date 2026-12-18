@@ -43,6 +43,7 @@ cc_library(
     visibility = ["//visibility:public"],  # Should be private, but cleanup is required.
     deps = [
         "//absl/base:config",
+        "//absl/base:core_headers",
         "//absl/utility",
     ],
 )

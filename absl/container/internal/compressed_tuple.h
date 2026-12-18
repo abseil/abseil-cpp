@@ -37,16 +37,9 @@
 #include <type_traits>
 #include <utility>
 
+#include "absl/base/attributes.h"
 #include "absl/base/config.h"
 #include "absl/utility/utility.h"
-
-#if defined(_MSC_VER) && !defined(__NVCC__)
-// We need to mark these classes with this declspec to ensure that
-// CompressedTuple happens.
-#define ABSL_INTERNAL_COMPRESSED_TUPLE_DECLSPEC __declspec(empty_bases)
-#else
-#define ABSL_INTERNAL_COMPRESSED_TUPLE_DECLSPEC
-#endif
 
 namespace absl {
 ABSL_NAMESPACE_BEGIN
@@ -86,7 +79,7 @@ struct Storage {
 };
 
 template <typename T, size_t I, typename Tag>
-struct ABSL_INTERNAL_COMPRESSED_TUPLE_DECLSPEC Storage<T, I, Tag, true> : T {
+struct ABSL_ATTRIBUTE_EMPTY_BASES Storage<T, I, Tag, true> : T {
   constexpr Storage() = default;
 
   template <typename V>
@@ -99,10 +92,10 @@ struct ABSL_INTERNAL_COMPRESSED_TUPLE_DECLSPEC Storage<T, I, Tag, true> : T {
 };
 
 template <typename D, typename I>
-struct ABSL_INTERNAL_COMPRESSED_TUPLE_DECLSPEC CompressedTupleImpl;
+struct ABSL_ATTRIBUTE_EMPTY_BASES CompressedTupleImpl;
 
 template <typename... Ts, size_t... I>
-struct ABSL_INTERNAL_COMPRESSED_TUPLE_DECLSPEC
+struct ABSL_ATTRIBUTE_EMPTY_BASES
     CompressedTupleImpl<CompressedTuple<Ts...>, std::index_sequence<I...>>
     // We use the dummy identity function through std::integral_constant to
     // convince MSVC of accepting and expanding I in that context. Without it
@@ -151,7 +144,7 @@ struct TupleMoveConstructible<
 //
 // https://en.cppreference.com/w/cpp/language/ebo
 template <typename... Ts>
-class ABSL_INTERNAL_COMPRESSED_TUPLE_DECLSPEC CompressedTuple
+class ABSL_ATTRIBUTE_EMPTY_BASES CompressedTuple
     : private internal_compressed_tuple::CompressedTupleImpl<
           CompressedTuple<Ts...>, std::index_sequence_for<Ts...>> {
  private:
@@ -212,12 +205,10 @@ class ABSL_INTERNAL_COMPRESSED_TUPLE_DECLSPEC CompressedTuple
 // Explicit specialization for a zero-element tuple
 // (needed to avoid ambiguous overloads for the default constructor).
 template <>
-class ABSL_INTERNAL_COMPRESSED_TUPLE_DECLSPEC CompressedTuple<> {};
+class ABSL_ATTRIBUTE_EMPTY_BASES CompressedTuple<> {};
 
 }  // namespace container_internal
 ABSL_NAMESPACE_END
 }  // namespace absl
-
-#undef ABSL_INTERNAL_COMPRESSED_TUPLE_DECLSPEC
 
 #endif  // ABSL_CONTAINER_INTERNAL_COMPRESSED_TUPLE_H_
