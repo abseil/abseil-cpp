@@ -153,7 +153,8 @@ function(absl_cc_library)
     set(_build_type "static")
   endif()
 
-  # Generate a pkg-config file for every library:
+  # Record pkg-config metadata for every library; .pc files are emitted after all
+  # targets are declared so Requires: can be transitively reduced.
   if(ABSL_ENABLE_INSTALL)
     if(absl_VERSION)
       set(PC_VERSION "${absl_VERSION}")
@@ -163,6 +164,7 @@ function(absl_cc_library)
     if(NOT _build_type STREQUAL "dll")
       set(LNK_LIB "${LNK_LIB} -labsl_${_NAME}")
     endif()
+    set(_pc_dep_names "")
     foreach(dep ${ABSL_CC_LIB_DEPS})
       if(${dep} MATCHES "^absl::(.*)")
         # for DLL builds many libs are not created, but add
@@ -170,24 +172,19 @@ function(absl_cc_library)
         if(_build_type STREQUAL "dll")
           # hide this MATCHES in an if-clause so it doesn't overwrite
           # the CMAKE_MATCH_1 from (${dep} MATCHES "^absl::(.*)")
-          if(NOT PC_DEPS MATCHES "abseil_dll")
-            # Join deps with commas.
-            if(PC_DEPS)
-              set(PC_DEPS "${PC_DEPS},")
-            endif()
+          if(NOT "abseil_dll" IN_LIST _pc_dep_names)
             # don't duplicate dll-dep if it exists already
-            set(PC_DEPS "${PC_DEPS} abseil_dll = ${PC_VERSION}")
+            list(APPEND _pc_dep_names "abseil_dll")
             set(LNK_LIB "${LNK_LIB} -labseil_dll")
           endif()
         else()
-          # Join deps with commas.
-          if(PC_DEPS)
-            set(PC_DEPS "${PC_DEPS},")
-          endif()
-          set(PC_DEPS "${PC_DEPS} absl_${CMAKE_MATCH_1} = ${PC_VERSION}")
+          list(APPEND _pc_dep_names "absl_${CMAKE_MATCH_1}")
         endif()
       endif()
     endforeach()
+    if(_pc_dep_names)
+      list(REMOVE_DUPLICATES _pc_dep_names)
+    endif()
     foreach(cflag ${ABSL_CC_LIB_COPTS})
       # Strip out the CMake-specific `SHELL:` prefix, which is used to construct
       # a group of space-separated options.
@@ -210,21 +207,16 @@ function(absl_cc_library)
       endif()
     endforeach()
     string(REPLACE ";" " " PC_LINKOPTS "${ABSL_CC_LIB_LINKOPTS}")
-    FILE(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/lib/pkgconfig/absl_${_NAME}.pc" CONTENT "\
-prefix=${CMAKE_INSTALL_PREFIX}\n\
-exec_prefix=\${prefix}\n\
-libdir=${CMAKE_INSTALL_FULL_LIBDIR}\n\
-includedir=${CMAKE_INSTALL_FULL_INCLUDEDIR}\n\
-\n\
-Name: absl_${_NAME}\n\
-Description: Abseil ${_NAME} library\n\
-URL: https://abseil.io/\n\
-Version: ${PC_VERSION}\n\
-Requires:${PC_DEPS}\n\
-Libs: -L\${libdir} $<$<NOT:$<BOOL:${ABSL_CC_LIB_IS_INTERFACE}>>:${LNK_LIB}> ${PC_LINKOPTS}\n\
-Cflags: -I\${includedir}${PC_CFLAGS}\n")
-    INSTALL(FILES "${CMAKE_BINARY_DIR}/lib/pkgconfig/absl_${_NAME}.pc"
-            DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
+    set(_pkg "absl_${_NAME}")
+    set_property(GLOBAL APPEND PROPERTY ABSL_PC_TARGETS "${_pkg}")
+    set_property(GLOBAL PROPERTY "_absl_pc_deps_${_pkg}" "${_pc_dep_names}")
+    set_property(GLOBAL PROPERTY "_absl_pc_version_${_pkg}" "${PC_VERSION}")
+    set_property(GLOBAL PROPERTY "_absl_pc_name_${_pkg}" "${_NAME}")
+    set_property(GLOBAL PROPERTY "_absl_pc_is_interface_${_pkg}"
+                 "${ABSL_CC_LIB_IS_INTERFACE}")
+    set_property(GLOBAL PROPERTY "_absl_pc_lnk_lib_${_pkg}" "${LNK_LIB}")
+    set_property(GLOBAL PROPERTY "_absl_pc_linkopts_${_pkg}" "${PC_LINKOPTS}")
+    set_property(GLOBAL PROPERTY "_absl_pc_cflags_${_pkg}" "${PC_CFLAGS}")
   endif()
 
   if(NOT ABSL_CC_LIB_IS_INTERFACE)
@@ -460,4 +452,90 @@ function(absl_cc_test)
   else()
     add_test(NAME ${_NAME} COMMAND ${_NAME})
   endif()
+endfunction()
+
+# Collects the transitive closure of pkg-config dependencies for `_pkg` into
+# `_out_var` using memoized global properties.
+function(_absl_pc_collect_transitive _pkg _out_var)
+  get_property(_cached GLOBAL PROPERTY "_absl_pc_reach_${_pkg}" SET)
+  if(_cached)
+    get_property(_result GLOBAL PROPERTY "_absl_pc_reach_${_pkg}")
+    set(${_out_var} "${_result}" PARENT_SCOPE)
+    return()
+  endif()
+
+  get_property(_visiting GLOBAL PROPERTY "_absl_pc_visiting_${_pkg}")
+  if(_visiting)
+    set(${_out_var} "" PARENT_SCOPE)
+    return()
+  endif()
+  set_property(GLOBAL PROPERTY "_absl_pc_visiting_${_pkg}" TRUE)
+
+  get_property(_direct GLOBAL PROPERTY "_absl_pc_deps_${_pkg}")
+  set(_reach "")
+  foreach(_dep IN LISTS _direct)
+    list(APPEND _reach "${_dep}")
+    _absl_pc_collect_transitive("${_dep}" _sub_reach)
+    if(_sub_reach)
+      list(APPEND _reach ${_sub_reach})
+    endif()
+  endforeach()
+  if(_reach)
+    list(REMOVE_DUPLICATES _reach)
+  endif()
+  set_property(GLOBAL PROPERTY "_absl_pc_visiting_${_pkg}" FALSE)
+  set_property(GLOBAL PROPERTY "_absl_pc_reach_${_pkg}" "${_reach}")
+  set(${_out_var} "${_reach}" PARENT_SCOPE)
+endfunction()
+
+# Generates and installs transitively reduced pkg-config files for all
+# registered Abseil libraries.
+function(absl_generate_pkg_config_files)
+  get_property(_pc_targets GLOBAL PROPERTY ABSL_PC_TARGETS)
+  foreach(_pkg IN LISTS _pc_targets)
+    get_property(_direct GLOBAL PROPERTY "_absl_pc_deps_${_pkg}")
+    set(_indirect "")
+    foreach(_dep IN LISTS _direct)
+      _absl_pc_collect_transitive("${_dep}" _sub_reach)
+      if(_sub_reach)
+        list(APPEND _indirect ${_sub_reach})
+      endif()
+    endforeach()
+    if(_indirect)
+      list(REMOVE_DUPLICATES _indirect)
+    endif()
+
+    get_property(_pc_version GLOBAL PROPERTY "_absl_pc_version_${_pkg}")
+    set(_pc_deps "")
+    foreach(_dep IN LISTS _direct)
+      if(NOT _dep IN_LIST _indirect)
+        if(_pc_deps)
+          set(_pc_deps "${_pc_deps},")
+        endif()
+        set(_pc_deps "${_pc_deps} ${_dep} = ${_pc_version}")
+      endif()
+    endforeach()
+
+    get_property(_name GLOBAL PROPERTY "_absl_pc_name_${_pkg}")
+    get_property(_is_interface GLOBAL PROPERTY "_absl_pc_is_interface_${_pkg}")
+    get_property(_lnk_lib GLOBAL PROPERTY "_absl_pc_lnk_lib_${_pkg}")
+    get_property(_pc_linkopts GLOBAL PROPERTY "_absl_pc_linkopts_${_pkg}")
+    get_property(_pc_cflags GLOBAL PROPERTY "_absl_pc_cflags_${_pkg}")
+
+    FILE(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/lib/pkgconfig/${_pkg}.pc" CONTENT "\
+prefix=${CMAKE_INSTALL_PREFIX}\n\
+exec_prefix=\${prefix}\n\
+libdir=${CMAKE_INSTALL_FULL_LIBDIR}\n\
+includedir=${CMAKE_INSTALL_FULL_INCLUDEDIR}\n\
+\n\
+Name: ${_pkg}\n\
+Description: Abseil ${_name} library\n\
+URL: https://abseil.io/\n\
+Version: ${_pc_version}\n\
+Requires:${_pc_deps}\n\
+Libs: -L\${libdir} $<$<NOT:$<BOOL:${_is_interface}>>:${_lnk_lib}> ${_pc_linkopts}\n\
+Cflags: -I\${includedir}${_pc_cflags}\n")
+    INSTALL(FILES "${CMAKE_BINARY_DIR}/lib/pkgconfig/${_pkg}.pc"
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
+  endforeach()
 endfunction()
