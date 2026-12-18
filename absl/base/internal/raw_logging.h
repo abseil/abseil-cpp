@@ -137,11 +137,6 @@ void RawLog(absl::LogSeverity severity, const char* file, int line,
 // manner.  Preserves errno.
 void AsyncSignalSafeWriteError(std::string_view s);
 
-// Legacy overload kept temporarily while downstream callers migrate.
-inline void AsyncSignalSafeWriteError(const char* s, size_t len) {
-  AsyncSignalSafeWriteError(std::string_view(s, len));
-}
-
 // compile-time function to get the "base" filename, that is, the part of
 // a filename after the last "/" or "\" path separator.  The search starts at
 // the end of the string; the second parameter is the length of the string.
@@ -204,9 +199,6 @@ using AbortHook = void (*)(const char* file, int line, const char* buf_start,
 using InternalLogFunction = void (*)(absl::LogSeverity severity,
                                      const char* file, int line,
                                      std::string_view message);
-using LegacyInternalLogFunction = void (*)(absl::LogSeverity severity,
-                                           const char* file, int line,
-                                           const std::string& message);
 
 ABSL_INTERNAL_ATOMIC_HOOK_ATTRIBUTES ABSL_DLL extern base_internal::AtomicHook<
     InternalLogFunction>
@@ -221,8 +213,6 @@ ABSL_INTERNAL_ATOMIC_HOOK_ATTRIBUTES ABSL_DLL extern base_internal::AtomicHook<
 void RegisterLogFilterAndPrefixHook(LogFilterAndPrefixHook func);
 void RegisterAbortHook(AbortHook func);
 void RegisterInternalLogFunction(InternalLogFunction func);
-// Legacy overload kept temporarily while downstream callers migrate.
-void RegisterInternalLogFunction(LegacyInternalLogFunction func);
 
 }  // namespace raw_log_internal
 ABSL_NAMESPACE_END

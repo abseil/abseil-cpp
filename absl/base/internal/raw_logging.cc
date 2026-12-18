@@ -19,7 +19,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <string>
 #include <string_view>
 
 #include "absl/base/attributes.h"
@@ -211,15 +210,6 @@ void DefaultInternalLog(absl::LogSeverity severity, const char* file, int line,
          message.empty() ? "" : message.data());
 }
 
-ABSL_INTERNAL_ATOMIC_HOOK_ATTRIBUTES
-absl::base_internal::AtomicHook<LegacyInternalLogFunction>
-    legacy_internal_log_function;
-
-void LegacyInternalLogAdapter(absl::LogSeverity severity, const char* file,
-                              int line, std::string_view message) {
-  legacy_internal_log_function(severity, file, line, std::string(message));
-}
-
 }  // namespace
 
 void AsyncSignalSafeWriteError(std::string_view s) {
@@ -292,11 +282,6 @@ void RegisterAbortHook(AbortHook func) { abort_hook.Store(func); }
 
 void RegisterInternalLogFunction(InternalLogFunction func) {
   internal_log_function.Store(func);
-}
-
-void RegisterInternalLogFunction(LegacyInternalLogFunction func) {
-  legacy_internal_log_function.Store(func);
-  internal_log_function.Store(LegacyInternalLogAdapter);
 }
 
 }  // namespace raw_log_internal
