@@ -166,6 +166,11 @@ ABSL_NAMESPACE_END
 //
 // Note: do not construct objects of type `absl::Flag<T>` directly. Only use the
 // `ABSL_FLAG()` macro for such construction.
+//
+// Note: when `ABSL_FLAGS_STRIP_NAMES` is non-zero (the default on mobile
+// platforms such as Android and iOS), flag names are stripped and flags are not
+// registered for command-line parsing or name lookup; define
+// `-DABSL_FLAGS_STRIP_NAMES=0` to enable registration on those platforms.
 #define ABSL_FLAG(Type, name, default_value, help) \
   ABSL_FLAG_IMPL(Type, name, default_value, help)
 
