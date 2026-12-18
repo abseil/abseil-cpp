@@ -1145,6 +1145,8 @@ absl_cc_library(
     absl::container_common
     absl::core_headers
     absl::flat_hash_set
+    absl::hash
+    absl::hash_function_defaults
   PUBLIC
 )
 
