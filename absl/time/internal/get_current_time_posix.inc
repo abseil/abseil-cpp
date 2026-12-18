@@ -10,11 +10,16 @@ namespace absl {
 ABSL_NAMESPACE_BEGIN
 namespace time_internal {
 
-static int64_t GetCurrentTimeNanosFromSystem() {
-  const int64_t kNanosPerSecond = 1000 * 1000 * 1000;
+static struct timespec GetCurrentTimespecFromSystem() {
   struct timespec ts;
   ABSL_RAW_CHECK(clock_gettime(CLOCK_REALTIME, &ts) == 0,
                  "Failed to read real-time clock.");
+  return ts;
+}
+
+static int64_t GetCurrentTimeNanosFromSystem() {
+  const int64_t kNanosPerSecond = 1000 * 1000 * 1000;
+  struct timespec ts = GetCurrentTimespecFromSystem();
   return (int64_t{ts.tv_sec} * kNanosPerSecond +
           int64_t{ts.tv_nsec});
 }
