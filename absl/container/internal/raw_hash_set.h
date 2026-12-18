@@ -2832,14 +2832,12 @@ class raw_hash_set_base {
     // `absl::Hash` (invoked with seed 0) and custom hashers.
     static_assert(sizeof(size_t) * 8 - HashtableInlineData::kSeedBitCount >= 7,
                   "Seed bits must not overlap H2");
-    // TODO(b/187512498): clean up kSeedShift.
-    static constexpr size_t kSeedShift = 0;
     // When `kIsAbsl` is true, `Hash` hashes `SlotKey` identically to
     // `absl::Hash<SlotKey>` (see `GetTypeErasedApplyToSlotFn`), but may convert
     // other lookup keys first (e.g. `const char*` for `StringHash`).
     template <class K>
     using HashKeyFor =
-        HashKey<Hash, absl::remove_cvref_t<K>, kIsAbsl, kSeedShift,
+        HashKey<Hash, absl::remove_cvref_t<K>, kIsAbsl,
                 /*kUseCanonical=*/kIsAbsl &&
                     std::is_same_v<absl::remove_cvref_t<K>,
                                    absl::remove_cvref_t<SlotKey>>>;
@@ -2854,8 +2852,7 @@ class raw_hash_set_base {
     // not kept live across out-of-line hash calls and shares the `inline_data_`
     // load with `capacity_impl()`.
     const size_t unseeded =
-        HashElement<Hash, Params::kIsAbsl, Params::kSeedShift>{hash_ref,
-                                                               0}(key);
+        HashElement<Hash, Params::kIsAbsl>{hash_ref, 0}(key);
     return unseeded ^ common().seed().seed();
   }
 
@@ -3021,7 +3018,6 @@ class raw_hash_set : public raw_hash_set_base {
 
   using HashParams = raw_hash_set_base::HashParams<hasher, key_type>;
   constexpr static bool kIsAbslHash = HashParams::kIsAbsl;
-  constexpr static size_t kSeedShift = HashParams::kSeedShift;
   template <class K>
   using HashKeyFor = typename HashParams::template HashKeyFor<K>;
 
@@ -4568,8 +4564,7 @@ class raw_hash_set : public raw_hash_set_base {
 #endif
 
   static constexpr HashSlotFn get_hash_slot_fn() {
-    return PolicyTraits::template get_hash_slot_fn<hasher, kIsAbslHash,
-                                                   kSeedShift>();
+    return PolicyTraits::template get_hash_slot_fn<hasher, kIsAbslHash>();
   }
 
   static void transfer_n_slots_fn(void* set, void* __restrict dst,
