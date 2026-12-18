@@ -304,6 +304,65 @@ TEST(SpinLockTest, ScopedLock) {
   std::scoped_lock l(s);
 }
 
+TEST(SpinLockTest, CalibrateSpinIterationsDoublesFastProbeAndClampsHigh) {
+  static int seen[32];
+  static int seen_count = 0;
+  seen_count = 0;
+  auto fast_probe = +[](int iterations) {
+    if (seen_count < static_cast<int>(ABSL_ARRAYSIZE(seen))) {
+      seen[seen_count++] = iterations;
+    }
+    // Once at kMaxProbeIterations (4096), wait briefly so CycleClock advances
+    // past 0 even on coarse timers instead of hitting the fallback path.
+    if (iterations >= 4096) {
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::microseconds(5);
+      while (std::chrono::steady_clock::now() < deadline) {
+      }
+    }
+  };
+
+  // Large target so the calibrated count exceeds kMaxSpinIterations (1000).
+  const int clamped =
+      CalibrateSpinIterations(fast_probe, /*target_ns=*/1'000'000'000);
+  ASSERT_GT(seen_count, 0);
+  EXPECT_EQ(seen[0], 64);
+  EXPECT_EQ(seen[seen_count - 1], 4096);
+  int capped_readings = 0;
+  for (int i = 0; i < seen_count; ++i) {
+    if (i > 0) {
+      EXPECT_TRUE(seen[i] == seen[i - 1] || seen[i] == seen[i - 1] * 2);
+    }
+    if (seen[i] == 4096) {
+      ++capped_readings;
+    }
+  }
+  EXPECT_EQ(capped_readings, 4);
+  EXPECT_EQ(clamped, 1000);
+}
+
+TEST(SpinLockTest, CalibrateSpinIterationsClampsLow) {
+  static int probe_calls = 0;
+  static int max_probe_iterations = 0;
+  probe_calls = 0;
+  max_probe_iterations = 0;
+  auto slow_probe = +[](int iterations) {
+    ++probe_calls;
+    max_probe_iterations = std::max(max_probe_iterations, iterations);
+    // Wait well past kMinProbeNanoseconds (2 us) so calibration does not
+    // double probe_iterations.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::microseconds(50);
+    while (std::chrono::steady_clock::now() < deadline) {
+    }
+  };
+
+  const int clamped = CalibrateSpinIterations(slow_probe, /*target_ns=*/1);
+  EXPECT_EQ(probe_calls, 4);
+  EXPECT_EQ(max_probe_iterations, 64);
+  EXPECT_EQ(clamped, 4);
+}
+
 }  // namespace
 }  // namespace base_internal
 ABSL_NAMESPACE_END
