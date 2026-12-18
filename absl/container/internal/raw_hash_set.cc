@@ -22,6 +22,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <tuple>
 #include <utility>
 
@@ -1259,6 +1260,25 @@ ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void ReportReserveToInfoz(
   common.infoz().RecordReservation(new_size);
 }
 
+ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void ReportCompactionToInfoz(
+    CommonFields& common, const AllocPolicy& __restrict policy,
+    size_t old_capacity, size_t new_capacity) {
+  ABSL_SWISSTABLE_ASSERT(common.has_infoz());
+  ABSL_SWISSTABLE_ASSERT(old_capacity > 0);
+  if (old_capacity <= new_capacity) return;
+  HashtablezInfoHandle infoz = common.infoz_ptr();
+  if (!infoz.IsSampled()) return;
+  auto bytes = [&](size_t cap) {
+    return RawHashSetLayout(cap, policy.slot_size, policy.slot_align_mask,
+                            /*has_infoz=*/true)
+        .alloc_size();
+  };
+  const size_t old_bytes = bytes(old_capacity);
+  const size_t new_bytes = new_capacity == 0 ? 0 : bytes(new_capacity);
+  ABSL_SWISSTABLE_ASSERT(old_bytes > new_bytes);
+  infoz.RecordCompaction(old_bytes - new_bytes);
+}
+
 struct BackingArrayPtrs {
   ctrl_t* ctrl;
   void* slots;
@@ -1630,12 +1650,12 @@ void* GrowToNextCapacityAndPrepareInsert(
   const size_t slot_size = policy.slot_size;
   const AllocPolicy& alloc_policy = *policy.alloc_policy;
   size_t new_capacity = NextGrowthCapacity(old_capacity);
-  // On 64-bit, every valid table has `max_cap >= SizeToCapacity(256) == 511`,
-  // so small-table growths with `new_capacity <= 511` can never hit `max_cap`.
-  // Use `const` (not `constexpr`) because `absl::countl_zero` is not constexpr
-  // on MSVC in C++17, and default `kSizeOfSizeT` to avoid instantiating
-  // `MaxValidCapacity<8>` on 32-bit platforms.
-  const size_t kMinMaxCapacity =
+  // On 64-bit, every valid table has `max_cap >= ReservedSizeToCapacity(256)`
+  // (319 for 16-wide groups, 311 for 8-wide), so small-table growths with
+  // `new_capacity <= kMinMaxCapacity` can never hit `max_cap`. Default
+  // `kSizeOfSizeT` to avoid instantiating `MaxValidCapacity<8>` on 32-bit
+  // platforms.
+  constexpr size_t kMinMaxCapacity =
       sizeof(size_t) >= 8
           ? MaxValidCapacity(/*key_size=*/1,
                              (std::numeric_limits<uint32_t>::max)())
@@ -2062,6 +2082,77 @@ void GrowFullSooTableToNextCapacityForceSampling(
                                 /*force_sample_soo=*/true);
 }
 
+// Returns the target capacity for shrinking an allocated table, or `nullopt` if
+// already minimal (`cap <= soo_capacity`, or a sampled SOO table at or below
+// `kInitialAllocatedCapacity`).
+ABSL_ATTRIBUTE_NOINLINE std::optional<size_t> FindCompactTargetCapacity(
+    CommonFields& common, const AllocPolicy& __restrict policy) {
+  const size_t cap = common.capacity();
+  const size_t soo_capacity = policy.soo_capacity();
+  if (cap <= soo_capacity) return std::nullopt;
+  const size_t size = common.size();
+  if (size > soo_capacity) return ReservedSizeToCapacity(size);
+  if (soo_capacity == 0 || !common.infoz().IsSampled()) return soo_capacity;
+  if (cap <= kInitialAllocatedCapacity) return std::nullopt;
+  return kInitialAllocatedCapacity;
+}
+
+bool HasSufficientReclaimSavings(const CommonFields& common,
+                                 const AllocPolicy& __restrict policy,
+                                 size_t target_cap) {
+  const size_t cap = common.capacity();
+  const size_t soo_capacity = policy.soo_capacity();
+  if (target_cap <= soo_capacity) return true;
+  // Require `cap` to exceed a full 2x growth step above `target_cap` in both
+  // capacity and estimated allocation size so strictly expanding tables never
+  // compact and amortized O(1) holds. Sampled SOO tables with
+  // `size <= soo_capacity` shrink whenever estimated bytes decrease.
+  const size_t min_cap = common.size() <= soo_capacity
+                             ? target_cap
+                             : AlignCapacityUp(2 * target_cap + 1);
+  if (cap <= min_cap) return false;
+  return true;
+}
+
+ABSL_ATTRIBUTE_NOINLINE void CompactToTargetCapacity(
+    CommonFields& common, const PolicyFunctions& __restrict policy,
+    size_t target_cap) {
+  const size_t cap = common.capacity();
+  const AllocPolicy& alloc_policy = *policy.alloc_policy;
+  const size_t soo_capacity = alloc_policy.soo_capacity();
+  ABSL_SWISSTABLE_ASSERT(cap > soo_capacity);
+  if (target_cap <= soo_capacity) {
+    if (common.empty()) {
+      if (common.has_infoz()) {
+        ReportCompactionToInfoz(common, alloc_policy, cap, /*new_capacity=*/0);
+      }
+      ClearBackingArrayNoReuse(common, alloc_policy);
+    } else {
+      // Reducing from heap capacity to inline SOO (unsampled).
+      const size_t slot_size = policy.slot_size;
+      ABSL_SWISSTABLE_ASSERT(slot_size <= sizeof(HeapOrSoo));
+      ABSL_SWISSTABLE_ASSERT(alloc_policy.slot_align_mask < alignof(HeapOrSoo));
+      ABSL_SWISSTABLE_ASSERT(!IsSmallCapacity(cap));
+      HeapOrSoo tmp_slot;
+      size_t begin_offset = FindFirstFullSlot(0, cap, common.control());
+      TransferN(common, policy, &tmp_slot,
+                SlotAddress(common.slot_array(cap), begin_offset, slot_size),
+                1);
+      ClearBackingArrayNoReuse(common, alloc_policy);
+      TransferN(common, policy, common.soo_data(), &tmp_slot, 1);
+      common.set_full_soo();
+    }
+    // Avoid resampling on the next 0->1 transition after shrinking to SOO.
+    if (soo_capacity > 0) common.set_soo_has_tried_sampling();
+    return;
+  }
+  ResizeTableWithSeedChangeImpl(common, policy, target_cap,
+                                /*force_sample_soo=*/false);
+  if (common.has_infoz()) {
+    ReportCompactionToInfoz(common, alloc_policy, cap, common.capacity());
+  }
+}
+
 }  // namespace
 
 void ResizeAllocatedTableWithSeedChange(
@@ -2156,139 +2247,48 @@ void* GrowSooTableToNextCapacityAndPrepareInsert(
 void Rehash(CommonFields& common, const PolicyFunctions& __restrict policy,
             size_t n) {
   common.AssertNotDebugCapacity();
-  const size_t cap = common.capacity();
-
-  // `alloc_policy` is read at each use (rather than once at the top) so that
-  // `policy` stays in its argument register for the calls that need it.
-  auto clear_backing_array = [&]() {
-    ClearBackingArrayNoReuse(common, *policy.alloc_policy);
-  };
-
-  const size_t slot_size = policy.slot_size;
-  const size_t soo_capacity = policy.alloc_policy->soo_capacity();
-
+  const AllocPolicy& alloc_policy = *policy.alloc_policy;
+  // n == 0 unconditionally rehashes as per the standard.
   if (n == 0) {
     common.clear_reservation();
-    if (cap <= soo_capacity) return;
-    if (common.empty()) {
-      clear_backing_array();
-      return;
+    if (std::optional<size_t> target_cap =
+            FindCompactTargetCapacity(common, alloc_policy)) {
+      CompactToTargetCapacity(common, policy, *target_cap);
     }
-    if (common.size() <= soo_capacity) {
-      // When the table is already sampled, we keep it sampled.
-      if (common.has_infoz()) {
-        if (cap > kInitialAllocatedCapacity) {
-          ResizeAllocatedTableWithSeedChange(common, policy,
-                                             kInitialAllocatedCapacity);
-        }
-        // This asserts that we didn't lose sampling coverage in `resize`.
-        ABSL_SWISSTABLE_ASSERT(common.has_infoz());
-        return;
-      }
-      // Reducing from large capacity to SOO.
-      ABSL_SWISSTABLE_ASSERT(slot_size <= sizeof(HeapOrSoo));
-      ABSL_SWISSTABLE_ASSERT(policy.alloc_policy->slot_align_mask <
-                             alignof(HeapOrSoo));
-      ABSL_SWISSTABLE_ASSERT(!IsSmallCapacity(cap));
-      HeapOrSoo tmp_slot;
-      size_t begin_offset = FindFirstFullSlot(0, cap, common.control());
-      TransferN(common, policy, &tmp_slot,
-                SlotAddress(common.slot_array(cap), begin_offset, slot_size),
-                1);
-      clear_backing_array();
-      TransferN(common, policy, common.soo_data(), &tmp_slot, 1);
-      common.set_full_soo();
-      return;
-    }
+    return;
   }
-
+  const size_t cap = common.capacity();
   const size_t new_capacity =
       (std::max)(AlignCapacityUp(n), ReservedSizeToCapacity(common.size()));
-  ValidateMaxCapacity(new_capacity, policy.alloc_policy->key_size, slot_size);
-  // n == 0 unconditionally rehashes as per the standard.
-  if (n == 0 || new_capacity > cap) {
-    if (cap == soo_capacity && common.empty()) {
-      ResizeEmptyNonAllocatedTableImpl(common, *policy.alloc_policy,
-                                       new_capacity,
+  ValidateMaxCapacity(new_capacity, alloc_policy.key_size, policy.slot_size);
+  if (new_capacity > cap) {
+    if (cap == alloc_policy.soo_capacity() && common.empty()) {
+      ResizeEmptyNonAllocatedTableImpl(common, alloc_policy, new_capacity,
                                        /*force_infoz=*/false);
     } else {
       ResizeTableWithSeedChangeImpl(common, policy, new_capacity,
                                     /*force_sample_soo=*/false);
     }
   }
-  // This is after resize, to ensure that we have completed the allocation and
-  // have potentially sampled the hashtable. Also record when `new_capacity <=
-  // cap` so sampled SOO tables report leaving SOO capacity.
-  if (n > 0 && common.has_infoz()) {
+  // Report after resize so any new sampling has completed. Also record when
+  // `new_capacity <= cap` so sampled SOO tables report leaving SOO capacity.
+  if (common.has_infoz()) {
     ReportReserveToInfoz(common, n);
   }
 }
 
-// TODO(b/187512498): make this take advantage of non-power-of-2 capacities.
 void ReclaimExcessCapacityImpl(CommonFields& common,
                                const PolicyFunctions& __restrict policy) {
   common.AssertNotDebugCapacity();
-  const size_t old_capacity = common.capacity();
-  if (!common.empty() && is_single_group(old_capacity)) return;
-
-  const size_t soo_capacity = policy.alloc_policy->soo_capacity();
-  const size_t size = common.size();
-
-  // For SOO tables with `size <= soo_capacity`:
-  // - Sampled tables keep a heap backing array of `kInitialAllocatedCapacity`
-  //   to preserve Hashtablez sampling and avoid resampling on repeated
-  //   insert/erase/reclaim cycles.
-  // - Unsampled tables shrink back to inline SOO (`soo_capacity`) via
-  //   `Rehash(..., 0)` and mark `soo_has_tried_sampling` so subsequent 0->1
-  //   transitions do not resample.
-  // For empty non-SOO tables, both sampled and unsampled tables free their
-  // backing array (`capacity == 0`) via `Rehash(..., 0)` so sampling stays
-  // unbiased.
-  // For larger tables (`size > soo_capacity`), keep one capacity doubling tier
-  // of growth headroom (`2 * SizeToCapacity(size) + 1`) so subsequent
-  // insertions do not immediately trigger a rehash.
-  size_t target_capacity;
-  if (size > soo_capacity) {
-    target_capacity = 2 * SizeToCapacity(size) + 1;
-  } else if (soo_capacity > 0 && common.has_infoz()) {
-    target_capacity = kInitialAllocatedCapacity;
-  } else {
-    target_capacity = soo_capacity;
+  if (!common.empty() && is_single_group(common.capacity())) return;
+  const AllocPolicy& alloc_policy = *policy.alloc_policy;
+  if (std::optional<size_t> target_cap =
+          FindCompactTargetCapacity(common, alloc_policy);
+      target_cap &&
+      HasSufficientReclaimSavings(common, alloc_policy, *target_cap)) {
+    common.clear_reservation();
+    CompactToTargetCapacity(common, policy, *target_cap);
   }
-  if (old_capacity <= target_capacity) return;
-
-  const size_t slot_size = policy.slot_size;
-  const size_t slot_align_mask = policy.alloc_policy->slot_align_mask;
-  auto alloc_bytes = [&](size_t cap, bool has_infoz) {
-    return RawHashSetLayout(cap, slot_size, slot_align_mask, has_infoz)
-        .alloc_size();
-  };
-
-  if (target_capacity <= soo_capacity) {
-    if (HashtablezInfoHandle infoz = common.infoz();
-        ABSL_PREDICT_FALSE(infoz.IsSampled())) {
-      // Sampled SOO tables use `kInitialAllocatedCapacity` above, so only
-      // empty non-SOO tables (`target_capacity == 0`) reach here while sampled.
-      ABSL_SWISSTABLE_ASSERT(target_capacity == 0);
-      infoz.RecordCompaction(alloc_bytes(old_capacity, /*has_infoz=*/true));
-    }
-    Rehash(common, policy, 0);
-    if (soo_capacity > 0) {
-      common.set_soo_has_tried_sampling();
-    }
-  } else {
-    ResizeAllocatedTableWithSeedChange(common, policy, target_capacity);
-    if (HashtablezInfoHandle infoz = common.infoz();
-        ABSL_PREDICT_FALSE(infoz.IsSampled())) {
-      const size_t old_bytes = alloc_bytes(old_capacity, /*has_infoz=*/true);
-      const size_t new_bytes =
-          alloc_bytes(common.capacity(), /*has_infoz=*/true);
-      if (old_bytes > new_bytes) {
-        infoz.RecordCompaction(old_bytes - new_bytes);
-      }
-    }
-  }
-  common.clear_reservation();
 }
 
 void Copy(CommonFields& common, const PolicyFunctions& __restrict policy,
