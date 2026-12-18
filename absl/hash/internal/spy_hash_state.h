@@ -82,7 +82,11 @@ class SpyHashStateImpl : public HashStateBase<SpyHashStateImpl<T>> {
     // and does not call AbslHashValue directly.
     // See AbslHashValue implementation at the bottom.
     s = SpyHashStateImpl<A>::HashStateBase::combine(std::move(s), a);
-    return SpyHashStateImpl::combine(std::move(s), args...);
+    if constexpr (sizeof...(Args) > 0) {
+      [[maybe_unused]] const bool sequence[] = {
+          (CombineOne(s, args), false)...};
+    }
+    return SpyHashStateImpl::combine(std::move(s));
   }
   static SpyHashStateImpl combine(SpyHashStateImpl s) {
     if (direct_absl_hash_value_error_) {
@@ -215,6 +219,11 @@ class SpyHashStateImpl : public HashStateBase<SpyHashStateImpl<T>> {
   template <typename U>
   friend class SpyHashStateImpl;
   friend struct CombineRaw;
+
+  template <typename A>
+  static void CombineOne(SpyHashStateImpl& s, const A& a) {
+    s = SpyHashStateImpl<A>::HashStateBase::combine(std::move(s), a);
+  }
 
   // Combines raw data from e.g. integrals/floats/pointers/etc.
   static SpyHashStateImpl combine_raw(SpyHashStateImpl state, uint64_t value) {

@@ -1648,4 +1648,180 @@ TEST(HashTest, IncompleteRecursiveTypeInFlatHashSet) {
   EXPECT_EQ(absl::HashOf(root), absl::HashOf(root));
 }
 
+struct CountingHashState
+    : absl::hash_internal::HashStateBase<CountingHashState> {
+  int* combine_calls = nullptr;
+  std::vector<int>* combined_values = nullptr;
+
+  template <typename... Ts>
+  static CountingHashState combine(CountingHashState state,
+                                   const Ts&... values) {
+    ++(*state.combine_calls);
+    return CountingHashState::HashStateBase::combine(std::move(state),
+                                                     values...);
+  }
+
+  static CountingHashState combine_contiguous(CountingHashState state,
+                                              const unsigned char* data,
+                                              size_t size) {
+    if (size == sizeof(int)) {
+      int value = 0;
+      std::memcpy(&value, data, sizeof(int));
+      state.combined_values->push_back(value);
+    }
+    return state;
+  }
+
+  using CountingHashState::HashStateBase::combine_contiguous;
+
+  // Fails to compile if the pack expansion in HashStateBase::combine picks up
+  // a user-defined operator, instead of calling the void-returning helper.
+  template <typename T>
+  friend void operator,(const CountingHashState&, const T&) = delete;
+
+ private:
+  friend struct absl::hash_internal::CombineRaw;
+
+  static CountingHashState combine_raw(CountingHashState state,
+                                       uint64_t value) {
+    state.combined_values->push_back(static_cast<int>(value));
+    return state;
+  }
+};
+
+template <size_t N>
+struct WideCombineStruct {
+  std::array<int, N> values;
+
+  template <typename H, size_t... Is>
+  static H CombineAll(H state, const std::array<int, N>& values,
+                      std::index_sequence<Is...>) {
+    return H::combine(std::move(state), values[Is]...);
+  }
+
+  template <typename H>
+  friend H AbslHashValue(H state, const WideCombineStruct& s) {
+    return CombineAll(std::move(state), s.values,
+                      std::make_index_sequence<N>());
+  }
+
+  friend bool operator==(const WideCombineStruct& lhs,
+                         const WideCombineStruct& rhs) {
+    return lhs.values == rhs.values;
+  }
+};
+
+template <size_t N>
+struct SequentialCombineStruct {
+  std::array<int, N> values;
+
+  template <typename H>
+  friend H AbslHashValue(H state, const SequentialCombineStruct& s) {
+    for (int value : s.values) {
+      state = H::combine(std::move(state), value);
+    }
+    return state;
+  }
+};
+
+template <size_t N>
+struct WideTypeErasedCombineStruct {
+  std::array<int, N> values;
+
+  template <size_t... Is>
+  static void CombineAll(absl::HashState state,
+                         const std::array<int, N>& values,
+                         std::index_sequence<Is...>) {
+    absl::HashState::combine(std::move(state), values[Is]...);
+  }
+
+  template <typename H>
+  friend H AbslHashValue(H state, const WideTypeErasedCombineStruct& s) {
+    CombineAll(absl::HashState::Create(&state), s.values,
+               std::make_index_sequence<N>());
+    return state;
+  }
+};
+
+TEST(HashTest, CombineIsNonRecursiveAndPreservesOrder) {
+  constexpr size_t kNumValues = 100;
+  std::array<int, kNumValues> values;
+  std::vector<int> expected;
+  expected.reserve(kNumValues);
+  for (size_t i = 0; i < kNumValues; ++i) {
+    values[i] = static_cast<int>(i);
+    expected.push_back(static_cast<int>(i));
+  }
+
+  int combine_calls = 0;
+  std::vector<int> combined_values;
+  CountingHashState state;
+  state.combine_calls = &combine_calls;
+  state.combined_values = &combined_values;
+  std::apply(
+      [&](const auto&... elems) {
+        return CountingHashState::combine(std::move(state), elems...);
+      },
+      values);
+
+  // Expect 1 entry call plus 1 zero-arg base call (not kNumValues + 1).
+  EXPECT_EQ(combine_calls, 2);
+  EXPECT_EQ(combined_values, expected);
+}
+
+TEST(HashTest, CombineSupportsMoreThan256Arguments) {
+  // Deliberately exceeds Clang's default 256-element fold-expression limit.
+  constexpr size_t kNumValues = 258;
+  std::array<int, kNumValues> values;
+  for (size_t i = 0; i < kNumValues; ++i) {
+    values[i] = static_cast<int>(i * 7 + 3);
+  }
+
+  WideCombineStruct<kNumValues> wide{values};
+  SequentialCombineStruct<kNumValues> sequential{values};
+  EXPECT_EQ(absl::HashOf(wide), absl::HashOf(sequential));
+  EXPECT_EQ(SpyHash(wide), SpyHash(sequential));
+
+  WideCombineStruct<kNumValues> wide_modified = wide;
+  wide_modified.values[kNumValues - 1] += 1;
+  SequentialCombineStruct<kNumValues> seq_modified{wide_modified.values};
+  EXPECT_EQ(absl::HashOf(wide_modified), absl::HashOf(seq_modified));
+  EXPECT_EQ(SpyHash(wide_modified), SpyHash(seq_modified));
+  EXPECT_NE(SpyHash(wide), SpyHash(wide_modified));
+}
+
+TEST(HashTest, WideCombineMatchesSequential) {
+  constexpr size_t kNumValues = 100;
+  std::array<int, kNumValues> values;
+  for (size_t i = 0; i < kNumValues; ++i) {
+    values[i] = static_cast<int>(i * 3 + 7);
+  }
+
+  WideCombineStruct<kNumValues> wide{values};
+  SequentialCombineStruct<kNumValues> sequential{values};
+  WideTypeErasedCombineStruct<kNumValues> type_erased{values};
+
+  EXPECT_EQ(absl::HashOf(wide), absl::HashOf(sequential));
+  EXPECT_EQ(absl::HashOf(type_erased), absl::HashOf(sequential));
+  EXPECT_EQ(SpyHash(wide), SpyHash(sequential));
+  EXPECT_EQ(SpyHash(type_erased), SpyHash(sequential));
+
+  WideCombineStruct<kNumValues> wide_modified = wide;
+  wide_modified.values[kNumValues - 1] += 1;
+  EXPECT_TRUE(absl::VerifyTypeImplementsAbslHashCorrectly(
+      std::make_tuple(wide, wide_modified)));
+
+  // Also verify wide std::tuple matches sequential combine.
+  constexpr size_t kTupleSize = 32;
+  std::array<int, kTupleSize> tuple_values;
+  for (size_t i = 0; i < kTupleSize; ++i) {
+    tuple_values[i] = static_cast<int>(i * 5 + 1);
+  }
+  auto wide_tuple = std::apply(
+      [](auto... elems) { return std::make_tuple(elems...); }, tuple_values);
+  SequentialCombineStruct<kTupleSize> seq_tuple{tuple_values};
+  EXPECT_EQ(absl::HashOf(wide_tuple), absl::HashOf(seq_tuple));
+  EXPECT_EQ(SpyHash(wide_tuple), SpyHash(seq_tuple));
+}
+
 }  // namespace

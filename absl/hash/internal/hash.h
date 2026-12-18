@@ -19,6 +19,8 @@
 #ifndef ABSL_HASH_INTERNAL_HASH_H_
 #define ABSL_HASH_INTERNAL_HASH_H_
 
+// IWYU pragma: private, include "absl/hash/hash.h"
+
 #include <algorithm>
 #include <array>
 #include <bitset>
@@ -285,6 +287,10 @@ class HashStateBase {
 
   template <typename T>
   using is_hashable = absl::hash_internal::is_hashable<T>;
+
+ private:
+  template <typename T>
+  static void CombineOne(H& state, const T& value);
 };
 
 // `is_uniquely_represented` is like `std::has_unique_object_representations`,
@@ -1514,9 +1520,22 @@ class TransparentHash : private TransparentHashBase<Ts...> {
 };
 
 template <typename H>
+template <typename T>
+void HashStateBase<H>::CombineOne(H& state, const T& value) {
+  state = HashSelect::Invoke(std::move(state), value);
+}
+
+template <typename H>
 template <typename T, typename... Ts>
 H HashStateBase<H>::combine(H state, const T& value, const Ts&... values) {
-  return H::combine(HashSelect::Invoke(std::move(state), value), values...);
+  if constexpr (sizeof...(Ts) == 0) {
+    return H::combine(HashSelect::Invoke(std::move(state), value));
+  } else {
+    state = HashSelect::Invoke(std::move(state), value);
+    [[maybe_unused]] const bool sequence[] = {
+        (CombineOne(state, values), false)...};
+    return H::combine(std::move(state));
+  }
 }
 
 template <typename H>
