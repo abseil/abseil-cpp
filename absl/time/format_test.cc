@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <string_view>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -134,6 +135,297 @@ TEST(FormatTime, InfiniteTime) {
             absl::FormatTime("%H:%M blah", absl::InfiniteFuture(), tz));
   EXPECT_EQ("infinite-past",
             absl::FormatTime("%H:%M blah", absl::InfinitePast(), tz));
+  EXPECT_EQ("infinite-future",
+            absl::FormatTime(std::string_view{}, absl::InfiniteFuture(), tz));
+  EXPECT_EQ("infinite-past",
+            absl::FormatTime(std::string_view{}, absl::InfinitePast(), tz));
+}
+
+TEST(FormatTime, Rfc3339Subseconds) {
+  const absl::TimeZone utc = absl::UTCTimeZone();
+  const absl::Time base =
+      absl::FromCivil(absl::CivilSecond(2026, 3, 15, 9, 8, 7), utc);
+
+  EXPECT_EQ("2026-03-15T09:08:07+00:00",
+            absl::FormatTime(absl::RFC3339_full, base, utc));
+  EXPECT_EQ("2026-03-15T09:08:07+00:00",
+            absl::FormatTime(absl::RFC3339_sec, base, utc));
+
+  EXPECT_EQ("2026-03-15T09:08:07.1+00:00",
+            absl::FormatTime(absl::RFC3339_full, base + absl::Milliseconds(100),
+                             utc));
+  EXPECT_EQ(
+      "2026-03-15T09:08:07+00:00",
+      absl::FormatTime(absl::RFC3339_sec, base + absl::Milliseconds(100), utc));
+
+  EXPECT_EQ(
+      "2026-03-15T09:08:07.006+00:00",
+      absl::FormatTime(absl::RFC3339_full, base + absl::Milliseconds(6), utc));
+  EXPECT_EQ(
+      "2026-03-15T09:08:07.000007+00:00",
+      absl::FormatTime(absl::RFC3339_full, base + absl::Microseconds(7), utc));
+  EXPECT_EQ(
+      "2026-03-15T09:08:07.000000008+00:00",
+      absl::FormatTime(absl::RFC3339_full, base + absl::Nanoseconds(8), utc));
+
+  const absl::Duration quarter_ns = absl::Nanoseconds(1) / 4;
+  EXPECT_EQ("2026-03-15T09:08:07.00000000025+00:00",
+            absl::FormatTime(absl::RFC3339_full, base + quarter_ns, utc));
+  EXPECT_EQ("2026-03-15T09:08:07.0000000005+00:00",
+            absl::FormatTime(absl::RFC3339_full, base + quarter_ns * 2, utc));
+  EXPECT_EQ("2026-03-15T09:08:07.00000000075+00:00",
+            absl::FormatTime(absl::RFC3339_full, base + quarter_ns * 3, utc));
+  EXPECT_EQ("2026-03-15T09:08:07.99999999975+00:00",
+            absl::FormatTime(absl::RFC3339_full,
+                             base + absl::Seconds(1) - quarter_ns, utc));
+
+  const absl::Time pre_epoch = absl::FromUnixMicros(-1);
+  EXPECT_EQ("1969-12-31T23:59:59.999999+00:00",
+            absl::FormatTime(absl::RFC3339_full, pre_epoch, utc));
+  EXPECT_EQ("1969-12-31T23:59:59+00:00",
+            absl::FormatTime(absl::RFC3339_sec, pre_epoch, utc));
+}
+
+TEST(FormatTime, YearBoundaries) {
+  const absl::TimeZone utc = absl::UTCTimeZone();
+  const auto at_year = [&](int64_t y) {
+    return absl::FromCivil(absl::CivilSecond(y, 6, 15, 12, 34, 56), utc);
+  };
+
+  EXPECT_EQ("-1000|-1000|-1000-06-15",
+            absl::FormatTime("%Y|%E4Y|%F", at_year(-1000), utc));
+  EXPECT_EQ("-999|-999|-999-06-15",
+            absl::FormatTime("%Y|%E4Y|%F", at_year(-999), utc));
+  EXPECT_EQ("-1|-001|-1-06-15",
+            absl::FormatTime("%Y|%E4Y|%F", at_year(-1), utc));
+  EXPECT_EQ("0|0000|0-06-15", absl::FormatTime("%Y|%E4Y|%F", at_year(0), utc));
+  EXPECT_EQ("77|0077|77-06-15",
+            absl::FormatTime("%Y|%E4Y|%F", at_year(77), utc));
+  EXPECT_EQ("999|0999|999-06-15",
+            absl::FormatTime("%Y|%E4Y|%F", at_year(999), utc));
+  EXPECT_EQ("1000|1000|1000-06-15",
+            absl::FormatTime("%Y|%E4Y|%F", at_year(1000), utc));
+  EXPECT_EQ("9999|9999|9999-06-15",
+            absl::FormatTime("%Y|%E4Y|%F", at_year(9999), utc));
+  EXPECT_EQ("10000|10000|10000-06-15",
+            absl::FormatTime("%Y|%E4Y|%F", at_year(10000), utc));
+
+  // Boundary cases inside the +/-26h UTC pre-check band exercise FastFormat's
+  // post-lookup year range check under both UTC and shifted fixed timezones.
+  const absl::TimeZone minus_23h = absl::FixedTimeZone(-23 * 3600);
+  const absl::TimeZone plus_23h = absl::FixedTimeZone(23 * 3600);
+  EXPECT_EQ(
+      "999|0999|999-12-31",
+      absl::FormatTime(
+          "%Y|%E4Y|%F",
+          absl::FromCivil(absl::CivilSecond(999, 12, 31, 23, 59, 59), utc),
+          utc));
+  EXPECT_EQ("999|0999|999-12-31",
+            absl::FormatTime(
+                "%Y|%E4Y|%F",
+                absl::FromCivil(absl::CivilSecond(1000, 1, 1, 0, 0, 0), utc),
+                minus_23h));
+  EXPECT_EQ("1000|1000|1000-01-01",
+            absl::FormatTime(
+                "%Y|%E4Y|%F",
+                absl::FromCivil(absl::CivilSecond(999, 12, 31, 1, 0, 0), utc),
+                plus_23h));
+  EXPECT_EQ(
+      "10000|10000|10000-01-01",
+      absl::FormatTime(
+          "%Y|%E4Y|%F",
+          absl::FromCivil(absl::CivilSecond(10000, 1, 1, 0, 0, 0), utc), utc));
+  EXPECT_EQ(
+      "10000|10000|10000-01-01",
+      absl::FormatTime(
+          "%Y|%E4Y|%F",
+          absl::FromCivil(absl::CivilSecond(9999, 12, 31, 23, 59, 59), utc),
+          plus_23h));
+  EXPECT_EQ(
+      "9999|9999|9999-12-31",
+      absl::FormatTime(
+          "%Y|%E4Y|%F",
+          absl::FromCivil(absl::CivilSecond(10000, 1, 1, 22, 59, 59), utc),
+          minus_23h));
+
+  const absl::Time min_t =
+      absl::FromUnixSeconds(std::numeric_limits<int64_t>::min());
+  const absl::Time max_t =
+      absl::FromUnixSeconds(std::numeric_limits<int64_t>::max());
+  EXPECT_EQ("-292277022657-01-27T08:29:52+00:00",
+            absl::FormatTime(absl::RFC3339_full, min_t, utc));
+  EXPECT_EQ("292277026596-12-04T15:30:07+00:00",
+            absl::FormatTime(absl::RFC3339_full, max_t, utc));
+}
+
+TEST(FormatTime, UtcOffsets) {
+  const absl::Time t = absl::FromUnixSeconds(1700000000);
+
+  EXPECT_EQ("+0000|+00:00|+00:00",
+            absl::FormatTime("%z|%:z|%Ez", t, absl::UTCTimeZone()));
+  EXPECT_EQ("+0000|+00:00|+00:00",
+            absl::FormatTime("%z|%:z|%Ez", t, absl::FixedTimeZone(56)));
+  // Negative sub-minute offsets omit seconds and therefore render as '+'.
+  EXPECT_EQ("+0000|+00:00|+00:00",
+            absl::FormatTime("%z|%:z|%Ez", t, absl::FixedTimeZone(-56)));
+  EXPECT_EQ("+0000|+00:00|+00:00",
+            absl::FormatTime("%z|%:z|%Ez", t, absl::FixedTimeZone(-59)));
+  EXPECT_EQ("-00:00:56", absl::FormatTime("%E*z", t, absl::FixedTimeZone(-56)));
+  EXPECT_EQ("-0001|-00:01|-00:01",
+            absl::FormatTime("%z|%:z|%Ez", t, absl::FixedTimeZone(-60)));
+  EXPECT_EQ("+0530|+05:30|+05:30",
+            absl::FormatTime("%z|%:z|%Ez", t,
+                             absl::FixedTimeZone(5 * 3600 + 30 * 60)));
+  EXPECT_EQ("-0700|-07:00|-07:00",
+            absl::FormatTime("%z|%:z|%Ez", t, absl::FixedTimeZone(-7 * 3600)));
+  EXPECT_EQ("+2400|+24:00|+24:00",
+            absl::FormatTime("%z|%:z|%Ez", t, absl::FixedTimeZone(24 * 3600)));
+  EXPECT_EQ("-2400|-24:00|-24:00",
+            absl::FormatTime("%z|%:z|%Ez", t, absl::FixedTimeZone(-24 * 3600)));
+  // FixedTimeZone clamps offsets with |offset| > 24h to UTC (it does not
+  // produce an unclamped >= 26h offset).
+  EXPECT_EQ("+0000|+00:00|+00:00",
+            absl::FormatTime("%z|%:z|%Ez", t, absl::FixedTimeZone(26 * 3600)));
+  EXPECT_EQ("+0000|+00:00|+00:00",
+            absl::FormatTime("%z|%:z|%Ez", t, absl::FixedTimeZone(-26 * 3600)));
+}
+
+TEST(FormatTime, TimeZoneAbbreviation) {
+  const absl::TimeZone lax =
+      absl::time_internal::LoadTimeZone("America/Los_Angeles");
+  const absl::Time winter =
+      absl::FromCivil(absl::CivilSecond(2026, 1, 15, 9, 8, 7), lax);
+  const absl::Time summer =
+      absl::FromCivil(absl::CivilSecond(2026, 7, 15, 9, 8, 7), lax);
+
+  EXPECT_EQ(
+      "2026-01-15 17:08:07 UTC",
+      absl::FormatTime("%Y-%m-%d %H:%M:%S %Z", winter, absl::UTCTimeZone()));
+  EXPECT_EQ("2026-01-15 09:08:07 PST",
+            absl::FormatTime("%Y-%m-%d %H:%M:%S %Z", winter, lax));
+  EXPECT_EQ("2026-07-15 09:08:07 PDT",
+            absl::FormatTime("%Y-%m-%d %H:%M:%S %Z", summer, lax));
+  EXPECT_EQ("+0530", absl::FormatTime("%Z", winter,
+                                      absl::FixedTimeZone(5 * 3600 + 30 * 60)));
+  EXPECT_EQ("-07",
+            absl::FormatTime("%Z", winter, absl::FixedTimeZone(-7 * 3600)));
+}
+
+TEST(FormatTime, FixedWidthSubsecondsAndAliases) {
+  const absl::TimeZone utc = absl::UTCTimeZone();
+  const absl::Time t =
+      absl::FromCivil(absl::CivilSecond(2026, 7, 4, 13, 5, 9), utc) +
+      absl::Milliseconds(12) + absl::Microseconds(345) +
+      absl::Nanoseconds(678) + absl::Nanoseconds(3) / 4;
+
+  EXPECT_EQ("2026-07-04 13:05:09 T 2026",
+            absl::FormatTime("%F %T %ET %E4Y", t, utc));
+  EXPECT_EQ("09|09.0|09.01|09.012|09.0123|09.01234",
+            absl::FormatTime("%E0S|%E1S|%E2S|%E3S|%E4S|%E5S", t, utc));
+  EXPECT_EQ("09.012345|09.0123456|09.01234567|09.012345678",
+            absl::FormatTime("%E6S|%E7S|%E8S|%E9S", t, utc));
+
+  const absl::Time whole =
+      absl::FromCivil(absl::CivilSecond(2026, 7, 4, 13, 5, 9), utc);
+  EXPECT_EQ("09|09.0|09.000|09.000000|09.000000000",
+            absl::FormatTime("%E0S|%E1S|%E3S|%E6S|%E9S", whole, utc));
+}
+
+TEST(FormatTime, FallbackSpecifiersAndEscaping) {
+  const absl::TimeZone utc = absl::UTCTimeZone();
+  const absl::Time t =
+      absl::FromCivil(absl::CivilSecond(2026, 7, 4, 13, 5, 9), utc) +
+      absl::Milliseconds(12) + absl::Microseconds(345) +
+      absl::Nanoseconds(678) + absl::Nanoseconds(3) / 4;
+
+  // CCTZ-handled fallback specifiers (safe on all platforms).
+  EXPECT_EQ("09.012|09.0123456787", absl::FormatTime("%E03S|%E10S", t, utc));
+  EXPECT_EQ("+00:00:00|+00", absl::FormatTime("%::z|%:::z", t, utc));
+  EXPECT_EQ("01234567875|0123", absl::FormatTime("%E*f|%E4f", t, utc));
+
+  // Escaping and trailing '%'.
+  EXPECT_EQ("%|%%|%2026|%Y|%E4Y|%2026",
+            absl::FormatTime("%%|%%%%|%%%Y|%%Y|%%E4Y|%%%E4Y", t, utc));
+  EXPECT_EQ("%", absl::FormatTime("%", t, utc));
+  EXPECT_EQ("%%", absl::FormatTime("%%%", t, utc));
+  EXPECT_EQ("2026%", absl::FormatTime("%Y%", t, utc));
+  EXPECT_EQ("", absl::FormatTime(std::string_view{}, t, utc));
+}
+
+TEST(FormatTime, EmbeddedNulsAndHighBitBytes) {
+  const absl::TimeZone utc = absl::UTCTimeZone();
+  const absl::Time t =
+      absl::FromCivil(absl::CivilSecond(2026, 7, 4, 13, 5, 9), utc);
+
+  EXPECT_EQ(std::string("a\0"
+                        "2026\0b",
+                        8),
+            absl::FormatTime(std::string_view("a\0%Y\0b", 6), t, utc));
+  EXPECT_EQ(std::string("%\0", 2),
+            absl::FormatTime(std::string_view("%\0", 2), t, utc));
+  EXPECT_EQ(std::string("\x80"
+                        "2026\xfe\xff"),
+            absl::FormatTime("\x80%Y\xfe\xff", t, utc));
+
+#if defined(__linux__) && defined(__GLIBC__)
+  // Formats with unknown specifiers reach strftime(); behavior outside glibc
+  // is undefined (e.g. MSVC UCRT invokes the invalid-parameter handler).
+  EXPECT_EQ(absl::FormatTime("%w" + std::string("%E\0", 3), t, utc).substr(1),
+            absl::FormatTime(std::string_view("%E\0", 3), t, utc));
+  EXPECT_EQ(absl::FormatTime("%w" + std::string("%:\0", 3), t, utc).substr(1),
+            absl::FormatTime(std::string_view("%:\0", 3), t, utc));
+  EXPECT_EQ(absl::FormatTime("%w%\x80%\xff", t, utc).substr(1),
+            absl::FormatTime("%\x80%\xff", t, utc));
+  EXPECT_EQ(absl::FormatTime("%w%E\xff%:\xff", t, utc).substr(1),
+            absl::FormatTime("%E\xff%:\xff", t, utc));
+  EXPECT_EQ(absl::FormatTime("%w%E/S|%E:S|%E3Y|%E*Y", t, utc).substr(1),
+            absl::FormatTime("%E/S|%E:S|%E3Y|%E*Y", t, utc));
+#endif
+}
+
+TEST(FormatTime, FastPathBufferBoundaries) {
+  const absl::TimeZone utc = absl::UTCTimeZone();
+  const absl::Time t =
+      absl::FromCivil(absl::CivilSecond(2026, 7, 4, 13, 5, 9), utc) +
+      absl::Milliseconds(12) + absl::Microseconds(345) +
+      absl::Nanoseconds(678) + absl::Nanoseconds(3) / 4;
+
+  // Format size 128 (accepted) vs 129 (fallback).
+  EXPECT_EQ(std::string(126, 'x') + "2026",
+            absl::FormatTime(std::string(126, 'x') + "%Y", t, utc));
+  EXPECT_EQ(std::string(127, 'x') + "2026",
+            absl::FormatTime(std::string(127, 'x') + "%Y", t, utc));
+
+  // Tight 256-byte fast-path output bound: 18 * "%E*S" + 4 literals has
+  // max_out = 76 + 18 * 10 = 256 (actual output = 18 * 14 + 4 = 256).
+  std::string max_fmt = "xxxx";
+  std::string max_expected = "xxxx";
+  for (int i = 0; i < 18; ++i) {
+    max_fmt += "%E*S";
+    max_expected += "09.01234567875";
+  }
+  EXPECT_EQ(max_expected.size(), 256u);
+  EXPECT_EQ(max_expected, absl::FormatTime(max_fmt, t, utc));
+  EXPECT_EQ("x" + max_expected, absl::FormatTime("x" + max_fmt, t, utc));
+
+  // Transient 9-digit subsecond write near end of the 256-byte stack buffer.
+  std::string tail_fmt = "xxxx";
+  std::string tail_expected = "xxxx";
+  for (int i = 0; i < 17; ++i) {
+    tail_fmt += "%E*S";
+    tail_expected += "09.01234567875";
+  }
+  EXPECT_EQ(tail_expected + "09.0123",
+            absl::FormatTime(tail_fmt + "%E4S", t, utc));
+
+  // 30 * "%F" = 60 B input -> 300 B output (overflows stack buffer, fallback).
+  std::string overflow_fmt;
+  std::string overflow_expected;
+  for (int i = 0; i < 30; ++i) {
+    overflow_fmt += "%F";
+    overflow_expected += "2026-07-04";
+  }
+  EXPECT_EQ(overflow_expected, absl::FormatTime(overflow_fmt, t, utc));
 }
 
 //
