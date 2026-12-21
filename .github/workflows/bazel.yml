@@ -76,7 +76,7 @@ jobs:
     env:
       BAZEL_LLVM: C:\Program Files\LLVM
       MSYS2_ARG_CONV_EXCL: "*"
-      USE_BAZEL_VERSION: 9.x
+      USE_BAZEL_VERSION: 9.3.3
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # 7.0.0
