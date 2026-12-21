@@ -44,6 +44,18 @@
 #include <arm_neon.h>
 #endif
 
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(__riscv_zbb) && \
+    defined(ABSL_IS_LITTLE_ENDIAN)
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 16)
+#define ABSL_INTERNAL_HAVE_RISCV_ZBB 1
+#elif defined(__has_include)
+#if __has_include(<riscv_bitmanip.h>)
+#include <riscv_bitmanip.h>
+#define ABSL_INTERNAL_HAVE_RISCV_ZBB 1
+#endif
+#endif
+#endif
+
 namespace absl {
 ABSL_NAMESPACE_BEGIN
 namespace container_internal {
@@ -477,6 +489,31 @@ struct GroupPortableImpl {
   uint64_t ctrl;
 };
 
+#ifdef ABSL_INTERNAL_HAVE_RISCV_ZBB
+struct GroupRiscvZbbImpl : GroupPortableImpl {
+  explicit GroupRiscvZbbImpl(const ctrl_t* pos) : GroupPortableImpl(pos) {}
+
+  // Exact per-byte match using Zbb orc.b without false positives.
+  // XOR with broadcast hash turns matching bytes into 0x00 and non-matching
+  // bytes into non-zero; orc.b maps 0x00 -> 0x00 and non-zero -> 0xff;
+  // inverting and masking with kMsbs8Bytes yields 0x80 for matching bytes
+  // and 0x00 otherwise, keeping GroupPortableImpl's BitMaskType
+  // (NullifyBitsOnIteration=false) so iteration stays x & (x - 1).
+  BitMaskType Match(h2_t hash) const {
+    constexpr uint64_t lsbs = 0x0101010101010101ULL;
+    const uint64_t x = ctrl ^ (lsbs * hash);
+    uint64_t orcb;
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 16)
+    // GCC <= 16 models __riscv_orc_b_64 as memory-clobbering/throwing.
+    __asm__("orc.b %0, %1" : "=r"(orcb) : "r"(x));
+#else
+    orcb = __riscv_orc_b_64(x);
+#endif
+    return BitMaskType(~orcb & kMsbs8Bytes);
+  }
+};
+#endif  // ABSL_INTERNAL_HAVE_RISCV_ZBB
+
 #ifdef ABSL_INTERNAL_HAVE_SSE2
 using Group = GroupSse2Impl;
 using GroupFullEmptyOrDeleted = GroupSse2Impl;
@@ -490,6 +527,9 @@ using Group = GroupAArch64Impl;
 // It is difficult to make a similar approach beneficial on other architectures
 // such as x86 since they have much lower GPR <-> vector register transfer
 // latency and 16-wide Groups.
+using GroupFullEmptyOrDeleted = GroupPortableImpl;
+#elif defined(ABSL_INTERNAL_HAVE_RISCV_ZBB)
+using Group = GroupRiscvZbbImpl;
 using GroupFullEmptyOrDeleted = GroupPortableImpl;
 #else
 using Group = GroupPortableImpl;
