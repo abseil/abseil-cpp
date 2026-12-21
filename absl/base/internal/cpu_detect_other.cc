@@ -14,11 +14,12 @@
 
 #include "absl/base/internal/cpu_detect.h"  // IWYU pragma: keep
 
-// Fallback for architectures without dedicated SIMD backends (e.g., RISC-V,
-// s390x, LoongArch, MIPS, WebAssembly, or Windows ARM64EC).
+// Fallback for architectures without dedicated SIMD backends (e.g., s390x,
+// LoongArch, MIPS, WebAssembly, or Windows ARM64EC).
 #if !defined(ABSL_INTERNAL_CPU_DETECT_X86) && \
     !defined(ABSL_INTERNAL_CPU_DETECT_ARM) && \
-    !defined(ABSL_INTERNAL_CPU_DETECT_PPC)
+    !defined(ABSL_INTERNAL_CPU_DETECT_PPC) && \
+    !defined(ABSL_INTERNAL_CPU_DETECT_RISCV)
 
 #include "absl/base/config.h"
 

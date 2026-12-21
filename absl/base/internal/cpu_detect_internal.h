@@ -173,6 +173,24 @@ inline void DecodePpcLinuxHwcap(unsigned long hwcap,   // NOLINT(runtime/int)
       vsx && (hwcap2 & kPpcArch207) != 0 && (hwcap2 & kPpcVecCrypto) != 0;
 }
 
+inline void DecodeRiscvLinuxHwprobe(uint64_t ima_ext_0, bool* has_v,
+                                    bool* has_zbc, bool* has_zbkc,
+                                    bool* has_zvbc,
+                                    bool* has_zvkned) noexcept {
+  // Linux uapi/asm/hwprobe.h: RISCV_HWPROBE_KEY_IMA_EXT_0 (key 4).
+  constexpr uint64_t kHwprobeImaV = uint64_t{1} << 2;
+  constexpr uint64_t kHwprobeExtZbc = uint64_t{1} << 7;
+  constexpr uint64_t kHwprobeExtZbkc = uint64_t{1} << 9;
+  constexpr uint64_t kHwprobeExtZvbc = uint64_t{1} << 18;
+  constexpr uint64_t kHwprobeExtZvkned = uint64_t{1} << 21;
+  const bool v = (ima_ext_0 & kHwprobeImaV) != 0;
+  *has_v = v;
+  *has_zbc = (ima_ext_0 & kHwprobeExtZbc) != 0;
+  *has_zbkc = (ima_ext_0 & kHwprobeExtZbkc) != 0;
+  *has_zvbc = v && (ima_ext_0 & kHwprobeExtZvbc) != 0;
+  *has_zvkned = v && (ima_ext_0 & kHwprobeExtZvkned) != 0;
+}
+
 // Returns true if a Darwin `kern.osrelease` string (e.g. "21.3.0") parses as
 // major.minor[.patch] >= (min_major, min_minor).
 bool DarwinKernelVersionAtLeast(const char* release, uint32_t min_major,

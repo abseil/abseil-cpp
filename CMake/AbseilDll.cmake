@@ -19,6 +19,7 @@ set(ABSL_INTERNAL_DLL_FILES
   "base/internal/cpu_detect_internal.h"
   "base/internal/cpu_detect_other.cc"
   "base/internal/cpu_detect_ppc.cc"
+  "base/internal/cpu_detect_riscv.cc"
   "base/internal/cpu_detect_x86.cc"
   "base/internal/cycleclock.cc"
   "base/internal/cycleclock.h"
