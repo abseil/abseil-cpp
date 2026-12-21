@@ -347,6 +347,10 @@ MaxSplits(Delimiter delimiter, int limit) {
 //  std::vector<std::string> v = absl::StrSplit(" a , ,,b,", ',', AllowEmpty());
 //
 //  // v[0] == " a ", v[1] == " ", v[2] == "", v[3] = "b", v[4] == ""
+//
+// Note: Even with `AllowEmpty()`, splitting a `std::string_view` whose
+// `data()` is null (such as `std::string_view()`) returns `{}`. See the
+// warning on `StrSplit()` below.
 struct AllowEmpty {
   bool operator()(std::string_view) const { return true; }
 };
@@ -428,9 +432,11 @@ using EnableSplitIfString =
 //
 // See above for more information on delimiters.
 //
-// By default, empty strings are included in the result set. You can optionally
-// include a third `Predicate` argument to apply a test for whether the
-// resultant element should be included in the result set:
+// By default, empty strings are included in the result set (except that a
+// `std::string_view` with null `data()`, e.g., `std::string_view()`, yields
+// `{}` rather than `{""}`; see the warning below). You can optionally include
+// a third `Predicate` argument to apply a test for whether the resultant
+// element should be included in the result set:
 //
 // Example:
 //
@@ -532,9 +538,10 @@ using EnableSplitIfString =
 //   EXPECT_EQ("", m.find("g")->second);
 //
 // WARNING: Due to a legacy bug that is maintained for backward compatibility,
-// splitting the following empty string_views produces different results:
+// splitting empty inputs produces different results depending on whether
+// `data()` is null, even when `AllowEmpty()` is passed:
 //
-//   absl::StrSplit(std::string_view(""), '-');  // {""}
+//   absl::StrSplit(std::string(), '-');         // {""}
 //   absl::StrSplit(std::string_view(), '-');    // {}, but should be {""}
 //
 // Try not to depend on this distinction because the bug may one day be fixed.
