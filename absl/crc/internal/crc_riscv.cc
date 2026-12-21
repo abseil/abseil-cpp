@@ -13,8 +13,9 @@
 // limitations under the License.
 
 // Runtime dispatch for RISC-V hardware-accelerated CRC32C implementations.
-// Uses scalar Zbc/Zbkc folding (crc_riscv_zbc.cc, based on PR #1986) when
-// supported, falling back to portable CRC32.
+// Prefers vector Zvbc folding (crc_riscv_zvbc.cc) when V + Zvbc are supported,
+// falling back to scalar Zbc/Zbkc folding (crc_riscv_zbc.cc, based on PR
+// #1986), and finally to portable CRC32.
 
 #include <cstddef>
 #include <cstdint>
@@ -83,6 +84,19 @@ class CRC32AcceleratedRISCV final : public CRC32 {
 }  // namespace
 
 CRCImpl* TryNewCRC32AcceleratedRISCV() {
+  if (base_internal::SupportsRiscvZvbc()) {
+    if (base_internal::SupportsRiscvClmul() && HasCrc32cRiscvZvbcZbcKernel() &&
+        HasCrc32cRiscvZbcKernel()) {
+      return new CRC32AcceleratedRISCV<&Crc32cFoldRiscvZvbcZbc,
+                                       &Crc32cExtendByZeroesRiscvZbc,
+                                       &Crc32cUnextendByZeroesRiscvZbc>();
+    }
+    if (HasCrc32cRiscvZvbcKernel()) {
+      return new CRC32AcceleratedRISCV<&Crc32cFoldRiscvZvbc,
+                                       &Crc32cExtendByZeroesRiscvZvbc,
+                                       &Crc32cUnextendByZeroesRiscvZvbc>();
+    }
+  }
   if (base_internal::SupportsRiscvClmul() && HasCrc32cRiscvZbcKernel()) {
     return new CRC32AcceleratedRISCV<&Crc32cFoldRiscvZbc,
                                      &Crc32cExtendByZeroesRiscvZbc,

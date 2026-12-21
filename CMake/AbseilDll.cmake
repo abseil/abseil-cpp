@@ -130,6 +130,7 @@ set(ABSL_INTERNAL_DLL_FILES
   "crc/internal/crc_riscv.cc"
   "crc/internal/crc_riscv_internal.h"
   "crc/internal/crc_riscv_zbc.cc"
+  "crc/internal/crc_riscv_zvbc.cc"
   "crc/internal/crc_x86_arm_combined.cc"
   "crc/internal/non_temporal_arm_intrinsics.h"
   "crc/internal/non_temporal_memcpy.h"
