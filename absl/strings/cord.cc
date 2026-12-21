@@ -878,6 +878,37 @@ const crc_internal::CrcCordState* absl_nullable Cord::MaybeGetCrcCordState()
   return &contents_.tree()->crc()->crc_cord_state;
 }
 
+std::optional<crc_internal::CrcCordState> Cord::TakeCrcCordState() {
+  if (!contents_.is_tree()) {
+    return std::nullopt;
+  }
+  CordRep* tree = contents_.as_tree();
+  if (!tree->IsCrc()) {
+    return std::nullopt;
+  }
+  CordRepCrc* crc_rep = tree->crc();
+  CordRep* child = crc_rep->child;
+  // Reuse kSetExpectedChecksum as the closest Cordz method tag for CRC-node
+  // root transitions.
+  const CordzUpdateScope scope(contents_.cordz_info(),
+                               CordzUpdateTracker::kSetExpectedChecksum);
+  if (crc_rep->refcount.IsOne()) {
+    std::optional<crc_internal::CrcCordState> state(
+        std::in_place, std::move(crc_rep->crc_cord_state));
+    contents_.SetTreeOrEmpty(child, scope);
+    delete crc_rep;
+    return state;
+  }
+  std::optional<crc_internal::CrcCordState> state(std::in_place,
+                                                  crc_rep->crc_cord_state);
+  if (child != nullptr) {
+    CordRep::Ref(child);
+  }
+  contents_.SetTreeOrEmpty(child, scope);
+  CordRep::Unref(crc_rep);
+  return state;
+}
+
 std::optional<uint32_t> Cord::ExpectedChecksum() const {
   if (!contents_.is_tree() || !contents_.tree()->IsCrc()) {
     return std::nullopt;
