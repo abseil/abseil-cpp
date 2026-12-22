@@ -4345,11 +4345,11 @@ class raw_hash_set : public raw_hash_set_base {
   std::pair<slot_type*, bool> find_or_prepare_insert_large(
       absl::type_identity_t<K> key) {
     static_assert(std::is_same_v<K, FindLargeKey<K>>);
-    auto [slot, inserted] = raw_hash_set_base::find_or_prepare_insert_large<
+    auto res = raw_hash_set_base::find_or_prepare_insert_large<
         K, sizeof(slot_type), kIsDefaultAlloc, hasher, HasherOffset(),
         key_equal, EqOffset(), typename PolicyTraits::SlotEq>(
         GetPolicyFunctions(), key);
-    return {to_slot(slot), inserted};
+    return {to_slot(res.first), res.second};
   }
 
   template <class InputIt>
