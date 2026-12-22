@@ -66,6 +66,7 @@ class NullStream {
   NullStream& WithMetadataFrom(const LogEntryType&) {
     return *this;
   }
+  NullStream& WithEncodedStacktrace(std::string_view) { return *this; }
   NullStream& WithPerror() { return *this; }
   template <typename LogSinkType>
   NullStream& ToSinkAlso(LogSinkType*) {
