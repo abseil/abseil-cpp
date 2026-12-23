@@ -123,7 +123,7 @@ class raw_linked_hash_set {
       return Policy::key(*it);
     }
 
-    Fn fn_;
+    ABSL_ATTRIBUTE_NO_UNIQUE_ADDRESS Fn fn_;
 
     friend raw_linked_hash_set;
 

@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <functional>
 #include <iterator>
+#include <list>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -32,6 +33,7 @@
 #include "gtest/gtest.h"
 #include "absl/base/config.h"
 #include "absl/base/internal/exception_testing.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/container/internal/hash_generator_testing.h"
 #include "absl/container/internal/hash_policy_testing.h"
 #include "absl/container/internal/heterogeneous_lookup_testing.h"
@@ -1154,6 +1156,26 @@ TEST(LinkedHashMapTest, HashCountInOptBuilds) {
     EXPECT_LE(src_count, 200);
     EXPECT_LE(dst_count, 200);
   }
+}
+
+TEST(LinkedHashMapTest, EmptyFunctorOptimization) {
+#if defined(_MSC_VER) && (_MSC_VER < 1929 || defined(__clang__))
+  // Older MSVC ignores the attribute, and clang-cl does not optimize nested
+  // empty subobjects.
+  GTEST_SKIP() << "ABSL_ATTRIBUTE_NO_UNIQUE_ADDRESS is not effective here.";
+#else
+  struct ExpectedIntMapLayout {
+    flat_hash_set<void*> set;
+    std::list<std::pair<const int, int>> list;
+  };
+  struct ExpectedStringMapLayout {
+    flat_hash_set<void*> set;
+    std::list<std::pair<const std::string, int>> list;
+  };
+  EXPECT_EQ((sizeof(linked_hash_map<int, int>)), sizeof(ExpectedIntMapLayout));
+  EXPECT_EQ((sizeof(linked_hash_map<std::string, int>)),
+            sizeof(ExpectedStringMapLayout));
+#endif
 }
 
 }  // namespace
