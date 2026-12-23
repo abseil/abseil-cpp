@@ -196,10 +196,9 @@ template <class Policy, class = void>
 
  private:
   template <class Hash, bool kIsAbsl>
-  static size_t hash_slot_fn_non_type_erased(const void* hash_fn, void* slot,
-                                             size_t seed) {
+  static size_t hash_slot_fn_non_type_erased(const void* hash_fn, void* slot) {
     return Policy::apply(
-        HashElement<Hash, kIsAbsl>{*static_cast<const Hash*>(hash_fn), seed},
+        HashElement<Hash, kIsAbsl>{*static_cast<const Hash*>(hash_fn)},
         Policy::element(static_cast<slot_type*>(slot)));
   }
 

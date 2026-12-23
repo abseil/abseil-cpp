@@ -573,25 +573,20 @@ struct map_slot_policy {
 // Useful for usage with policy traits.
 template <class Hash, bool kIsAbsl>
 struct HashElement {
-  HashElement(type_traits_internal::AddConstRefIfExpensiveToCopy<Hash> h,
-              size_t s)
-      : hash(h), seed(s) {}
-
   template <class K, class... Args>
   size_t operator()(const K& key, Args&&...) const {
     if constexpr (kIsAbsl) {
       // TODO(b/384509507): resolve `no header providing
       // "absl::hash_internal::SupportsHashWithSeed" is directly included`.
       // Maybe we should make "internal/hash.h" be a separate library.
-      return absl::hash_internal::HashWithSeed().hash(hash, key, 0) ^ seed;
+      return absl::hash_internal::HashWithSeed().hash(hash, key, 0);
     } else {
       // NOLINTNEXTLINE(clang-diagnostic-sign-conversion)
-      return hash(key) ^ seed;
+      return hash(key);
     }
   }
   ABSL_ATTRIBUTE_NO_UNIQUE_ADDRESS
   type_traits_internal::AddConstRefIfExpensiveToCopy<Hash> hash;
-  size_t seed;
 };
 
 using EncodedHashKey = absl::hash_internal::EncodedHashKey;
@@ -603,9 +598,9 @@ using HashForKeyFn = absl::hash_internal::HashForKeyFn;
 // shared across key types with the same canonical hasher.
 template <class Hash, class Key, bool kIsAbsl, bool kUseCanonical>
 struct HashKey {
-  static size_t GetHash(EncodedHashKey data, size_t seed) {
+  static size_t GetHash(EncodedHashKey data) {
     const auto& self = *data.ToPtr<HashKey>();
-    return HashElement<Hash, kIsAbsl>{self.hash, seed}(self.key);
+    return HashElement<Hash, kIsAbsl>{self.hash}(self.key);
   }
 
   // `data()` and `get_hash_fn()` are passed to type erased functions.
@@ -665,25 +660,24 @@ struct SlotEqFn {
   }
 };
 
-// Type erased function for computing hash of the slot.
-using HashSlotFn = size_t (*)(const void* hash_fn, void* slot, size_t seed);
+// Type erased function for computing the unseeded hash of the slot.
+using HashSlotFn = size_t (*)(const void* hash_fn, void* slot);
 
 // Type erased function to apply `Fn` to data inside of `slot` (or `*slot` if
 // `kDerefSlot` is true). The data is expected to have type `T`.
 template <class Fn, class T, bool kIsAbsl, bool kDerefSlot = false>
-size_t TypeErasedApplyToSlotFn(const void* fn, void* slot, size_t seed) {
+size_t TypeErasedApplyToSlotFn(const void* fn, void* slot) {
   const auto* f = static_cast<const Fn*>(fn);
-  return HashElement<Fn, kIsAbsl>{*f, seed}(DerefSlot<T, kDerefSlot>(slot));
+  return HashElement<Fn, kIsAbsl>{*f}(DerefSlot<T, kDerefSlot>(slot));
 }
 
-// Type erased function to apply `CanonicalHasher` to data inside of `slot` (or
-// `*slot` if `kDerefSlot` is true).
+// Type erased function to apply `CanonicalHasher` (with seed 0) to data inside
+// of `slot` (or `*slot` if `kDerefSlot` is true).
 template <class CanonicalHasher, bool kDerefSlot = false>
-size_t TypeErasedApplyAbslHashToSlotFn(const void*, void* slot, size_t seed) {
+size_t TypeErasedApplyAbslHashToSlotFn(const void*, void* slot) {
   using T = typename CanonicalHasher::KeyType;
   return absl::hash_internal::HashWithSeed().hash(
-             CanonicalHasher(), DerefSlot<T, kDerefSlot>(slot), 0) ^
-         seed;
+      CanonicalHasher(), DerefSlot<T, kDerefSlot>(slot), 0);
 }
 
 template <class Fn, class T, bool kIsAbsl, bool kDerefSlot = false>

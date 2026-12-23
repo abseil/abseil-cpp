@@ -112,7 +112,7 @@ bool H1TopBit(size_t hash) {
 
 size_t HashForKey(const CommonFields& common, EncodedHashKey hasher,
                   HashForKeyFn get_hash) {
-  return get_hash(hasher, 0) ^ common.seed().seed();
+  return ApplySeed(get_hash(hasher), common.seed());
 }
 
 // Returns the offset of the new element after resize from capacity 1 to 3.
@@ -660,7 +660,7 @@ void* DropDeletesWithoutResizeAndPrepareInsert(
       continue;
     }
     if (!IsDeleted(ctrl[i])) continue;
-    const size_t hash = (*hasher)(hash_fn, slot_ptr, common.seed().seed());
+    const size_t hash = ApplySeed((*hasher)(hash_fn, slot_ptr), common.seed());
     const size_t probe_offset = probe_capacity.H1ToOffset(H1(hash));
     const FindInfo target =
         find_first_non_full_from_offset(capacity, ctrl, probe_offset);
@@ -1014,14 +1014,14 @@ void AssertHashEqConsistentImpl(CommonFields& common, const void* hash_fn,
                                 HashSlotFn hash_slot, size_t slot_size,
                                 bool soo_enabled, size_t hash, const void* key,
                                 EqualToKeyFn equal) {
-  const size_t seed = common.seed().seed();
+  const PerTableSeed seed = common.seed();
 
   const auto assert_consistent = [&](const ctrl_t*, void* slot) {
     const bool is_key_equal = equal(&common, key, slot);
     if (!is_key_equal) return;
 
     [[maybe_unused]] const bool is_hash_equal =
-        hash == hash_slot(hash_fn, slot, seed);
+        hash == ApplySeed(hash_slot(hash_fn, slot), seed);
     assert((!is_key_equal || is_hash_equal) &&
            "eq(k1, k2) must imply that hash(k1) == hash(k2). "
            "hash/eq functors are inconsistent.");
@@ -1056,7 +1056,7 @@ ABSL_ATTRIBUTE_NOINLINE size_t FindNewPositionsAndTransferSlotsLarge(
 
   const void* const hash_fn = policy.hash_fn(common);
   const HashSlotFn hash_slot = policy.hash_slot;
-  const size_t seed = common.seed().seed();
+  const PerTableSeed seed = common.seed();
   const size_t slot_size =
       kFixedSlotSize != 0 ? kFixedSlotSize : policy.slot_size;
   [[maybe_unused]] const TransferNFn transfer_n = policy.transfer_n;
@@ -1067,7 +1067,7 @@ ABSL_ATTRIBUTE_NOINLINE size_t FindNewPositionsAndTransferSlotsLarge(
   IterateOverFullSlotsImpl(
       old_ctrl, old_slots, old_size, slot_size,
       [&](const ctrl_t*, void* src_slot) {
-        const size_t hash = hash_slot(hash_fn, src_slot, seed);
+        const size_t hash = ApplySeed(hash_slot(hash_fn, src_slot), seed);
         const size_t offset = new_probe_cap.H1ToOffset(H1(hash));
         size_t dst_offset;
         if (const auto mask =
@@ -1148,8 +1148,8 @@ size_t FindNewPositionsAndTransferSlots(
   }
   if (ABSL_PREDICT_FALSE(IsSmallCapacity(old_capacity))) {
     ABSL_SWISSTABLE_ASSERT(old_size == 1);
-    const size_t hash = policy.hash_slot(policy.hash_fn(common), old_slots,
-                                         common.seed().seed());
+    const size_t hash = ApplySeed(
+        policy.hash_slot(policy.hash_fn(common), old_slots), common.seed());
     size_t offset = ProbeCapacity(new_capacity).H1ToOffset(H1(hash));
     if (ABSL_PREDICT_FALSE(offset == new_capacity)) offset = 0;
     ABSL_SWISSTABLE_ASSERT(IsEmpty(new_ctrl[offset]));
@@ -1593,9 +1593,10 @@ void* Grow1To3AndPrepareInsert(CommonFields& common,
   }
   const size_t new_hash = HashForKey(common, hasher, get_hash);
   h2_t new_h2 = H2(new_hash);
-  // Seed bits do not overlap H2, so `seed = 0` gives the same `H2(orig_hash)`.
-  size_t orig_hash = policy.hash_slot(policy.hash_fn(common),
-                                      common.single_non_soo_slot(), /*seed=*/0);
+  // Seed bits do not overlap H2, so `common.seed()` does not affect
+  // `H2(orig_hash)`.
+  size_t orig_hash =
+      policy.hash_slot(policy.hash_fn(common), common.single_non_soo_slot());
   size_t offset = Resize1To3NewOffset(new_hash);
   ctrl_t* new_ctrl =
       static_cast<ctrl_t*>(new_slots) - NumControlBytes(kNewCapacity);
@@ -2183,9 +2184,9 @@ void* GrowSooTableToNextCapacityAndPrepareInsert(
   common.generate_new_seed(/*has_infoz=*/false);
   // Seed bits do not overlap H2; apply `common.seed()` after
   // `AllocBackingArray` so only one hash value stays live across calls.
-  const size_t unseeded_new_hash = get_hash(hasher, 0);
-  const h2_t soo_slot_h2 = H2(
-      policy.hash_slot(policy.hash_fn(common), common.soo_data(), /*seed=*/0));
+  const size_t unseeded_new_hash = get_hash(hasher);
+  const h2_t soo_slot_h2 =
+      H2(policy.hash_slot(policy.hash_fn(common), common.soo_data()));
 
   // Since the table is not empty, it will not be sampled.
   // The decision to sample was already made during the first insertion.
@@ -2208,7 +2209,7 @@ void* GrowSooTableToNextCapacityAndPrepareInsert(
   common.set_size(2);
   common.maybe_increment_generation_on_insert();
 
-  const size_t new_hash = unseeded_new_hash ^ common.seed().seed();
+  const size_t new_hash = ApplySeed(unseeded_new_hash, common.seed());
   const size_t offset = Resize1To3NewOffset(new_hash);
   InitializeThreeElementsControlBytes(soo_slot_h2, H2(new_hash), offset,
                                       new_ctrl);
@@ -2341,14 +2342,14 @@ void Copy(CommonFields& common, const PolicyFunctions& __restrict policy,
   size_t offset = cap;
   const void* hash_fn = policy.hash_fn(common);
   auto hasher = policy.hash_slot;
-  const size_t seed = common.seed().seed();
+  const PerTableSeed seed = common.seed();
   void* target_slot_array = common.slot_array(cap);
   IterateOverFullSlotsImpl(
       other.control(), other.slot_array(other_cap), size, slot_size,
       [&](const ctrl_t*, void* that_slot) {
         // The table is guaranteed to be empty, so we can do faster than
         // a full `insert`.
-        const size_t hash = (*hasher)(hash_fn, that_slot, seed);
+        const size_t hash = ApplySeed((*hasher)(hash_fn, that_slot), seed);
         ctrl_t* ctrl = common.control();
         FindInfo target = find_first_non_full(cap, ctrl, hash);
         offset = target.offset;

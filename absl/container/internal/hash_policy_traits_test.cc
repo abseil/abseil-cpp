@@ -125,8 +125,8 @@ TEST(HashTest, PolicyNoHashFn_get_hash_slot_fn) {
       hash_policy_traits<PolicyNoHashFn>::get_hash_slot_fn<Hash,
                                                            /*kIsAbsl=*/false>();
   EXPECT_NE(fn, nullptr);
-  EXPECT_EQ(fn(&hasher, &value, 100),
-            (HashElement<Hash, /*kIsAbsl=*/false>(hasher, 100)(value)));
+  EXPECT_EQ(fn(&hasher, &value),
+            (HashElement<Hash, /*kIsAbsl=*/false>{hasher}(value)));
   EXPECT_EQ(apply_called_count, 1);
 }
 
@@ -140,8 +140,8 @@ TEST(HashTest, PolicyCustomHashFn_get_hash_slot_fn) {
       Hash, /*kIsAbsl=*/false>();
   EXPECT_EQ(fn,
             (PolicyCustomHashFn::get_hash_slot_fn<Hash, /*kIsAbsl=*/false>()));
-  EXPECT_EQ(fn(&hasher, &value, 100),
-            (HashElement<Hash, /*kIsAbsl=*/false>(hasher, 100)(value)));
+  EXPECT_EQ(fn(&hasher, &value),
+            (HashElement<Hash, /*kIsAbsl=*/false>{hasher}(value)));
   EXPECT_EQ(apply_called_count, 0);
 }
 

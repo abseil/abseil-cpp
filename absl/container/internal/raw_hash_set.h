@@ -633,6 +633,11 @@ class PerTableSeed {
   const size_t seed_;
 };
 
+// Applies the per-table `seed` to an unseeded `hash`.
+inline size_t ApplySeed(size_t hash, PerTableSeed seed) {
+  return hash ^ seed.seed();
+}
+
 // Stored the information regarding number of slots we can still fill
 // without needing to rehash.
 //
@@ -2287,7 +2292,7 @@ struct PolicyFunctions {
   uint32_t slot_size;
   uint32_t hasher_offset;
 
-  // Returns the hash of the pointed-to slot.
+  // Returns the unseeded hash of the pointed-to slot.
   HashSlotFn hash_slot;
 
   // Transfers the contents of `count` slots from src_slot to dst_slot.
@@ -2827,9 +2832,8 @@ class raw_hash_set_base {
     // Compute the unseeded hash before loading `common().seed()` so the seed is
     // not kept live across out-of-line hash calls and shares the `inline_data_`
     // load with `capacity_impl()`.
-    const size_t unseeded =
-        HashElement<Hash, Params::kIsAbsl>{hash_ref, 0}(key);
-    return unseeded ^ common().seed().seed();
+    const size_t unseeded = HashElement<Hash, Params::kIsAbsl>{hash_ref}(key);
+    return ApplySeed(unseeded, common().seed());
   }
 
   template <class Key, size_t kSlotSize, bool kIsDefaultAlloc, class Hash,
