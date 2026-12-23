@@ -43,6 +43,7 @@
 #include "absl/container/internal/unordered_map_lookup_test.h"
 #include "absl/container/internal/unordered_map_members_test.h"
 #include "absl/container/internal/unordered_map_modifiers_test.h"
+#include "absl/hash/hash.h"
 
 namespace absl {
 ABSL_NAMESPACE_BEGIN
@@ -1176,6 +1177,111 @@ TEST(LinkedHashMapTest, EmptyFunctorOptimization) {
   EXPECT_EQ((sizeof(linked_hash_map<std::string, int>)),
             sizeof(ExpectedStringMapLayout));
 #endif
+}
+
+struct HashStateTrackedKey {
+  int value;
+  int* mixing_count;
+  int* standalone_count;
+
+  bool operator==(const HashStateTrackedKey& other) const {
+    return value == other.value;
+  }
+
+  template <typename H>
+  friend H AbslHashValue(H h, const HashStateTrackedKey& k) {
+    if constexpr (std::is_same_v<H, absl::hash_internal::MixingHashState>) {
+      ++(*k.mixing_count);
+    } else if constexpr (std::is_same_v<
+                             H,
+                             absl::hash_internal::StandaloneMixingHashState>) {
+      ++(*k.standalone_count);
+    }
+    return H::combine(std::move(h), k.value);
+  }
+};
+
+struct HashStateTrackedKeyView {
+  int value;
+  int* mixing_count;
+  int* standalone_count;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const HashStateTrackedKeyView& k) {
+    if constexpr (std::is_same_v<H, absl::hash_internal::MixingHashState>) {
+      ++(*k.mixing_count);
+    } else if constexpr (std::is_same_v<
+                             H,
+                             absl::hash_internal::StandaloneMixingHashState>) {
+      ++(*k.standalone_count);
+    }
+    return H::combine(std::move(h), k.value);
+  }
+};
+
+struct HashStateTrackedKeyEq {
+  using is_transparent = void;
+  bool operator()(const HashStateTrackedKey& a,
+                  const HashStateTrackedKey& b) const {
+    return a.value == b.value;
+  }
+  bool operator()(const HashStateTrackedKey& a,
+                  const HashStateTrackedKeyView& b) const {
+    return a.value == b.value;
+  }
+  bool operator()(const HashStateTrackedKeyView& a,
+                  const HashStateTrackedKey& b) const {
+    return a.value == b.value;
+  }
+};
+
+TEST(LinkedHashMapTest, UsesHashWithSeedForStandardAbslHashers) {
+  {
+    int mixing = 0;
+    int standalone = 0;
+    linked_hash_map<HashStateTrackedKey, int> map;
+    map.reserve(10);
+    HashStateTrackedKey key{42, &mixing, &standalone};
+    map.emplace(key, 1);
+    EXPECT_TRUE(map.contains(key));
+    EXPECT_GT(mixing, 0);
+    EXPECT_EQ(standalone, 0);
+
+    (void)map.hash_function()(key);
+    EXPECT_EQ(standalone, 1);
+  }
+  {
+    int mixing = 0;
+    int standalone = 0;
+    linked_hash_map<
+        HashStateTrackedKey, int,
+        absl::TransparentHash<HashStateTrackedKey, HashStateTrackedKeyView>,
+        HashStateTrackedKeyEq>
+        map;
+    map.reserve(10);
+    HashStateTrackedKey key{42, &mixing, &standalone};
+    HashStateTrackedKeyView view{42, &mixing, &standalone};
+    map.emplace(key, 1);
+    EXPECT_TRUE(map.contains(view));
+    EXPECT_GT(mixing, 0);
+    EXPECT_EQ(standalone, 0);
+  }
+  {
+    struct CustomHash {
+      size_t operator()(const HashStateTrackedKey& k) const {
+        return absl::Hash<HashStateTrackedKey>{}(k);
+      }
+    };
+    int mixing = 0;
+    int standalone = 0;
+    linked_hash_map<HashStateTrackedKey, int, CustomHash> map;
+    map.reserve(10);
+    HashStateTrackedKey key{42, &mixing, &standalone};
+    map.emplace(key, 1);
+    EXPECT_TRUE(map.contains(key));
+    EXPECT_EQ(mixing, 0);
+    EXPECT_GT(standalone, 0);
+  }
 }
 
 }  // namespace

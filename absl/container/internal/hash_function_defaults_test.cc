@@ -29,6 +29,7 @@
 #include "absl/base/config.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/hash_container_defaults.h"
 #include "absl/hash/hash.h"
 #include "absl/random/random.h"
 #include "absl/strings/cord.h"
@@ -668,6 +669,31 @@ size_t Hash(const T& v) {
 
 TEST(Delegate, HashDispatch) {
   EXPECT_EQ(Hash(kStd), Hash(Hashable<kStd>()));
+}
+
+TEST(IsAbslHash, Works) {
+  struct TypeWithDefaultStringHash {
+    using absl_container_hash = DefaultHashContainerHash<std::string_view>;
+  };
+  struct CustomHash {
+    size_t operator()(int x) const { return static_cast<size_t>(x); }
+  };
+
+  EXPECT_TRUE((IsAbslHash<absl::Hash<int>, int>()));
+  EXPECT_TRUE((IsAbslHash<hash_default_hash<int>, int>()));
+  EXPECT_TRUE((IsAbslHash<absl::Hash<int>, const int>()));
+  EXPECT_TRUE((IsAbslHash<hash_default_hash<int>, const int>()));
+  EXPECT_TRUE((IsAbslHash<hash_default_hash<std::string>, std::string>()));
+  EXPECT_TRUE((IsAbslHash<hash_default_hash<std::wstring>, std::wstring>()));
+  EXPECT_TRUE((IsAbslHash<hash_default_hash<int*>, int*>()));
+  EXPECT_TRUE((IsAbslHash<hash_default_hash<std::unique_ptr<int>>,
+                          std::unique_ptr<int>>()));
+  EXPECT_TRUE((IsAbslHash<absl::TransparentHash<int, int64_t>, int>()));
+  EXPECT_FALSE((IsAbslHash<hash_default_hash<TypeWithAbslContainerHash>,
+                           TypeWithAbslContainerHash>()));
+  EXPECT_TRUE((IsAbslHash<hash_default_hash<TypeWithDefaultStringHash>,
+                          TypeWithDefaultStringHash>()));
+  EXPECT_FALSE((IsAbslHash<CustomHash, int>()));
 }
 
 }  // namespace

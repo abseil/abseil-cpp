@@ -551,6 +551,7 @@ absl_cc_test(
     absl::flat_hash_map
     absl::flat_hash_set
     absl::hash
+    absl::hash_container_defaults
     absl::hash_function_defaults
     absl::random_random
     absl::string_view
@@ -1145,6 +1146,8 @@ absl_cc_library(
     absl::container_common
     absl::core_headers
     absl::flat_hash_set
+    absl::hash
+    absl::hash_function_defaults
   PUBLIC
 )
 
@@ -1219,6 +1222,7 @@ absl_cc_test(
     absl::config
     absl::exception_testing
     absl::flat_hash_set
+    absl::hash
     absl::hash_generator_testing
     absl::hash_policy_testing
     absl::heterogeneous_lookup_testing

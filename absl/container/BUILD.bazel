@@ -509,6 +509,7 @@ cc_test(
     deps = [
         ":flat_hash_map",
         ":flat_hash_set",
+        ":hash_container_defaults",
         ":hash_function_defaults",
         "//absl/base:config",
         "//absl/hash",
@@ -1348,8 +1349,10 @@ cc_library(
     deps = [
         ":common",
         ":flat_hash_set",
+        ":hash_function_defaults",
         "//absl/base:config",
         "//absl/base:core_headers",
+        "//absl/hash",
     ],
 )
 
@@ -1439,6 +1442,7 @@ cc_test(
         ":unordered_map_modifiers_test",
         "//absl/base:config",
         "//absl/base:exception_testing",
+        "//absl/hash",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],
