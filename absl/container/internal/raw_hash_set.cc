@@ -214,15 +214,60 @@ FindInfo find_first_non_full_from_offset(size_t cap, const ctrl_t* ctrl,
   return {seq.offset(mask.LowestBitSet()), seq.index()};
 }
 
-// Cold fallback after the initial group at `offset` was found full.
-ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE FindInfo
-find_first_non_full_after_first_group(ProbeCapacity probe_capacity,
-                                      const ctrl_t* ctrl, size_t offset) {
-  auto seq = probe_from_offset(probe_capacity, offset);
+// Copies the leading control bytes into the cloned tail past the sentinel,
+// clamping the length for single-group tables.
+inline void CopyClonedCtrlBytes(size_t capacity, ctrl_t* ctrl) {
+  ABSL_SWISSTABLE_ASSERT(!IsSmallCapacity(capacity));
+  std::memcpy(ctrl + capacity + 1, ctrl,
+              (std::min)(capacity, NumClonedBytes()));
+}
+
+// Cold fallback when the first group is full.
+ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE size_t
+FindTransferSlotCold(ProbeCapacity probe_cap, ctrl_t* ctrl, size_t offset,
+                     size_t& total_probe_length) {
+  const size_t cap = probe_cap.capacity();
+  // A table with a single group always has an empty slot in the first group.
+  ABSL_SWISSTABLE_ASSERT(!is_single_group(cap));
+  ABSL_ASSUME(cap >= Group::kWidth);
+  CopyClonedCtrlBytes(cap, ctrl);
+  auto seq = probe_from_offset(probe_cap, offset);
   seq.next();
-  auto mask =
-      probe_till_first_non_full_group(ctrl, seq, probe_capacity.capacity());
-  return {seq.offset(mask.LowestBitSet()), seq.index()};
+  const auto mask = probe_till_first_non_full_group(ctrl, seq, cap);
+  total_probe_length += seq.index();
+  return seq.offset(mask.LowestBitSet());
+}
+
+// Finds an empty slot for transfer starting at the given offset without relying
+// on the cloned tail being mirrored.
+inline size_t FindTransferSlot(ProbeCapacity probe_cap, ctrl_t* ctrl,
+                               size_t offset, size_t& total_probe_length) {
+  const auto first = GroupFullEmptyOrDeleted(ctrl + offset).MaskEmpty();
+  if (ABSL_PREDICT_TRUE(first)) {
+    const size_t dst = offset + first.LowestBitSet();
+    if (ABSL_PREDICT_TRUE(dst < probe_cap.capacity())) return dst;
+    // The group wraps, and its slots before the end are full.
+    const auto wrapped = GroupFullEmptyOrDeleted(ctrl).MaskEmpty();
+    if (wrapped) {
+      const size_t wrapped_dst = wrapped.LowestBitSet();
+      const size_t limit = offset + Group::kWidth - probe_cap.num_positions();
+      if (wrapped_dst < limit) return wrapped_dst;
+    }
+  }
+  return FindTransferSlotCold(probe_cap, ctrl, offset, total_probe_length);
+}
+
+// Fallback when the single-byte guess is occupied. Finds an empty slot without
+// relying on the cloned tail being mirrored and stores the new control byte.
+ABSL_ATTRIBUTE_NOINLINE size_t
+FindAndSetTransferSlot(ProbeCapacity probe_cap, ctrl_t* ctrl, size_t offset,
+                       h2_t h2, size_t& total_probe_length) {
+  const size_t dst =
+      FindTransferSlot(probe_cap, ctrl, offset, total_probe_length);
+  ABSL_SWISSTABLE_ASSERT(dst < probe_cap.capacity());
+  ABSL_SWISSTABLE_ASSERT(IsEmpty(ctrl[dst]));
+  ctrl[dst] = static_cast<ctrl_t>(h2);
+  return dst;
 }
 
 // Probes an array of control bits using a probe sequence derived from `hash`,
@@ -1040,9 +1085,81 @@ void AssertHashEqConsistentImpl(CommonFields& common, const void* hash_fn,
 
 namespace {
 
-// Hot transfer loop for large-to-large resize and rehash. Scans `old_ctrl` via
-// `IterateOverFullSlotsImpl`, probes the first destination group directly with
-// `MaskEmpty()`, and specializes common relocatable slot sizes.
+// Sliding one-sided bitmask of recently filled destination slots. A clear bit
+// means the slot is definitely full. A set bit means unknown, so forgetting
+// slots on a slide is always safe.
+class FilledSlotsWindow {
+ public:
+  explicit FilledSlotsWindow(size_t capacity)
+      // When the table and its sentinel fit in one word, keep the window pinned
+      // at zero: the sentinel is never marked full, so its bit stays set and
+      // stops the scan inside the word. Otherwise leave room for a full group
+      // so every candidate bit stays inside the word.
+      : max_relative_offset_(capacity < kBits ? kBits - 1
+                                              : kBits - Group::kWidth) {}
+
+  // Checks one candidate slot in the first group starting at the given offset,
+  // sliding the window if needed. When the candidate is empty, marks it full,
+  // writes its index to the output parameter, and returns true.
+  ABSL_ATTRIBUTE_ALWAYS_INLINE bool TryClaimFirstEmpty(const ctrl_t* ctrl,
+                                                       size_t offset,
+                                                       size_t& dst_offset) {
+    size_t relative_offset = offset - base_;
+    if (ABSL_PREDICT_FALSE(relative_offset > max_relative_offset_)) {
+      // Leave room behind the offset for elements arriving out of order.
+      const size_t shift = relative_offset - kLookback;
+      // If the offset moved behind or too far ahead of the window, reset the
+      // mask so all slots are treated as potentially empty.
+      maybe_empty_ = shift < kBits ? ~(~maybe_empty_ >> shift) : ~size_t{0};
+      base_ += shift;
+      relative_offset = kLookback;
+    }
+    // The forced bit keeps the guess in the first group. If the whole group is
+    // known to be full, the guess is a full slot and is rejected below.
+    const size_t index_in_group =
+        TrailingZeros((maybe_empty_ >> relative_offset) | kLastGroupBit);
+    dst_offset = offset + index_in_group;
+    if (ABSL_PREDICT_TRUE(IsEmpty(ctrl[dst_offset]))) {
+      MarkBitFull(relative_offset + index_in_group);
+      return true;
+    }
+    return false;
+  }
+
+  // Marks a slot as full if it lies inside the current window.
+  ABSL_ATTRIBUTE_ALWAYS_INLINE void MarkFullIfInWindow(size_t offset) {
+    const size_t relative_offset = offset - base_;
+    if (relative_offset < kBits) {
+      MarkBitFull(relative_offset);
+    }
+  }
+
+ private:
+  static constexpr size_t kBits = sizeof(size_t) * 8;
+  static_assert(kBits >= 2 * Group::kWidth);
+  static constexpr size_t kLookback = (kBits - Group::kWidth) / 2;
+  static constexpr size_t kLastGroupBit = size_t{1} << (Group::kWidth - 1);
+
+  ABSL_ATTRIBUTE_ALWAYS_INLINE void MarkBitFull(size_t bit) {
+    ABSL_SWISSTABLE_ASSERT(bit < kBits);
+    maybe_empty_ &= ~(size_t{1} << bit);
+  }
+
+  // Largest offset relative to the window base that can be queried without
+  // sliding. Because subtraction is unsigned, offsets before the window base
+  // wrap around and also exceed this bound.
+  const size_t max_relative_offset_;
+  size_t base_ = 0;
+  size_t maybe_empty_ = ~size_t{0};
+};
+
+// Hot transfer loop for large-to-large resize and rehash, specialized for
+// common relocatable slot sizes. Callers must mirror the cloned tail
+// afterwards.
+//
+// Loading a whole group that overlaps just-written control bytes stalls on
+// store forwarding. A bitmask remembers nearby slots that were already filled,
+// so usually a single-byte load is enough to confirm the first empty slot.
 template <size_t kFixedSlotSize, bool kRelocatable>
 ABSL_ATTRIBUTE_NOINLINE size_t FindNewPositionsAndTransferSlotsLarge(
     CommonFields& __restrict common, const PolicyFunctions& __restrict policy,
@@ -1062,26 +1179,25 @@ ABSL_ATTRIBUTE_NOINLINE size_t FindNewPositionsAndTransferSlotsLarge(
   const ProbeCapacity new_probe_cap(new_capacity);
   void* const new_slots = new_ctrl + NumControlBytesForLargeTable(new_capacity);
 
+  FilledSlotsWindow filled(new_capacity);
   size_t total_probe_length = 0;
   IterateOverFullSlotsImpl(
       old_ctrl, old_slots, old_size, slot_size,
       [&](const ctrl_t*, void* src_slot) {
         const size_t hash = hash_slot(hash_fn, src_slot, seed);
         const size_t offset = new_probe_cap.H1ToOffset(H1(hash));
+        const h2_t h2 = H2(hash);
         size_t dst_offset;
-        if (const auto mask =
-                GroupFullEmptyOrDeleted(new_ctrl + offset).MaskEmpty();
-            ABSL_PREDICT_TRUE(mask)) {
-          dst_offset = new_probe_cap.Wrap(offset + mask.LowestBitSet());
+        if (ABSL_PREDICT_TRUE(
+                filled.TryClaimFirstEmpty(new_ctrl, offset, dst_offset))) {
+          new_ctrl[dst_offset] = static_cast<ctrl_t>(h2);
         } else {
-          const FindInfo target = find_first_non_full_after_first_group(
-              new_probe_cap, new_ctrl, offset);
-          dst_offset = target.offset;
-          total_probe_length += target.probe_length;
+          dst_offset = FindAndSetTransferSlot(new_probe_cap, new_ctrl, offset,
+                                              h2, total_probe_length);
+          filled.MarkFullIfInWindow(dst_offset);
         }
-        ABSL_SWISSTABLE_ASSERT(IsEmpty(new_ctrl[dst_offset]));
-        SetCtrl(new_capacity, new_ctrl, dst_offset, H2(hash), slot_size);
         void* const dst_slot = SlotAddress(new_slots, dst_offset, slot_size);
+        SanitizerUnpoisonMemoryRegion(dst_slot, slot_size);
         if constexpr (kRelocatable) {
           std::memcpy(dst_slot, src_slot, slot_size);
         } else {
@@ -1092,7 +1208,8 @@ ABSL_ATTRIBUTE_NOINLINE size_t FindNewPositionsAndTransferSlotsLarge(
 }
 
 // Dispatches large-to-large transfer to the appropriate slot-size
-// specialization. Returns the total probe length.
+// specialization. Returns the total probe length. Callers must mirror the
+// cloned tail afterwards.
 size_t FindNewPositionsAndTransferSlotsLargeDispatch(
     CommonFields& common, const PolicyFunctions& __restrict policy,
     const ctrl_t* old_ctrl, void* old_slots, size_t old_size,
@@ -1158,8 +1275,11 @@ size_t FindNewPositionsAndTransferSlots(
               old_slots, 1);
     return 0;
   }
-  return FindNewPositionsAndTransferSlotsLargeDispatch(
-      common, policy, old_ctrl, old_slots, old_size, new_ctrl);
+  const size_t total_probe_length =
+      FindNewPositionsAndTransferSlotsLargeDispatch(
+          common, policy, old_ctrl, old_slots, old_size, new_ctrl);
+  CopyClonedCtrlBytes(new_capacity, new_ctrl);
+  return total_probe_length;
 }
 
 ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void ReportGrowthToInfozImpl(
@@ -1699,6 +1819,7 @@ void* GrowToNextCapacityAndPrepareInsert(
     ResetCtrl(new_capacity, new_ctrl, new_slots, slot_size);
     total_probe_length = FindNewPositionsAndTransferSlotsLargeDispatch(
         common, policy, old_ctrl, old_slots, old_size, new_ctrl);
+    CopyClonedCtrlBytes(new_capacity, new_ctrl);
     find_info = find_first_non_full(new_capacity, new_ctrl, new_hash);
     SetCtrl(new_capacity, new_ctrl, find_info.offset, new_h2, slot_size);
   }
