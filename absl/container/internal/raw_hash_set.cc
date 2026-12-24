@@ -215,12 +215,10 @@ FindInfo find_first_non_full_from_offset(size_t cap, const ctrl_t* ctrl,
   return {seq.offset(mask.LowestBitSet()), seq.index()};
 }
 
-// Cold fallback after the initial group at `offset` was found full.
-ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE FindInfo
-find_first_non_full_after_first_group(ProbeCapacity probe_capacity,
-                                      const ctrl_t* ctrl, size_t offset) {
+// Fallback when the single-byte guess is occupied.
+ABSL_ATTRIBUTE_NOINLINE FindInfo find_first_non_full_for_transfer(
+    ProbeCapacity probe_capacity, const ctrl_t* ctrl, size_t offset) {
   auto seq = probe_from_offset(probe_capacity, offset);
-  seq.next();
   auto mask =
       probe_till_first_non_full_group(ctrl, seq, probe_capacity.capacity());
   return {seq.offset(mask.LowestBitSet()), seq.index()};
@@ -1041,9 +1039,84 @@ void AssertHashEqConsistentImpl(CommonFields& common, const void* hash_fn,
 
 namespace {
 
-// Hot transfer loop for large-to-large resize and rehash. Scans `old_ctrl` via
-// `IterateOverFullSlotsImpl`, probes the first destination group directly with
-// `MaskEmpty()`, and specializes common relocatable slot sizes.
+// Sliding one-sided bitmask of recently filled destination slots. A clear bit
+// means the slot is definitely full. A set bit means unknown, so forgetting
+// slots on a slide is always safe.
+class FilledSlotsWindow {
+ public:
+  // Checks one candidate slot in the first group starting at the given offset,
+  // sliding the window if needed. When the candidate is empty, marks it full,
+  // writes its index to the output parameter, and returns true.
+  ABSL_ATTRIBUTE_ALWAYS_INLINE bool TryClaimFirstEmpty(const ctrl_t* ctrl,
+                                                       size_t offset,
+                                                       size_t& dst_offset) {
+    size_t relative_offset = offset - base_;
+    if (ABSL_PREDICT_FALSE(relative_offset > kMaxRelativeOffset)) {
+      // Leave room behind the offset for elements arriving out of order.
+      const size_t shift = relative_offset - kLookback;
+      // If the offset moved behind or too far ahead of the window, reset the
+      // mask so all slots are treated as potentially empty.
+      maybe_empty_mask_ =
+          shift < kBits ? ~(~maybe_empty_mask_ >> shift) : ~size_t{0};
+      base_ += shift;
+      relative_offset = kLookback;
+    }
+    // The forced bit keeps the guess in the first group. If the whole group is
+    // known to be full, the guess is a full slot and is rejected below.
+    const size_t index_in_group =
+        TrailingZeros((maybe_empty_mask_ >> relative_offset) | kLastGroupBit);
+    // The sentinel byte at capacity is never marked full, so its bit remains
+    // set in the mask and stops the scan at or before capacity, where the
+    // emptiness check rejects it. Never clearing bits on the non-empty path
+    // preserves this invariant so the candidate cannot step into the cloned
+    // tail.
+    dst_offset = offset + index_in_group;
+    if (ABSL_PREDICT_TRUE(IsEmpty(ctrl[dst_offset]))) {
+      MarkBitFull(relative_offset + index_in_group);
+      return true;
+    }
+    return false;
+  }
+
+  // Marks a slot as full if it lies inside the current window.
+  ABSL_ATTRIBUTE_ALWAYS_INLINE void MarkFullIfInWindow(size_t offset) {
+    const size_t relative_offset = offset - base_;
+    if (relative_offset < kBits) {
+      MarkBitFull(relative_offset);
+    }
+  }
+
+ private:
+  static constexpr size_t kBits = sizeof(size_t) * 8;
+  static_assert(kBits >= 2 * Group::kWidth);
+  // Largest offset relative to the window base that leaves room for a full
+  // group inside the mask without sliding. Because subtraction is unsigned,
+  // offsets before the window base wrap around and also exceed this bound.
+  static constexpr size_t kMaxRelativeOffset = kBits - Group::kWidth;
+  static constexpr size_t kLookback = kMaxRelativeOffset / 2;
+  static constexpr size_t kLastGroupBit = size_t{1} << (Group::kWidth - 1);
+
+  ABSL_ATTRIBUTE_ALWAYS_INLINE void MarkBitFull(size_t bit) {
+    ABSL_SWISSTABLE_ASSERT(bit < kBits);
+    maybe_empty_mask_ &= ~(size_t{1} << bit);
+  }
+
+  // Destination slot index corresponding to bit 0 of the window mask.
+  size_t base_ = 0;
+  // Bitmask over slots starting at the window base, where 0 means definitely
+  // full and 1 means unknown. Storing 1 for potentially empty slots avoids a
+  // bitwise NOT before scanning for the lowest set bit, giving a faster hot
+  // path than the inverted representation.
+  size_t maybe_empty_mask_ = ~size_t{0};
+};
+
+// Hot transfer loop for large-to-large resize and rehash, specialized for
+// common relocatable slot sizes.
+//
+// Loading a whole group that overlaps just-written control bytes stalls on
+// store forwarding. FilledSlotsWindow bitmask remembers nearby slots that were
+// already filled, so usually a single-byte load is enough to confirm the first
+// empty slot.
 template <size_t kFixedSlotSize, bool kRelocatable>
 ABSL_ATTRIBUTE_NOINLINE size_t FindNewPositionsAndTransferSlotsLarge(
     CommonFields& __restrict common, const PolicyFunctions& __restrict policy,
@@ -1063,6 +1136,7 @@ ABSL_ATTRIBUTE_NOINLINE size_t FindNewPositionsAndTransferSlotsLarge(
   const ProbeCapacity new_probe_cap(new_capacity);
   void* const new_slots = new_ctrl + NumControlBytesForLargeTable(new_capacity);
 
+  FilledSlotsWindow filled;
   size_t total_probe_length = 0;
   IterateOverFullSlotsImpl(
       old_ctrl, old_slots, old_size, slot_size,
@@ -1070,15 +1144,13 @@ ABSL_ATTRIBUTE_NOINLINE size_t FindNewPositionsAndTransferSlotsLarge(
         const size_t hash = ApplySeed(hash_slot(hash_fn, src_slot), seed);
         const size_t offset = new_probe_cap.H1ToOffset(H1(hash));
         size_t dst_offset;
-        if (const auto mask =
-                GroupFullEmptyOrDeleted(new_ctrl + offset).MaskEmpty();
-            ABSL_PREDICT_TRUE(mask)) {
-          dst_offset = new_probe_cap.Wrap(offset + mask.LowestBitSet());
-        } else {
-          const FindInfo target = find_first_non_full_after_first_group(
-              new_probe_cap, new_ctrl, offset);
+        if (ABSL_PREDICT_FALSE(
+                !filled.TryClaimFirstEmpty(new_ctrl, offset, dst_offset))) {
+          const FindInfo target =
+              find_first_non_full_for_transfer(new_probe_cap, new_ctrl, offset);
           dst_offset = target.offset;
           total_probe_length += target.probe_length;
+          filled.MarkFullIfInWindow(dst_offset);
         }
         ABSL_SWISSTABLE_ASSERT(IsEmpty(new_ctrl[dst_offset]));
         SetCtrl(new_capacity, new_ctrl, dst_offset, H2(hash), slot_size);

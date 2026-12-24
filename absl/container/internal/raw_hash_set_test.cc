@@ -1851,6 +1851,48 @@ TEST(Table, InsertCollisionAndFindAfterDelete) {
   EXPECT_TRUE(t.empty());
 }
 
+TEST(Table, LargeResizeWithClusteredCollisions) {
+  struct ClusteredHash {
+    size_t operator()(int64_t k) const {
+      // Spread 8 colliding clusters across the full hash space so large
+      // resizes and rehashes exercise window slides, resets, and group
+      // overflows.
+      return static_cast<size_t>(k & 7) << (sizeof(size_t) * 8 - 3);
+    }
+  };
+  using ClusteredTable =
+      raw_hash_set<IntPolicy, ClusteredHash, std::equal_to<int64_t>,
+                   std::allocator<int>>;
+
+  ClusteredTable t;
+  constexpr int64_t kNumKeys = static_cast<int64_t>(8 * (Group::kWidth + 4));
+  for (int64_t i = 0; i < kNumKeys; ++i) {
+    ASSERT_TRUE(t.emplace(i).second) << i;
+  }
+  ASSERT_GE(t.capacity(), sizeof(size_t) * 8);
+
+  auto verify_range = [&](int64_t start, int64_t end) {
+    ASSERT_EQ(t.size(), static_cast<size_t>(end - start));
+    for (int64_t i = start; i < end; ++i) {
+      auto it = t.find(i);
+      ASSERT_NE(it, t.end()) << i;
+      EXPECT_EQ(*it, i);
+    }
+  };
+  verify_range(0, kNumKeys);
+
+  // Grow and rehash in the large-table sliding-window regime.
+  t.rehash(t.capacity() * 2);
+  verify_range(0, kNumKeys);
+
+  // Erase half the keys and compact via rehash(0).
+  for (int64_t i = 0; i < kNumKeys / 2; ++i) {
+    ASSERT_EQ(t.erase(i), 1u) << i;
+  }
+  t.rehash(0);
+  verify_range(kNumKeys / 2, kNumKeys);
+}
+
 TEST(Table, ReservedTableWithTombstonesDestructWell) {
   constexpr int64_t kCoef = 17;
   for (size_t capacity = Group::kWidth * 2 - 1; capacity < 256;
@@ -5408,6 +5450,31 @@ TEST_F(RawHashSooSamplerTest, RehashZeroEmptyPreservesSampling) {
   EXPECT_EQ(small_soo.capacity(), kInitialAllocatedCapacity);
 }
 
+TEST(RawHashSamplerTest, ReportsNonZeroProbeLengthOnOverflowingRehash) {
+  SampleEveryTable sample_all;
+
+  BadTable t;
+  constexpr size_t kOverflow = 5;
+  constexpr size_t kNumElements = Group::kWidth + kOverflow;
+  for (size_t i = 0; i < kNumElements; ++i) {
+    ASSERT_TRUE(t.emplace(static_cast<int64_t>(i)).second);
+  }
+
+  for (size_t target_cap : {size_t{128}, size_t{256}}) {
+    t.rehash(target_cap);
+    ASSERT_GE(t.capacity(), sizeof(size_t) * 8);
+    const HashtablezInfo* info = HashtablezInfoHandlePeer::GetInfo(t);
+    ASSERT_NE(info, nullptr);
+    // All elements share one home group; RecordRehash normalizes probe length
+    // by Group::kWidth, so kOverflow elements spill into the second probe group
+    // (kOverflow + 1 when the first group straddles the sentinel).
+    EXPECT_THAT(info->total_probe_length.load(std::memory_order_relaxed),
+                ::testing::AnyOf(kOverflow, kOverflow + 1));
+    for (size_t i = 0; i < kNumElements; ++i) {
+      ASSERT_TRUE(t.contains(static_cast<int64_t>(i))) << i;
+    }
+  }
+}
 #endif  // ABSL_INTERNAL_HASHTABLEZ_SAMPLE
 
 TEST(RawHashSamplerTest, DoNotSampleCustomAllocators) {
