@@ -21,10 +21,6 @@
 #if defined(ABSL_HAVE_ALARM)
 #include <signal.h>
 #include <unistd.h>
-#ifdef _AIX
-// sig_t is not defined in AIX.
-typedef void (*sig_t)(int);
-#endif
 #elif defined(__linux__) || defined(__APPLE__)
 #error all known Linux and Apple targets have alarm
 #endif
@@ -59,7 +55,7 @@ bool SleepForBounded(absl::Duration d, absl::Duration lower_bound,
   const absl::Time deadline = absl::Now() + timeout;
   while (absl::Now() < deadline) {
 #if defined(ABSL_HAVE_ALARM)
-    sig_t old_alarm = SIG_DFL;
+    void (*old_alarm)(int) = SIG_DFL;
     if (alarm_policy == AlarmPolicy::kWithAlarm) {
       alarm_handler_invoked = false;
       old_alarm = signal(SIGALRM, AlarmHandler);
