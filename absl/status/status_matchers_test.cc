@@ -95,9 +95,21 @@ TEST(StatusMatcherTest, IsOkAndHoldsFailure) {
   absl::StatusOr<int> ok_int = {502};
   absl::StatusOr<int> error = absl::UnknownError("Smigla");
   absl::StatusOr<absl::string_view> ok_str = {"actual"};
+  absl::StatusOr<std::wstring> ok_wstr = {std::wstring(L"actual")};
+  absl::StatusOr<std::wstring> err_wstr = absl::UnknownError("Smigla");
+  std::wstring wstr_ref_target = L"actual";
+  absl::StatusOr<std::wstring&> ok_wstr_ref(wstr_ref_target);
   EXPECT_NONFATAL_FAILURE(EXPECT_THAT(ok_int, IsOkAndHolds(0)), "502");
   EXPECT_NONFATAL_FAILURE(EXPECT_THAT(error, IsOkAndHolds(0)), "Smigla");
   EXPECT_NONFATAL_FAILURE(EXPECT_THAT(ok_str, IsOkAndHolds("expected")),
+                          "actual");
+  EXPECT_NONFATAL_FAILURE(EXPECT_THAT(ok_wstr, IsOkAndHolds(L"expected")),
+                          "actual");
+  EXPECT_NONFATAL_FAILURE(
+      EXPECT_THAT(ok_wstr, IsOkAndHolds(std::wstring(L"expected"))), "actual");
+  EXPECT_NONFATAL_FAILURE(EXPECT_THAT(err_wstr, IsOkAndHolds(L"expected")),
+                          "Smigla");
+  EXPECT_NONFATAL_FAILURE(EXPECT_THAT(ok_wstr_ref, IsOkAndHolds(L"expected")),
                           "actual");
 }
 
