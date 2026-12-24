@@ -36,6 +36,10 @@ add_subdirectory(time)
 add_subdirectory(types)
 add_subdirectory(utility)
 
+if(ABSL_ENABLE_INSTALL)
+  absl_generate_pkg_config_files()
+endif()
+
 if (ABSL_BUILD_DLL)
   absl_make_dll()
   if ((BUILD_TESTING AND ABSL_BUILD_TESTING) OR ABSL_BUILD_TEST_HELPERS)
