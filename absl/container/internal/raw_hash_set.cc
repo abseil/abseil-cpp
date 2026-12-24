@@ -1723,17 +1723,14 @@ void* GrowToNextCapacityAndPrepareInsert(
   const size_t slot_size = policy.slot_size;
   const AllocPolicy& alloc_policy = *policy.alloc_policy;
   size_t new_capacity = NextGrowthCapacity(old_capacity);
-  // On 64-bit, every valid table has `max_cap >= SizeToCapacity(256) == 511`,
-  // so small-table growths with `new_capacity <= 511` can never hit `max_cap`.
-  // Use `const` (not `constexpr`) because `absl::countl_zero` is not constexpr
-  // on MSVC in C++17, and default `kSizeOfSizeT` to avoid instantiating
-  // `MaxValidCapacity<8>` on 32-bit platforms.
-  const size_t kMinMaxCapacity =
-      sizeof(size_t) >= 8
-          ? MaxValidCapacity(/*key_size=*/1,
-                             (std::numeric_limits<uint32_t>::max)())
-          : 0;
-  if (ABSL_PREDICT_FALSE(new_capacity > kMinMaxCapacity)) {
+  // On 64-bit, every valid table has `max_cap >= ReservedSizeToCapacity(256)`
+  // (319 for 16-wide groups, 311 for 8-wide), so small-table growths with
+  // `new_capacity <= kMinMaxCapacity` can never hit `max_cap`. On 32-bit, this
+  // evaluates to 0.
+  constexpr size_t kMinMaxCapacity = MaxValidCapacity(
+      /*key_size=*/1, (std::numeric_limits<decltype(policy.slot_size)>::max)());
+  if (kMinMaxCapacity == 0 ||
+      ABSL_PREDICT_FALSE(new_capacity > kMinMaxCapacity)) {
     const size_t max_cap = MaxValidCapacity(alloc_policy.key_size, slot_size);
     if (ABSL_PREDICT_FALSE(old_capacity >= max_cap)) {
       ABSL_RAW_LOG(FATAL, "Hash table capacity overflow.");

@@ -228,7 +228,6 @@
 #include "absl/hash/internal/weakly_mixed_integer.h"
 #include "absl/memory/memory.h"
 #include "absl/meta/type_traits.h"
-#include "absl/numeric/bits.h"
 #include "absl/numeric/int128.h"
 #include "absl/utility/utility.h"
 
@@ -470,53 +469,44 @@ constexpr size_t CapacityToGrowth(size_t capacity) {
   return capacity - capacity / 8;
 }
 
-// TODO(b/187512498): Remove `SizeToCapacity` once `ReservedSizeToCapacity` and
-// `MaxValidCapacity` no longer rely on power-of-two capacities.
-//
-// Given `size`, "unapplies" the load factor to find the smallest power-of-two
-// minus one capacity that keeps load within the maximum load factor.
-//
-// For size == 0, returns 0.
-constexpr size_t SizeToCapacity(size_t size) {
-  if (size == 0) {
-    return 0;
+// The largest valid `num_positions` (`capacity + 1`). Larger values are debug
+// sentinels of `HashtableCapacity`. `num_positions` occupies the top 38 bits
+// of `HashtableInlineData`.
+inline constexpr uint64_t kMaxNumPositions = uint64_t{1} << 37;
+
+// The largest valid capacity representable in `HashtableCapacity` on 64-bit,
+// or bounded by `~uint32_t{} >> 2` on 32-bit for safe overflow margin.
+template <size_t kSizeOfSizeT = sizeof(size_t)>
+constexpr size_t MaxStorableCapacity() {
+  if constexpr (kSizeOfSizeT >= 8) {
+    return static_cast<size_t>(kMaxNumPositions - 1);
+  } else {
+    return ~uint32_t{} >> 2;
   }
-  // Shifting right `~size_t{}` by `leading_zeros` yields the smallest
-  // `2^k - 1 >= size + (size >= Group::kWidth / 2)`.
-  int leading_zeros = absl::countl_zero(
-      size +
-      // Tables larger than half a group require at least one empty slot.
-      (size >= Group::kWidth / 2));
-  if (size < kMaxCapacityForLoadFactorOne) {
-    return (~size_t{}) >> leading_zeros;
-  }
-  constexpr size_t kLast3Bits = size_t{7} << (sizeof(size_t) * 8 - 3);
-  // max_size_for_next_capacity = max_load_factor * next_capacity
-  //                            = (7/8) * (~size_t{} >> leading_zeros)
-  //                            = (7/8*~size_t{}) >> leading_zeros
-  //                            = kLast3Bits >> leading_zeros
-  size_t max_size_for_next_capacity = kLast3Bits >> leading_zeros;
-  // Decrease shift if size is too big for the minimum capacity.
-  leading_zeros -= static_cast<int>(size > max_size_for_next_capacity);
-  return (~size_t{}) >> leading_zeros;
 }
 
-// Given the `size` a table is reserved for, returns the target capacity.
-// Single-group tables never probe, so they use the exact minimum capacity.
-// Larger tables target a slightly-below-max load factor (~16/19 ~= 84.2% with 1
-// slot of headroom, aligned up to a valid multi-group capacity and capped at
-// `SizeToCapacity(size)`) to keep probing short and avoid immediate growth on
+template <size_t kSizeOfSizeT = sizeof(size_t)>
+constexpr size_t MaxStorableSize() {
+  return CapacityToGrowth(MaxStorableCapacity<kSizeOfSizeT>());
+}
+
+// Given the `size` a table is reserved for (at most `MaxStorableSize()`),
+// returns the target capacity (0 for `size == 0`). Single-group tables never
+// probe, so they use the exact minimum capacity. Larger tables target a
+// slightly-below-max load factor (~16/19 ~= 84.2% with 1 slot of headroom,
+// aligned up to a valid multi-group capacity and clamped at
+// `MaxStorableCapacity()`) to keep probing short and avoid immediate growth on
 // slight reservation overshoot.
+template <size_t kSizeOfSizeT = sizeof(size_t)>
 constexpr size_t ReservedSizeToCapacity(size_t size) {
   if (size < Group::kWidth - 1) return size + (size >= Group::kWidth / 2);
-  const size_t pow2_cap = SizeToCapacity(size);
+  ABSL_SWISSTABLE_ASSERT(size <= MaxStorableSize<kSizeOfSizeT>());
   // 19/16 = 1 + 1/8 + 1/16 > 8/7, so this avoids runtime division while always
   // satisfying `CapacityToGrowth(cap) >= size`.
   const size_t target_size = size + 1;
-  const size_t target_cap =
-      AlignCapacityUp(target_size + (target_size >> 3) + (target_size >> 4));
-  if (target_cap >= pow2_cap) return pow2_cap;
-  return target_cap;
+  return (std::min)(MaxStorableCapacity<kSizeOfSizeT>(),
+                    AlignCapacityUp(target_size + (target_size >> 3) +
+                                    (target_size >> 4)));
 }
 
 // Capacity below which tables double (`2x + 1`) on growth to avoid allocation
@@ -536,11 +526,6 @@ constexpr size_t NextGrowthCapacity(size_t old_capacity) {
                            : (num_positions >> 2);
   return AlignCapacityUp(old_capacity + delta);
 }
-
-// The largest valid `num_positions` (`capacity + 1`). Larger values are debug
-// sentinels of `HashtableCapacity`. `num_positions` occupies the top 38 bits
-// of `HashtableInlineData`.
-inline constexpr uint64_t kMaxNumPositions = uint64_t{1} << 37;
 
 // The number of slots in the backing array.
 class HashtableCapacity {
@@ -2393,23 +2378,10 @@ struct DtorPolicy {
 // other optimizations for tables with small keys.
 
 template <size_t kSizeOfSizeT = sizeof(size_t)>
-constexpr size_t MaxValidCapacity() {
-  using SizeT = std::conditional_t<kSizeOfSizeT == 4, uint32_t, uint64_t>;
-  // We shift right by 2 for a safe margin against overflow.
-  return ~SizeT{} >> 2;
-}
-
-template <size_t kSizeOfSizeT = sizeof(size_t)>
 constexpr size_t MaxSizeAtMaxValidCapacity(size_t slot_size) {
-  return CapacityToGrowth(MaxValidCapacity<kSizeOfSizeT>()) / slot_size;
-}
-
-constexpr size_t MaxStorableSize() {
-  if constexpr (sizeof(size_t) >= 8) {
-    return CapacityToGrowth(static_cast<size_t>(kMaxNumPositions - 1));
-  } else {
-    return ~size_t{};
-  }
+  using SizeT = std::conditional_t<kSizeOfSizeT >= 8, uint64_t, uint32_t>;
+  // Shift right by 2 for a safe margin against overflow.
+  return CapacityToGrowth(~SizeT{} >> 2) / slot_size;
 }
 
 // There are no more than 2^sizeof(key_type) unique key_types (and hashtable
@@ -2423,12 +2395,13 @@ constexpr size_t MaxValidSizeForKeySize(size_t key_size) {
 
 template <size_t kSizeOfSizeT = sizeof(size_t)>
 constexpr size_t MaxValidSizeForSlotSize(size_t slot_size) {
-  if constexpr (kSizeOfSizeT == 8) {
+  if constexpr (kSizeOfSizeT >= 8) {
     // For small slot sizes we are limited by `MaxStorableSize()`.
     constexpr size_t kMaxSlotSizeForMaxStorableSize =
-        CapacityToGrowth(MaxValidCapacity<kSizeOfSizeT>()) / MaxStorableSize();
+        MaxSizeAtMaxValidCapacity<kSizeOfSizeT>(
+            MaxStorableSize<kSizeOfSizeT>());
     if (ABSL_PREDICT_TRUE(slot_size <= kMaxSlotSizeForMaxStorableSize)) {
-      return MaxStorableSize();
+      return MaxStorableSize<kSizeOfSizeT>();
     }
   }
   return MaxSizeAtMaxValidCapacity<kSizeOfSizeT>(slot_size);
@@ -2446,7 +2419,8 @@ constexpr size_t MaxValidSize(size_t key_size, size_t slot_size) {
 // size.
 template <size_t kSizeOfSizeT = sizeof(size_t)>
 constexpr size_t MaxValidCapacity(size_t key_size, size_t slot_size) {
-  return SizeToCapacity(MaxValidSize<kSizeOfSizeT>(key_size, slot_size));
+  return ReservedSizeToCapacity<kSizeOfSizeT>(
+      MaxValidSize<kSizeOfSizeT>(key_size, slot_size));
 }
 
 // Returns the index of the SOO slot when growing from SOO to non-SOO in a

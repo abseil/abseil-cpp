@@ -760,33 +760,6 @@ TEST(Util, OptimalMemcpySizeForSooSlotTransfer) {
   }
 }
 
-TEST(Util, SizeToCapacitySmallValues) {
-  EXPECT_EQ(SizeToCapacity(0), 0);
-  EXPECT_EQ(SizeToCapacity(1), 1);
-  EXPECT_EQ(SizeToCapacity(2), 3);
-  EXPECT_EQ(SizeToCapacity(3), 3);
-  EXPECT_EQ(SizeToCapacity(4), 7);
-  EXPECT_EQ(SizeToCapacity(5), 7);
-  EXPECT_EQ(SizeToCapacity(6), 7);
-  EXPECT_EQ(SizeToCapacity(14), 15);
-  EXPECT_EQ(SizeToCapacity(15), 31);
-  EXPECT_EQ(SizeToCapacity(28), 31);
-  EXPECT_EQ(SizeToCapacity(29), 31);
-  EXPECT_EQ(SizeToCapacity(30), 31);
-  EXPECT_EQ(SizeToCapacity(31), 63);
-  EXPECT_EQ(SizeToCapacity(56), 63);
-  if (Group::kWidth == 16) {
-    EXPECT_EQ(SizeToCapacity(7), 7);
-    EXPECT_EQ(SizeToCapacity(57), 63);
-    EXPECT_EQ(SizeToCapacity(60), 63);
-    EXPECT_EQ(SizeToCapacity(61), 63);
-    EXPECT_EQ(SizeToCapacity(62), 63);
-  } else {
-    EXPECT_EQ(SizeToCapacity(7), 15);
-    EXPECT_EQ(SizeToCapacity(57), 127);
-  }
-}
-
 TEST(Util, CapacityToGrowthSmallValues) {
   EXPECT_EQ(CapacityToGrowth(1), 1);
   EXPECT_EQ(CapacityToGrowth(3), 3);
@@ -815,36 +788,6 @@ TEST(Table, ReserveGroupWidthCapacity) {
   EXPECT_EQ(set.capacity(), ReservedSizeToCapacity(Group::kWidth * 4 - 2));
 }
 
-TEST(Util, GrowthAndCapacity) {
-  // Verify that GrowthToCapacity gives the minimum capacity that has enough
-  // growth.
-  for (size_t growth = 1; growth < 10000; ++growth) {
-    SCOPED_TRACE(growth);
-    size_t capacity = SizeToCapacity(growth);
-    ASSERT_TRUE(IsValidCapacity(capacity));
-    // The capacity is large enough for `growth`.
-    ASSERT_THAT(CapacityToGrowth(capacity), Ge(growth));
-    // For (capacity+1) < kWidth, growth should equal capacity.
-    if (capacity + 1 < Group::kWidth) {
-      ASSERT_THAT(CapacityToGrowth(capacity), Eq(capacity));
-    } else {
-      ASSERT_THAT(CapacityToGrowth(capacity), Lt(capacity));
-    }
-    if (growth != 0 && capacity > 1) {
-      // There is no smaller capacity that works.
-      ASSERT_THAT(CapacityToGrowth(capacity / 2), Lt(growth)) << capacity;
-    }
-  }
-
-  for (size_t capacity = Group::kWidth - 1; capacity < 10000;
-       capacity = 2 * capacity + 1) {
-    SCOPED_TRACE(capacity);
-    size_t growth = CapacityToGrowth(capacity);
-    ASSERT_THAT(growth, Lt(capacity));
-    ASSERT_EQ(SizeToCapacity(growth), capacity);
-  }
-}
-
 TEST(Util, IsValidCapacityAndReservedSizeToCapacity) {
   EXPECT_FALSE(IsValidCapacity(0));
   EXPECT_FALSE(IsValidCapacity(~size_t{}));
@@ -866,20 +809,24 @@ TEST(Util, IsValidCapacityAndReservedSizeToCapacity) {
     }
     prev_growth = growth;
   }
+  EXPECT_EQ(ReservedSizeToCapacity(0), 0u);
+  size_t prev_rcap = 0;
   for (size_t n = 1; n < 20000; ++n) {
     const size_t rcap = ReservedSizeToCapacity(n);
-    const size_t pow2_cap = SizeToCapacity(n);
     ASSERT_TRUE(IsValidCapacity(rcap)) << n;
-    ASSERT_GE(CapacityToGrowth(rcap), n) << n;
-    ASSERT_LE(rcap, pow2_cap) << n;
+    ASSERT_GE(rcap, prev_rcap) << n;
     if (n < Group::kWidth / 2) {
       ASSERT_EQ(rcap, n) << n;
     } else if (n < Group::kWidth - 1) {
       ASSERT_EQ(rcap, n + 1) << n;
-    } else if (rcap < pow2_cap) {
+    } else {
       ASSERT_GT(CapacityToGrowth(rcap), n) << n;
     }
+    prev_rcap = rcap;
   }
+  EXPECT_EQ(ReservedSizeToCapacity(MaxStorableSize()), MaxStorableCapacity());
+  EXPECT_EQ(ReservedSizeToCapacity</*kSizeOfSizeT=*/4>(MaxStorableSize<4>()),
+            MaxStorableCapacity<4>());
 }
 
 TEST(Util, probe_seq) {
@@ -1899,7 +1846,10 @@ TEST(Table, ReservedTableWithTombstonesDestructWell) {
        capacity = capacity * 2 + 1) {
     int64_t reserve_size =
         static_cast<int64_t>(CapacityToGrowth(capacity) - capacity / 16);
-    IntTable t;
+    // Use BadTable so all keys share a hash and erasing from the contiguous run
+    // of `reserve_size >= Group::kWidth` slots deterministically creates a
+    // tombstone regardless of hash mixing or reserved capacity headroom.
+    BadTable t;
     t.reserve(static_cast<size_t>(reserve_size));
     for (int64_t i = 0; i < reserve_size; ++i) {
       ASSERT_TRUE(t.insert(i * kCoef).second);
@@ -1907,15 +1857,7 @@ TEST(Table, ReservedTableWithTombstonesDestructWell) {
     ASSERT_EQ(t.size(), reserve_size);
     ASSERT_GE(t.capacity(),
               ReservedSizeToCapacity(static_cast<size_t>(reserve_size)));
-    // Erase and insert values until we get a tombstone.
-    for (int64_t i = reserve_size;
-         i < static_cast<int64_t>(t.capacity()) * 1000; ++i) {
-      ASSERT_EQ(t.erase((i - reserve_size) * kCoef), 1);
-      if (RawHashSetTestOnlyAccess::CountTombstones(t) > 0) {
-        break;
-      }
-      ASSERT_TRUE(t.insert(i * kCoef).second);
-    }
+    ASSERT_EQ(t.erase(0), 1);
     ASSERT_GT(RawHashSetTestOnlyAccess::CountTombstones(t), 0);
   }
 }
@@ -6366,14 +6308,13 @@ TEST(Table, MaxValidSize) {
       MaxValidSize(sizeof(IntTable::key_type), sizeof(IntTable::value_type)),
       t.max_size());
   if constexpr (sizeof(size_t) == 8) {
-    EXPECT_EQ(SizeToCapacity(MaxStorableSize()), kMaxNumPositions - 1);
     for (size_t i = 0; i < 35; ++i) {
       SCOPED_TRACE(i);
       size_t slot_size = size_t{1} << i;
       size_t key_size = slot_size;
       size_t max_size = MaxValidSize(key_size, slot_size);
       ASSERT_LT(max_size, uint64_t{1} << 60);
-      size_t max_capacity = SizeToCapacity(max_size);
+      size_t max_capacity = MaxValidCapacity(key_size, slot_size);
       if (key_size <= 4) {
         ASSERT_EQ(max_size, uint64_t{1} << 8 * key_size);
       } else if (i <= 21) {
@@ -6385,13 +6326,15 @@ TEST(Table, MaxValidSize) {
       ASSERT_LT(absl::uint128(max_size) * slot_size, uint64_t{1} << 63);
       ASSERT_LT(absl::uint128(max_capacity) * slot_size, uint64_t{1} << 63);
       if (max_capacity > 0) {
+        ASSERT_TRUE(IsValidCapacity(max_capacity));
+        ASSERT_GE(CapacityToGrowth(max_capacity), max_size);
         RawHashSetLayout layout(max_capacity, slot_size, /*slot_align_mask=*/0,
                                 /*has_infoz=*/true);
         ASSERT_GT(layout.alloc_size(), layout.slot_offset());
       }
     }
     constexpr size_t kThresholdSlotSize =
-        CapacityToGrowth(MaxValidCapacity()) / MaxStorableSize();
+        MaxSizeAtMaxValidCapacity(MaxStorableSize());
     EXPECT_EQ(MaxValidSize(kThresholdSlotSize, kThresholdSlotSize),
               MaxStorableSize());
     EXPECT_LT(MaxValidSize(kThresholdSlotSize + 1, kThresholdSlotSize + 1),
@@ -6405,14 +6348,16 @@ TEST(Table, MaxValidSize) {
     size_t key_size = slot_size;
     size_t max_size = MaxValidSize</*kSizeOfSizeT=*/4>(key_size, slot_size);
     ASSERT_LT(max_size, 1 << 30);
-    size_t max_capacity = SizeToCapacity(max_size);
+    size_t max_capacity =
+        MaxValidCapacity</*kSizeOfSizeT=*/4>(key_size, slot_size);
+    ASSERT_TRUE(IsValidCapacity(max_capacity));
+    ASSERT_GE(CapacityToGrowth(max_capacity), max_size);
     ASSERT_LT(uint64_t{max_capacity} * slot_size, size_t{1} << 31);
     if (key_size < 4) {
       ASSERT_EQ(max_size, uint64_t{1} << 8 * key_size);
     } else {
       ASSERT_GT(max_capacity, (1 << 29) / slot_size);
     }
-    ASSERT_LT(max_capacity * slot_size, size_t{1} << 31);
   }
 }
 
@@ -6421,12 +6366,10 @@ TEST(Table, MaxValidSize) {
 TEST(Table, MaxSizeOverflowUniqueKeys) {
   absl::flat_hash_set<uint8_t> t8;
   t8.reserve(1 << 9);
-  EXPECT_GE(t8.capacity(), ReservedSizeToCapacity(t8.max_size()));
-  EXPECT_LE(t8.capacity(), SizeToCapacity(t8.max_size()));
+  EXPECT_EQ(t8.capacity(), MaxValidCapacity(1, 1));
   absl::flat_hash_set<uint16_t> t16;
   t16.reserve(1 << 17);
-  EXPECT_GE(t16.capacity(), ReservedSizeToCapacity(t16.max_size()));
-  EXPECT_LE(t16.capacity(), SizeToCapacity(t16.max_size()));
+  EXPECT_EQ(t16.capacity(), MaxValidCapacity(2, 2));
 }
 
 // TODO(b/397453582): Remove support for const hasher and remove this test.
@@ -6735,7 +6678,7 @@ TEST(Table, GtlReclaimExcessCapacityThreshold) {
   table.erase(static_cast<int>(shrink_size));
   GtlReclaimExcessCapacity(table);
   EXPECT_EQ(table.capacity(), ReservedSizeToCapacity(shrink_size));
-  EXPECT_LT(table.capacity(), SizeToCapacity(shrink_size));
+  EXPECT_NE(table.capacity() & (table.capacity() + 1), 0u);
 
   // Strictly expanding tables and 1-insert/1-erase cycles never compact across
   // single-group, 2x, and 1.25x growth regimes.
@@ -6977,7 +6920,6 @@ TEST(Table, ReservedNonPowerOfTwoCapacityAndGrowth) {
     t.reserve(reserve_n);
     const size_t cap = t.capacity();
     ASSERT_EQ(cap, ReservedSizeToCapacity(reserve_n));
-    ASSERT_LT(cap, SizeToCapacity(reserve_n));
     ASSERT_NE(cap & (cap + 1), 0u);
 
     const size_t growth_limit = CapacityToGrowth(cap);
@@ -7174,7 +7116,7 @@ TEST(Table, ReservedCapacitySweepAndGrowth) {
 }
 
 // Non-trivially-copyable 1-byte key so `KeyParam` passes by const ref and
-// pointer equality is reflexive while allowing >256 entries at max_cap = 511.
+// pointer equality is reflexive while allowing >256 entries at max_cap.
 struct TinyOverflowKey {
   uint8_t v = 0;
   TinyOverflowKey() = default;
