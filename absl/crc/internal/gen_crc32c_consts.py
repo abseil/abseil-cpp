@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""This script generates kCRC32CPowers[]."""
+"""This script generates kCRC32CPowers[] and kCRC32CInversePowers[]."""
 
 
 def poly_mul(a, b):
@@ -63,6 +63,7 @@ CRC_BITS = 32  # The degree of G, i.e. the 32 in "CRC-32C"
 LSB_FIRST = True  # CRC-32C is a least-significant-bit-first CRC
 NUM_SIZE_BITS = 64  # The maximum number of bits in the length (size_t)
 NUM_DROPPED_BITS = 4  # The number of bits dropped from the length
+NUM_NIBBLE_BITS = 4  # Bits per radix-16 nibble in kCRC32CInversePowers
 LOG2_BITS_PER_BYTE = 3  # log2 of the number of bits in a byte, i.e. log2(8)
 X = 2  # The polynomial 'x', in the "natural" bit order
 
@@ -86,5 +87,34 @@ def print_crc32c_powers():
     print(f'0x{poly:0{2*CRC_BITS//8}x}, ', end='')
 
 
-if __name__ == '__main__':
+def print_crc32c_inverse_powers() -> None:
+  """Generates kCRC32CInversePowers[].
+
+  kCRC32CInversePowers[] is a 16x15 radix-16 table whose entry [k][d - 1]
+  (for nibble index k in [0, 15] and nonzero nibble value d in [1, 15]) is
+  (x^-1)^(d * 2^(4 * k + LOG2_BITS_PER_BYTE) + CRC_BITS + 1) mod G,
+  bit-reflected. See kCRC32CInversePowers[] in the C++ source for more info.
+  """
+  # Since G has constant term 1, x * (G >> 1) == G ^ 1 == 1 (mod G).
+  x_inv = G >> 1
+  extra_exp = CRC_BITS + (1 if LSB_FIRST else 0)
+  num_nibbles = NUM_SIZE_BITS // NUM_NIBBLE_BITS
+  for k in range(num_nibbles):
+    entries = []
+    for d in range(1, 1 << NUM_NIBBLE_BITS):
+      exp = d * (1 << (NUM_NIBBLE_BITS * k + LOG2_BITS_PER_BYTE)) + extra_exp
+      poly = bitreflect(poly_exp(x_inv, exp, G), CRC_BITS)
+      entries.append(f'0x{poly:0{2*CRC_BITS//8}x}')
+    print(f'    // nibble {k}: 16^{k} bytes')
+    print('    {' + ', '.join(entries) + '},')
+
+
+def main() -> None:
+  print('kCRC32CPowers:')
   print_crc32c_powers()
+  print('\n\nkCRC32CInversePowers:')
+  print_crc32c_inverse_powers()
+
+
+if __name__ == '__main__':
+  main()
