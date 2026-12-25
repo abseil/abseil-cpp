@@ -33,10 +33,15 @@ using absl::random_internal::RandenTraits;
 // that the hardware AES compiler flags were lost, so the test must fail rather
 // than be skipped. ILP32 ABIs (such as x32) are excluded because the CMake
 // build does not pass the flags for them.
-#if ABSL_RANDOM_INTERNAL_AES_DISPATCH && !defined(__ILP32__) && \
-    (defined(ABSL_ARCH_X86_64) || defined(ABSL_ARCH_AARCH64) || \
-     (defined(ABSL_ARCH_PPC) &&                                 \
-      (defined(__powerpc64__) || defined(__PPC64__)))) &&       \
+#if ABSL_RANDOM_INTERNAL_AES_DISPATCH && !defined(__ILP32__) &&              \
+    (defined(ABSL_ARCH_X86_64) || defined(ABSL_ARCH_AARCH64) ||              \
+     (defined(ABSL_ARCH_PPC) &&                                              \
+      (defined(__powerpc64__) || defined(__PPC64__))) ||                     \
+     (defined(ABSL_ARCH_RISCV) && (__riscv_xlen == 64) &&                    \
+      defined(__BYTE_ORDER__) &&                                             \
+      (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) &&                         \
+      ((defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 14)) ||     \
+       (defined(__clang__) && (__clang_major__ >= 20))))) &&                 \
     (defined(__clang__) || defined(__GNUC__) || defined(_MSC_VER))
 constexpr bool kExpectHwAesImplementation = true;
 #else
@@ -98,6 +103,8 @@ int main(int argc, char* argv[]) {
   LOG(INFO) << "ABSL_ARCH_ARM";
 #elif defined(ABSL_ARCH_PPC)
   LOG(INFO) << "ABSL_ARCH_PPC";
+#elif defined(ABSL_ARCH_RISCV)
+  LOG(INFO) << "ABSL_ARCH_RISCV";
 #else
   LOG(INFO) << "ARCH Unknown";
 #endif

@@ -64,6 +64,7 @@ absl_cc_library(
     "internal/cpu_detect_internal.cc"
     "internal/cpu_detect_other.cc"
     "internal/cpu_detect_ppc.cc"
+    "internal/cpu_detect_riscv.cc"
     "internal/cpu_detect_x86.cc"
   DEPS
     absl::base_cpu_detect_internal

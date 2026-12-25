@@ -34,7 +34,7 @@
 // The following platforms have implemented RandenHwAes.
 #if defined(ABSL_ARCH_X86_64) || defined(ABSL_ARCH_X86_32) || \
     defined(ABSL_ARCH_PPC) || defined(ABSL_ARCH_ARM) ||       \
-    defined(ABSL_ARCH_AARCH64)
+    defined(ABSL_ARCH_AARCH64) || defined(ABSL_ARCH_RISCV)
 #define ABSL_RANDEN_HWAES_IMPL 1
 #endif
 #endif
@@ -108,6 +108,14 @@ using absl::random_internal::RandenTraits;
 #define ABSL_TARGET_CRYPTO [[gnu::target("crypto")]]
 #else
 #define ABSL_TARGET_CRYPTO __attribute__((target("crypto")))
+#endif
+#elif defined(ABSL_ARCH_RISCV)
+#if defined(__riscv_v) && defined(__riscv_zvkned)
+#define ABSL_TARGET_CRYPTO
+#elif ABSL_HAVE_CPP_ATTRIBUTE(gnu::target)
+#define ABSL_TARGET_CRYPTO [[gnu::target("arch=+v,+zvkned")]]
+#else
+#define ABSL_TARGET_CRYPTO __attribute__((target("arch=+v,+zvkned")))
 #endif
 #else
 #define ABSL_TARGET_CRYPTO
@@ -271,6 +279,60 @@ ABSL_TARGET_CRYPTO inline void SwapEndian(void*) {}
 
 }  // namespace
 
+#elif defined(ABSL_ARCH_RISCV)
+// On 64-bit RISC-V we rely on Vector (V) + Vector AES (Zvkned) instructions.
+// vaesem.vv operates on 128-bit element groups (EGS=4, SEW=32) and performs
+// SubBytes, ShiftRows, MixColumns, and AddRoundKey (XOR after the round),
+// matching x86 AESENC semantics. Using vl=4 at e32,m1 works for any VLEN >=
+// 128.
+#include <riscv_vector.h>
+
+using Vector128 = vuint32m1_t;
+
+namespace {
+
+constexpr size_t kVector128Bytes = 16;
+
+ABSL_TARGET_CRYPTO inline Vector128 Vector128Load(const void* from) {
+  return __riscv_vle32_v_u32m1(reinterpret_cast<const uint32_t*>(from), 4);
+}
+
+ABSL_TARGET_CRYPTO inline void Vector128Store(Vector128 v, void* to) {
+  __riscv_vse32_v_u32m1(reinterpret_cast<uint32_t*>(to), v, 4);
+}
+
+ABSL_TARGET_CRYPTO inline Vector128 Vector128Xor(Vector128 a, Vector128 b) {
+  return __riscv_vxor_vv_u32m1(a, b, 4);
+}
+
+// One round of AES. "round_key" is a public constant for breaking the
+// symmetry of AES (ensures previously equal columns differ afterwards).
+ABSL_TARGET_CRYPTO inline Vector128 AesRound(Vector128 state,
+                                             Vector128 round_key) {
+  // It is important to always use the full round function - omitting the
+  // final MixColumns reduces security [https://eprint.iacr.org/2010/041.pdf]
+  // and does not help because we never decrypt.
+  return __riscv_vaesem_vv_u32m1(state, round_key, 4);
+}
+
+ABSL_TARGET_CRYPTO inline void SwapEndian(void*) {}
+
+}  // namespace
+
+#endif
+
+#if !defined(ABSL_ARCH_RISCV)
+namespace {
+
+constexpr size_t kVector128Bytes = sizeof(Vector128);
+
+ABSL_TARGET_CRYPTO inline Vector128 Vector128Xor(Vector128 a,
+                                                 const Vector128& b) {
+  a ^= b;
+  return a;
+}
+
+}  // namespace
 #endif
 
 #ifdef __clang__
@@ -282,8 +344,10 @@ ABSL_TARGET_CRYPTO inline void SwapEndian(void*) {}
 // implemented.
 //
 // REQUIRES: using Vector128 = ...
+// REQUIRES: constexpr size_t kVector128Bytes = ...
 // REQUIRES: Vector128 Vector128Load(void*) {...}
 // REQUIRES: void Vector128Store(Vector128, void*) {...}
+// REQUIRES: Vector128 Vector128Xor(Vector128, Vector128) {...}
 // REQUIRES: Vector128 AesRound(Vector128, Vector128) {...}
 // REQUIRES: void SwapEndian(uint64_t*) {...}
 //
@@ -436,9 +500,9 @@ ABSL_TARGET_CRYPTO const void* RandenHwAes::GetKeys() {
 // NOLINTNEXTLINE
 ABSL_TARGET_CRYPTO void RandenHwAes::Absorb(const void* seed_void,
                                             void* state_void) {
-  static_assert(RandenTraits::kCapacityBytes / sizeof(Vector128) == 1,
+  static_assert(RandenTraits::kCapacityBytes / kVector128Bytes == 1,
                 "Unexpected Randen kCapacityBlocks");
-  static_assert(RandenTraits::kStateBytes / sizeof(Vector128) == 16,
+  static_assert(RandenTraits::kStateBytes / kVector128Bytes == 16,
                 "Unexpected Randen kStateBlocks");
 
   auto* state = reinterpret_cast<absl::uint128 * ABSL_RANDOM_INTERNAL_RESTRICT>(
@@ -447,71 +511,71 @@ ABSL_TARGET_CRYPTO void RandenHwAes::Absorb(const void* seed_void,
       reinterpret_cast<const absl::uint128 * ABSL_RANDOM_INTERNAL_RESTRICT>(
           seed_void);
 
-  Vector128 b1 = Vector128Load(state + 1);
-  b1 ^= Vector128Load(seed + 0);
+  Vector128 b1 =
+      Vector128Xor(Vector128Load(state + 1), Vector128Load(seed + 0));
   Vector128Store(b1, state + 1);
 
-  Vector128 b2 = Vector128Load(state + 2);
-  b2 ^= Vector128Load(seed + 1);
+  Vector128 b2 =
+      Vector128Xor(Vector128Load(state + 2), Vector128Load(seed + 1));
   Vector128Store(b2, state + 2);
 
-  Vector128 b3 = Vector128Load(state + 3);
-  b3 ^= Vector128Load(seed + 2);
+  Vector128 b3 =
+      Vector128Xor(Vector128Load(state + 3), Vector128Load(seed + 2));
   Vector128Store(b3, state + 3);
 
-  Vector128 b4 = Vector128Load(state + 4);
-  b4 ^= Vector128Load(seed + 3);
+  Vector128 b4 =
+      Vector128Xor(Vector128Load(state + 4), Vector128Load(seed + 3));
   Vector128Store(b4, state + 4);
 
-  Vector128 b5 = Vector128Load(state + 5);
-  b5 ^= Vector128Load(seed + 4);
+  Vector128 b5 =
+      Vector128Xor(Vector128Load(state + 5), Vector128Load(seed + 4));
   Vector128Store(b5, state + 5);
 
-  Vector128 b6 = Vector128Load(state + 6);
-  b6 ^= Vector128Load(seed + 5);
+  Vector128 b6 =
+      Vector128Xor(Vector128Load(state + 6), Vector128Load(seed + 5));
   Vector128Store(b6, state + 6);
 
-  Vector128 b7 = Vector128Load(state + 7);
-  b7 ^= Vector128Load(seed + 6);
+  Vector128 b7 =
+      Vector128Xor(Vector128Load(state + 7), Vector128Load(seed + 6));
   Vector128Store(b7, state + 7);
 
-  Vector128 b8 = Vector128Load(state + 8);
-  b8 ^= Vector128Load(seed + 7);
+  Vector128 b8 =
+      Vector128Xor(Vector128Load(state + 8), Vector128Load(seed + 7));
   Vector128Store(b8, state + 8);
 
-  Vector128 b9 = Vector128Load(state + 9);
-  b9 ^= Vector128Load(seed + 8);
+  Vector128 b9 =
+      Vector128Xor(Vector128Load(state + 9), Vector128Load(seed + 8));
   Vector128Store(b9, state + 9);
 
-  Vector128 b10 = Vector128Load(state + 10);
-  b10 ^= Vector128Load(seed + 9);
+  Vector128 b10 =
+      Vector128Xor(Vector128Load(state + 10), Vector128Load(seed + 9));
   Vector128Store(b10, state + 10);
 
-  Vector128 b11 = Vector128Load(state + 11);
-  b11 ^= Vector128Load(seed + 10);
+  Vector128 b11 =
+      Vector128Xor(Vector128Load(state + 11), Vector128Load(seed + 10));
   Vector128Store(b11, state + 11);
 
-  Vector128 b12 = Vector128Load(state + 12);
-  b12 ^= Vector128Load(seed + 11);
+  Vector128 b12 =
+      Vector128Xor(Vector128Load(state + 12), Vector128Load(seed + 11));
   Vector128Store(b12, state + 12);
 
-  Vector128 b13 = Vector128Load(state + 13);
-  b13 ^= Vector128Load(seed + 12);
+  Vector128 b13 =
+      Vector128Xor(Vector128Load(state + 13), Vector128Load(seed + 12));
   Vector128Store(b13, state + 13);
 
-  Vector128 b14 = Vector128Load(state + 14);
-  b14 ^= Vector128Load(seed + 13);
+  Vector128 b14 =
+      Vector128Xor(Vector128Load(state + 14), Vector128Load(seed + 13));
   Vector128Store(b14, state + 14);
 
-  Vector128 b15 = Vector128Load(state + 15);
-  b15 ^= Vector128Load(seed + 14);
+  Vector128 b15 =
+      Vector128Xor(Vector128Load(state + 15), Vector128Load(seed + 14));
   Vector128Store(b15, state + 15);
 }
 
 // NOLINTNEXTLINE
 ABSL_TARGET_CRYPTO void RandenHwAes::Generate(const void* keys_void,
                                               void* state_void) {
-  static_assert(RandenTraits::kCapacityBytes == sizeof(Vector128),
+  static_assert(RandenTraits::kCapacityBytes == kVector128Bytes,
                 "Capacity mismatch");
 
   auto* state = reinterpret_cast<absl::uint128*>(state_void);
@@ -526,8 +590,7 @@ ABSL_TARGET_CRYPTO void RandenHwAes::Generate(const void* keys_void,
   SwapEndian(state);
 
   // Ensure backtracking resistance.
-  Vector128 inner = Vector128Load(state);
-  inner ^= prev_inner;
+  Vector128 inner = Vector128Xor(Vector128Load(state), prev_inner);
   Vector128Store(inner, state);
 }
 
