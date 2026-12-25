@@ -238,6 +238,22 @@ enum class CopyType {
   kNonTemporal,
 };
 
+// Selects how ExtendWithPclmul() prefetches the input of a CRC computed without
+// copying (CRC-while-copying paths always use kDefault).
+enum class PrefetchStrategy {
+  // Prefetch kPrefetchHorizon bytes ahead of each stream in the main loop only.
+  kDefault,
+  // Prefetch the first 1 KiB in ascending order on entry for inputs up to 4352
+  // bytes (to engage the hardware stream prefetcher across the lockstep
+  // streams), or lines 0..3 of each stream on entry for longer inputs.
+  kAscendingEntry,
+  // Prefetch lines 0..3 of each stream on entry.
+  kStreamHeads,
+  // Prefetch lines 4..7 of each stream on entry and 8 cache lines ahead in the
+  // main loop.
+  kDistant,
+};
+
 // Base class for CRC32AcceleratedX86ARMCombinedMultipleStreams containing the
 // methods and data that don't need the template arguments.
 class CRC32AcceleratedX86ARMCombinedMultipleStreamsBase
@@ -565,7 +581,8 @@ class CRC32AcceleratedX86ARMCombinedMultipleStreamsBase
 };
 
 template <size_t num_crc_streams, size_t num_pclmul_streams,
-          PclmulStreamType pclmul_stream_type>
+          PclmulStreamType pclmul_stream_type,
+          PrefetchStrategy prefetch_strategy = PrefetchStrategy::kDefault>
 class CRC32AcceleratedX86ARMCombinedMultipleStreams
     : public CRC32AcceleratedX86ARMCombinedMultipleStreamsBase {
  public:
@@ -737,6 +754,24 @@ class CRC32AcceleratedX86ARMCombinedMultipleStreams
     uint32_t l = *crc;
     uint64_t l64;
 
+    // Always use kDefault when copying, as the extra prefetches regress
+    // CRC-while-copying throughput.
+    constexpr PrefetchStrategy kPrefetchStrategy =
+        copy_type == CopyType::kNone ? prefetch_strategy
+                                     : PrefetchStrategy::kDefault;
+    // Slightly above 4 KiB to include 4 KiB blocks with small headers.
+    constexpr size_t kAscendingEntryMaxLength = 4096 + 256;
+    if constexpr (kPrefetchStrategy == PrefetchStrategy::kAscendingEntry) {
+      constexpr size_t kAscendingEntryBytes = 1024;
+      static_assert(kMediumCutoff >= kAscendingEntryBytes);
+      if (length <= kAscendingEntryMaxLength) {
+        for (const uint8_t* q = p; q < p + kAscendingEntryBytes;
+             q += ABSL_CACHELINE_SIZE) {
+          PrefetchToLocalCache(q);
+        }
+      }
+    }
+
     if constexpr (copy_type != CopyType::kNone) {
       // Align the destination pointer to a cache line. Non-temporal stores
       // require the destination to be aligned to the store size, and aligning
@@ -791,6 +826,21 @@ class CRC32AcceleratedX86ARMCombinedMultipleStreams
     for (size_t i = 0; i < kNumActivePclmulStreams; ++i) {
       pclmul_streams[i] = stream_start;
       stream_start += stream_size;
+    }
+    if constexpr (kPrefetchStrategy != PrefetchStrategy::kDefault) {
+      constexpr size_t kStartLine =
+          kPrefetchStrategy == PrefetchStrategy::kDistant ? 4 : 0;
+      if (kPrefetchStrategy != PrefetchStrategy::kAscendingEntry ||
+          length > kAscendingEntryMaxLength) {
+        for (size_t k = kStartLine; k < kStartLine + 4; ++k) {
+          for (size_t j = 0; j < kNumActiveCrcStreams; ++j) {
+            PrefetchToLocalCache(crc_streams[j] + ABSL_CACHELINE_SIZE * k);
+          }
+          for (size_t j = 0; j < kNumActivePclmulStreams; ++j) {
+            PrefetchToLocalCache(pclmul_streams[j] + ABSL_CACHELINE_SIZE * k);
+          }
+        }
+      }
     }
 
     uint8_t* dst_crc_streams[kMaxStreams];
@@ -849,16 +899,20 @@ class CRC32AcceleratedX86ARMCombinedMultipleStreams
     // loop.
     uint32_t magic = ComputeZeroConstant(stream_size);
 
+    constexpr size_t kPrefetchDistance =
+        kPrefetchStrategy == PrefetchStrategy::kDistant
+            ? 8 * ABSL_CACHELINE_SIZE
+            : size_t{kPrefetchHorizon};
     for (size_t i = 1; i < blocks_per_stream / kBlocksPerIteration; ++i) {
       // Prefetch data for next iterations.
       for (size_t j = 0; j < kNumActiveCrcStreams; ++j) {
-        PrefetchToLocalCache(crc_streams[j] + kPrefetchHorizon);
+        PrefetchToLocalCache(crc_streams[j] + kPrefetchDistance);
         if constexpr (copy_type == CopyType::kTemporal && kShouldPrefetchDst) {
           PrefetchToLocalCache(dst_crc_streams[j] + kDstPrefetchHorizon);
         }
       }
       for (size_t j = 0; j < kNumActivePclmulStreams; ++j) {
-        PrefetchToLocalCache(pclmul_streams[j] + kPrefetchHorizon);
+        PrefetchToLocalCache(pclmul_streams[j] + kPrefetchDistance);
         if constexpr (copy_type == CopyType::kTemporal && kShouldPrefetchDst) {
           PrefetchToLocalCache(dst_pclmul_streams[j] + kDstPrefetchHorizon);
         }
@@ -1207,9 +1261,11 @@ CRCImpl* TryNewCRC32AcceleratedX86ARMCombined() {
   switch (type) {
     case CpuType::kIntelHaswell:
     case CpuType::kAmdNaples:
-    case CpuType::kAmdRome:
       return new CRC32AcceleratedX86ARMCombinedMultipleStreams<
           3, 1, PclmulStreamType::PCLMUL>();
+    case CpuType::kAmdRome:
+      return new CRC32AcceleratedX86ARMCombinedMultipleStreams<
+          3, 1, PclmulStreamType::PCLMUL, PrefetchStrategy::kAscendingEntry>();
     case CpuType::kAmdMilan:
     case CpuType::kAmdGenoa:
     case CpuType::kAmdRyzenV3000:
@@ -1218,10 +1274,10 @@ CRCImpl* TryNewCRC32AcceleratedX86ARMCombined() {
     case CpuType::kAmdVenice:
 #if defined(ABSL_CRC_INTERNAL_HAVE_VPCLMUL)
       return new CRC32AcceleratedX86ARMCombinedMultipleStreams<
-          2, 3, PclmulStreamType::VPCLMUL>();
+          2, 3, PclmulStreamType::VPCLMUL, PrefetchStrategy::kAscendingEntry>();
 #else
       return new CRC32AcceleratedX86ARMCombinedMultipleStreams<
-          3, 1, PclmulStreamType::PCLMUL>();
+          3, 1, PclmulStreamType::PCLMUL, PrefetchStrategy::kAscendingEntry>();
 #endif
     case CpuType::kIntelSapphirerapids:
     case CpuType::kIntelEmeraldrapids:
@@ -1229,7 +1285,7 @@ CRCImpl* TryNewCRC32AcceleratedX86ARMCombined() {
     case CpuType::kIntelDiamondrapids:
 #if defined(ABSL_CRC_INTERNAL_HAVE_VPCLMUL)
       return new CRC32AcceleratedX86ARMCombinedMultipleStreams<
-          3, 3, PclmulStreamType::VPCLMUL>();
+          3, 3, PclmulStreamType::VPCLMUL, PrefetchStrategy::kStreamHeads>();
 #else
       [[fallthrough]];
 #endif
@@ -1257,7 +1313,8 @@ CRCImpl* TryNewCRC32AcceleratedX86ARMCombined() {
     case CpuType::kNvidiaGrace:
     case CpuType::kNvidiaVera:
       return new CRC32AcceleratedX86ARMCombinedMultipleStreams<
-          2, 2, PclmulStreamType::NEON_PCLMUL_EOR3>();
+          2, 2, PclmulStreamType::NEON_PCLMUL_EOR3,
+          PrefetchStrategy::kDistant>();
     case CpuType::kAmpereSiryn:
       return new CRC32AcceleratedX86ARMCombinedMultipleStreams<
           3, 2, PclmulStreamType::NEON_PCLMUL_EOR3>();
