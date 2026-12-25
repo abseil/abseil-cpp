@@ -104,11 +104,9 @@ TEST(CRC32C, ExtendByZeroes) {
   }
 }
 
-// Test ExtendCrc32cByZeroes() for the full range of the size_t length,
-// including every bit. This is important because ExtendCrc32cByZeroes() is
-// implemented using an array of constants, where each entry in the array is
-// used only when a particular bit in the size_t length is set. This test
-// verifies that every entry in that array is correct.
+// Verifies multi-nibble combinations up to UINT64_MAX for both
+// ExtendCrc32cByZeroes() and UnextendCrc32cByZeroes() against known values.
+// Individual radix-16 table entries are verified exhaustively below.
 TEST(CRC32C, ExtendByZeroesAllLengthBits) {
   absl::crc32c_t base_crc = absl::crc32c_t{0xc99465aa};
   const std::array<std::tuple<uint64_t, absl::crc32c_t>, 5> kTestCases = {{
@@ -128,6 +126,39 @@ TEST(CRC32C, ExtendByZeroesAllLengthBits) {
     }
     EXPECT_EQ(absl::ExtendCrc32cByZeroes(base_crc, static_cast<size_t>(length)),
               expected_value);
+    EXPECT_EQ(absl::crc_internal::UnextendCrc32cByZeroes(
+                  expected_value, static_cast<size_t>(length)),
+              base_crc);
+  }
+}
+
+// Exhaustively verifies every radix-16 entry (d * 16^k for 1 <= d <= 15) for
+// both ExtendCrc32cByZeroes() and UnextendCrc32cByZeroes() by induction from
+// a single zero byte checked against ComputeCrc32c(). Zero-extension multiplies
+// in GF(2)[x]/(G), where G = (x + 1) * P_31 with P_31 irreducible (0xf5b4253f,
+// reflected 0xfca42daf, popcount 19). Because ComputeCrc32c("hello world") ==
+// 0xc99465aa has odd popcount (15; ~v has 17) and neither equals P_31, both
+// are units modulo G across CRC-32C pre/post-inversion, so checking one seed
+// uniquely constrains all 32 bits of every entry. Each outer iteration
+// checks d = 1 against 16 repeated steps of the previous nibble, then checks
+// d = 1..15 and their inverses, and carries the 16th step into the next row.
+TEST(CRC32C, ExtendAndUnextendByZeroesAllNibbles) {
+  const std::string base = "hello world";
+  const absl::crc32c_t base_crc = absl::ComputeCrc32c(base);
+  absl::crc32c_t step_crc = absl::ComputeCrc32c(base + '\0');
+  for (size_t shift = 0; shift < sizeof(size_t) * 8; shift += 4) {
+    const size_t step = size_t{1} << shift;
+    SCOPED_TRACE(step);
+    ASSERT_EQ(absl::ExtendCrc32cByZeroes(base_crc, step), step_crc);
+    absl::crc32c_t acc = base_crc;
+    for (size_t d = 1; d < 16; ++d) {
+      acc = absl::ExtendCrc32cByZeroes(acc, step);
+      const size_t len = d * step;
+      SCOPED_TRACE(len);
+      ASSERT_EQ(absl::ExtendCrc32cByZeroes(base_crc, len), acc);
+      ASSERT_EQ(absl::crc_internal::UnextendCrc32cByZeroes(acc, len), base_crc);
+    }
+    step_crc = absl::ExtendCrc32cByZeroes(acc, step);
   }
 }
 
