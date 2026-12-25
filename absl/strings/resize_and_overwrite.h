@@ -58,10 +58,6 @@
 #include "absl/base/optimization.h"
 #include "absl/base/throw_delegate.h"
 
-#ifdef ABSL_HAVE_MEMORY_SANITIZER
-#include <sanitizer/msan_interface.h>
-#endif
-
 #if defined(__cpp_lib_string_resize_and_overwrite) && \
     __cpp_lib_string_resize_and_overwrite >= 202110L
 #define ABSL_INTERNAL_HAS_RESIZE_AND_OVERWRITE 1
@@ -135,26 +131,15 @@ constexpr U DecayCopy(U v) noexcept {
 }
 
 // Wraps `op` so that invoking it checks that the return value is in `[0, n]`.
-// Under MemorySanitizer, marks the newly grown region `[old_size, n)` as
-// uninitialized before invoking `op`.
 template <typename T, typename Op>
 struct CheckedResizeAndOverwriteOp {
   Op op;
-#ifdef ABSL_HAVE_MEMORY_SANITIZER
-  typename T::size_type old_size;
-#endif
 
   // Explicit `inline` preserves Clang's `inlinehint` attribute (matching a
   // lambda's `operator()`).
   // NOLINTNEXTLINE(readability-redundant-inline-specifier)
   inline constexpr typename T::size_type operator()(
       typename T::value_type* buf, const typename T::size_type n) {
-#ifdef ABSL_HAVE_MEMORY_SANITIZER
-    if (old_size < n) {
-      ABSL_ANNOTATE_MEMORY_IS_UNINITIALIZED(
-          buf + old_size, (n - old_size) * sizeof(typename T::value_type));
-    }
-#endif
     auto raw_size = std::move(op)(DecayCopy(buf), DecayCopy(n));
     using ReturnType = decltype(raw_size);
     if constexpr (std::is_signed_v<ReturnType>) {
@@ -166,20 +151,6 @@ struct CheckedResizeAndOverwriteOp {
   }
 };
 
-// Construct `CheckedResizeAndOverwriteOp` directly as an aggregate at call
-// sites rather than via a factory function. Wrapping construction in a helper
-// function adds an intermediate call and extra move of `op`, regressing binary
-// size (b/597878593).
-#ifdef ABSL_HAVE_MEMORY_SANITIZER
-#define ABSL_INTERNAL_CHECKED_RESIZE_AND_OVERWRITE_OP(T, Op, op, old_size) \
-  strings_internal::CheckedResizeAndOverwriteOp<T, Op> {                   \
-    std::move(op), old_size                                                \
-  }
-#else
-#define ABSL_INTERNAL_CHECKED_RESIZE_AND_OVERWRITE_OP(T, Op, op, old_size) \
-  strings_internal::CheckedResizeAndOverwriteOp<T, Op> { std::move(op) }
-#endif
-
 // A less-efficient fallback implementation that uses resize().
 template <typename T, typename Op>
 void StringResizeAndOverwriteFallback(T& str, typename T::size_type n, Op op) {
@@ -187,11 +158,16 @@ void StringResizeAndOverwriteFallback(T& str, typename T::size_type n, Op op) {
     ThrowStdLengthError("absl::StringResizeAndOverwrite");
   }
 #ifdef ABSL_HAVE_MEMORY_SANITIZER
-  const typename T::size_type old_size = str.size();
+  auto old_size = str.size();
 #endif
   str.resize(n);
+#ifdef ABSL_HAVE_MEMORY_SANITIZER
+  if (old_size < n) {
+    ABSL_ANNOTATE_MEMORY_IS_UNINITIALIZED(str.data() + old_size, n - old_size);
+  }
+#endif
   typename T::size_type new_size =
-      ABSL_INTERNAL_CHECKED_RESIZE_AND_OVERWRITE_OP(T, Op, op, old_size)(
+      strings_internal::CheckedResizeAndOverwriteOp<T, Op>{std::move(op)}(
           str.data(), n);
   absl::base_internal::HardeningAssert(str.data()[n] ==
                                        typename T::value_type{});
@@ -200,35 +176,31 @@ void StringResizeAndOverwriteFallback(T& str, typename T::size_type n, Op op) {
 
 template <typename T, typename Op>
 void StringResizeAndOverwriteImpl(T& str, typename T::size_type n, Op op) {
-#ifdef ABSL_HAVE_MEMORY_SANITIZER
-  [[maybe_unused]] const typename T::size_type old_size = str.size();
-#endif
 #ifdef ABSL_INTERNAL_HAS_RESIZE_AND_OVERWRITE
   str.resize_and_overwrite(
-      n, ABSL_INTERNAL_CHECKED_RESIZE_AND_OVERWRITE_OP(T, Op, op, old_size));
+      n, strings_internal::CheckedResizeAndOverwriteOp<T, Op>{std::move(op)});
 #else
   if constexpr (strings_internal::
                     has__google_nonstandard_backport_resize_and_overwrite<
                         T>::value) {
     str.__google_nonstandard_backport_resize_and_overwrite(
-        n, ABSL_INTERNAL_CHECKED_RESIZE_AND_OVERWRITE_OP(T, Op, op, old_size));
+        n, strings_internal::CheckedResizeAndOverwriteOp<T, Op>{std::move(op)});
   } else if constexpr (strings_internal::has__resize_and_overwrite<T>::value) {
     str.__resize_and_overwrite(
-        n, ABSL_INTERNAL_CHECKED_RESIZE_AND_OVERWRITE_OP(T, Op, op, old_size));
+        n, strings_internal::CheckedResizeAndOverwriteOp<T, Op>{std::move(op)});
   } else if constexpr (strings_internal::has__resize_default_init<T>::value) {
     str.__resize_default_init(n);
-    str.__resize_default_init(ABSL_INTERNAL_CHECKED_RESIZE_AND_OVERWRITE_OP(
-        T, Op, op, old_size)(str.data(), n));
+    str.__resize_default_init(
+        strings_internal::CheckedResizeAndOverwriteOp<T, Op>{std::move(op)}(
+            str.data(), n));
   } else if constexpr (strings_internal::has_Resize_and_overwrite<T>::value) {
     str._Resize_and_overwrite(
-        n, ABSL_INTERNAL_CHECKED_RESIZE_AND_OVERWRITE_OP(T, Op, op, old_size));
+        n, strings_internal::CheckedResizeAndOverwriteOp<T, Op>{std::move(op)});
   } else {
     strings_internal::StringResizeAndOverwriteFallback(str, n, std::move(op));
   }
 #endif
 }
-
-#undef ABSL_INTERNAL_CHECKED_RESIZE_AND_OVERWRITE_OP
 
 }  // namespace strings_internal
 
@@ -246,22 +218,9 @@ void StringResizeAndOverwriteImpl(T& str, typename T::size_type n, Op op) {
 // value to `buf[buf_size]`.
 template <typename T, typename Op>
 void StringResizeAndOverwrite(T& str, typename T::size_type n, Op op) {
-#ifdef ABSL_HAVE_MEMORY_SANITIZER
-  const typename T::size_type old_size = str.size();
-#endif
   strings_internal::StringResizeAndOverwriteImpl(str, n, std::move(op));
-#ifdef ABSL_HAVE_MEMORY_SANITIZER
-  // Only check the newly grown region `[old_size, str.size()]` (including the
-  // trailing NUL terminator). Checking the entire string would cause quadratic
-  // MSan verification on repeated small appends or shrinks.
-  if (str.size() > old_size) {
-    __msan_check_mem_is_initialized(
-        str.data() + old_size,
-        (str.size() - old_size + 1) * sizeof(typename T::value_type));
-  } else {
-    __msan_check_mem_is_initialized(str.data() + str.size(),
-                                    sizeof(typename T::value_type));
-  }
+#if defined(ABSL_HAVE_MEMORY_SANITIZER)
+  __msan_check_mem_is_initialized(str.data(), str.size());
 #endif
 }
 
