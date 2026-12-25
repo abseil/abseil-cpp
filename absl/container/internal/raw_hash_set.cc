@@ -1727,7 +1727,7 @@ void* GrowToNextCapacityAndPrepareInsert(
   const AllocPolicy& alloc_policy = *policy.alloc_policy;
   size_t new_capacity = NextGrowthCapacity(old_capacity);
   // On 64-bit, every valid table has `max_cap >= ReservedSizeToCapacity(256)`
-  // (319 for 16-wide groups, 311 for 8-wide), so small-table growths with
+  // (303 for 16-wide and 8-wide groups), so small-table growths with
   // `new_capacity <= kMinMaxCapacity` can never hit `max_cap`. On 32-bit, this
   // evaluates to 0.
   constexpr size_t kMinMaxCapacity = MaxValidCapacity(

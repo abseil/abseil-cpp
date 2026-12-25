@@ -773,7 +773,12 @@ TEST(Util, CapacityToGrowthSmallValues) {
     EXPECT_EQ(CapacityToGrowth(7), 6);
     EXPECT_EQ(CapacityToGrowth(63), 56);
   }
-  EXPECT_EQ(CapacityToGrowth(127), 112);
+  EXPECT_EQ(CapacityToGrowth(79), 70);
+  EXPECT_EQ(CapacityToGrowth(127), 113);
+  EXPECT_EQ(CapacityToGrowth(255), 226);
+  EXPECT_EQ(CapacityToGrowth(511), 452);
+  EXPECT_EQ(CapacityToGrowth(655), 579);
+  EXPECT_EQ(CapacityToGrowth(1023), 904);
 }
 
 TEST(Table, ReserveGroupWidthCapacity) {

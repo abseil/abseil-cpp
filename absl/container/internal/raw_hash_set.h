@@ -155,11 +155,12 @@
 // To `insert`, we compose `unchecked_insert` with `find`. We compute `h(x)` and
 // perform a `find` to see if it's already present; if it is, we're done. If
 // it's not, we may decide the table is getting overcrowded (i.e. the load
-// factor is greater than 7/8 for big tables; tables smaller than one probing
-// group use a max load factor of 1); in this case, we allocate a bigger array,
-// `unchecked_insert` each element of the table into the new array (we know that
-// no insertion here will insert an already-present value), and discard the old
-// backing array. At this point, we may `unchecked_insert` the value `x`.
+// factor is greater than 113/128 for big tables; tables smaller than one
+// probing group use a max load factor of 1); in this case, we allocate a bigger
+// array, `unchecked_insert` each element of the table into the new array (we
+// know that no insertion here will insert an already-present value), and
+// discard the old backing array. At this point, we may `unchecked_insert` the
+// value `x`.
 //
 // Below, `unchecked_insert` is partly implemented by `prepare_insert`, which
 // presents a viable, initialized slot pointee to the caller.
@@ -446,27 +447,32 @@ constexpr bool is_single_group(size_t capacity) {
 }
 
 // General notes on capacity/growth methods below:
-// - We use 7/8th as maximum load factor for large tables. For 16-wide groups,
-//   that gives an average of two empty slots per group.
+// - We use 113/128 (~88.28%) as maximum load factor for large tables (enabled
+//   by backward triangular probing, which avoids colliding with LowestBitSet()
+//   spillover at the right edge of full groups).
 // - For `capacity < Group::kWidth / 2`, growth == capacity. In this case,
 //   `2 * capacity + 1 < Group::kWidth`, so the cloned control bytes always
 //   contain at least one dummy `kEmpty` byte inside any group load and we
 //   never need a real empty slot.
 // - For `Group::kWidth / 2 <= capacity <= kMaxCapacityForLoadFactorOne`, we
 //   leave one empty slot.
-// - For `capacity > kMaxCapacityForLoadFactorOne`, growth is 7/8*capacity.
+// - For `capacity > kMaxCapacityForLoadFactorOne`, `n = capacity + 1` is a
+//   multiple of `Group::kWidth` (at least 8), so `n - (n >> 3) + (n >> 7)`
+//   equals `floor(n * 113 / 128)` exactly and is strictly increasing across
+//   the transition from `kMaxCapacityForLoadFactorOne`.
 constexpr inline size_t kMaxCapacityForLoadFactorOne = Group::kWidth * 4 - 1;
 
 // Given `capacity`, applies the load factor; i.e., it returns the maximum
 // number of values we should put into the table before a resizing rehash.
 constexpr size_t CapacityToGrowth(size_t capacity) {
   ABSL_SWISSTABLE_ASSERT(IsValidCapacity(capacity));
-  // `capacity*7/8`
   if (capacity <= kMaxCapacityForLoadFactorOne) {
     // For small capacities we leave at most one empty slot.
     return capacity - (capacity >= Group::kWidth / 2);
   }
-  return capacity - capacity / 8;
+  // `(capacity + 1) * 113 / 128` (exact for all valid multi-group capacities).
+  const size_t n = capacity + 1;
+  return n - (n >> 3) + (n >> 7);
 }
 
 // The largest valid `num_positions` (`capacity + 1`). Larger values are debug
@@ -493,7 +499,7 @@ constexpr size_t MaxStorableSize() {
 // Given the `size` a table is reserved for (at most `MaxStorableSize()`),
 // returns the target capacity (0 for `size == 0`). Single-group tables never
 // probe, so they use the exact minimum capacity. Larger tables target a
-// slightly-below-max load factor (~16/19 ~= 84.2% with 1 slot of headroom,
+// slightly-below-max load factor (~128/151 ~= 84.8% with 1 slot of headroom,
 // aligned up to a valid multi-group capacity and clamped at
 // `MaxStorableCapacity()`) to keep probing short and avoid immediate growth on
 // slight reservation overshoot.
@@ -501,12 +507,14 @@ template <size_t kSizeOfSizeT = sizeof(size_t)>
 constexpr size_t ReservedSizeToCapacity(size_t size) {
   if (size < Group::kWidth - 1) return size + (size >= Group::kWidth / 2);
   ABSL_SWISSTABLE_ASSERT(size <= MaxStorableSize<kSizeOfSizeT>());
-  // 19/16 = 1 + 1/8 + 1/16 > 8/7, so this avoids runtime division while always
-  // satisfying `CapacityToGrowth(cap) >= size`.
+  // 151/128 = 1 + 1/8 + 1/16 - 1/128 > 128/113, so this avoids runtime
+  // division while always satisfying `CapacityToGrowth(cap) >= size` with
+  // ~3.5 percentage points of headroom below the 113/128 max load factor.
   const size_t target_size = size + 1;
-  return (std::min)(MaxStorableCapacity<kSizeOfSizeT>(),
-                    AlignCapacityUp(target_size + (target_size >> 3) +
-                                    (target_size >> 4)));
+  return (std::min)(
+      MaxStorableCapacity<kSizeOfSizeT>(),
+      AlignCapacityUp(target_size + (target_size >> 3) + (target_size >> 4) -
+                      (target_size >> 7)));
 }
 
 // Capacity below which tables double (`2x + 1`) on growth to avoid allocation
