@@ -196,6 +196,18 @@ class LogEntry final {
     return stacktrace_;
   }
 
+  // LogEntry::encoded_stacktrace()
+  //
+  // Optional caller-owned encoded stacktrace payload attached via
+  // `LOG(...).WithEncodedStacktrace(...)`.  The payload format is
+  // sink-defined; returns an empty `std::string_view` when unset.
+  //
+  // The buffer does not outlive the entry; if you need the data later, you must
+  // copy it.
+  std::string_view encoded_stacktrace() const ABSL_ATTRIBUTE_LIFETIME_BOUND {
+    return encoded_stacktrace_;
+  }
+
  private:
   LogEntry() = default;
 
@@ -211,6 +223,7 @@ class LogEntry final {
   size_t prefix_len_;
   std::string_view encoding_;
   std::string stacktrace_;
+  std::string_view encoded_stacktrace_;
 
   friend class log_internal::LogEntryTestPeer;
   friend class log_internal::LogMessage;
