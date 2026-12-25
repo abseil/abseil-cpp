@@ -153,6 +153,33 @@ inline constexpr SpinLockWaitTransition kCallOnceTransitions[] = {
     {kOnceRunning, kOnceWaiter, false},
     {kOnceDone, kOnceDone, true}};
 
+// Ends the current attempt to run the function passed to call_once() when
+// destroyed.  Unless MarkDone() was called, the function exited with an
+// exception, so the flag returns to kOnceInit for another caller to retry.
+class CallOnceAttempt {
+ public:
+  explicit CallOnceAttempt(std::atomic<uint32_t>* absl_nonnull control)
+      : control_(control) {}
+  CallOnceAttempt(const CallOnceAttempt&) = delete;
+  CallOnceAttempt& operator=(const CallOnceAttempt&) = delete;
+
+  ~CallOnceAttempt() {
+    uint32_t old_control =
+        control_->exchange(final_state_, std::memory_order_release);
+    if (old_control == base_internal::kOnceWaiter) {
+      // Wake every waiter, even when retrying: only one waiter can claim the
+      // next attempt, and the rest go back to waiting for it.
+      base_internal::SpinLockWake(control_, true);
+    }
+  }
+
+  void MarkDone() { final_state_ = kOnceDone; }
+
+ private:
+  std::atomic<uint32_t>* absl_nonnull control_;
+  uint32_t final_state_ = kOnceInit;
+};
+
 template <typename Callable, typename... Args>
     void
     CallOnceImpl(std::atomic<uint32_t>* absl_nonnull control,
@@ -178,18 +205,18 @@ template <typename Callable, typename... Args>
   // The base_internal::SpinLockWait() call returns either kOnceInit or
   // kOnceDone. If it returns kOnceDone, it must have loaded the control word
   // with std::memory_order_acquire and seen a value of kOnceDone.
+  // Claiming kOnceInit must also be an acquire, to synchronize with a previous
+  // attempt that exited with an exception.
   uint32_t old_control = kOnceInit;
   if (control->compare_exchange_strong(old_control, kOnceRunning,
+                                       std::memory_order_acquire,
                                        std::memory_order_relaxed) ||
       base_internal::SpinLockWait(
           control, static_cast<int>(std::size(kCallOnceTransitions)),
           kCallOnceTransitions, scheduling_mode) == kOnceInit) {
+    CallOnceAttempt attempt(control);
     std::invoke(std::forward<Callable>(fn), std::forward<Args>(args)...);
-    old_control =
-        control->exchange(base_internal::kOnceDone, std::memory_order_release);
-    if (old_control == base_internal::kOnceWaiter) {
-      base_internal::SpinLockWake(control, true);
-    }
+    attempt.MarkDone();
   }  // else *control is already kOnceDone
 }
 
