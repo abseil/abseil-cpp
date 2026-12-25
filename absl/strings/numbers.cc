@@ -419,7 +419,12 @@ static constexpr double kDoublePrecisionCheckMax =
 // floating-point std::to_chars also requires macOS 13.3+ / iOS 16.3+ dylib
 // support (tracked via _LIBCPP_AVAILABILITY_HAS_TO_CHARS_FLOATING_POINT in
 // libc++ 16+ / Xcode 14.3+, and marked unavailable on Apple in libc++ 14-15).
-#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+// On Hexagon DSPs, binaries compiled with newer Hexagon SDK libc++ headers can
+// still run against older on-device CDSP firmware libc++.so.1 that lacks
+// floating-point std::to_chars, causing dlopen relocation failures.
+#if defined(__hexagon__)
+#define ABSL_INTERNAL_HAVE_STD_TO_CHARS_FLOAT 0
+#elif defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
 #define ABSL_INTERNAL_HAVE_STD_TO_CHARS_FLOAT 1
 #elif defined(_LIBCPP_VERSION) && _LIBCPP_VERSION >= 14000 &&       \
     ((defined(_LIBCPP_AVAILABILITY_HAS_TO_CHARS_FLOATING_POINT) &&  \
