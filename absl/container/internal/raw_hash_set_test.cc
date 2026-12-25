@@ -1098,7 +1098,7 @@ TEST(HashtableDataTest, CommonFieldsSizeCarryAndBorrow) {
   // Exercise `IncrementSizeAndOverwriteEmptyAsFull` carries without corrupting
   // adjacent inline fields.
   common->set_size_to_zero();
-  common->generate_new_seed(/*has_infoz=*/true);
+  common->generate_new_seed();
   common->set_has_infoz();
   const size_t initial_growth_left = CapacityToGrowth(1023);
   common->InitGrowthLeftNoDeleted(initial_growth_left, 1023);
@@ -1182,9 +1182,6 @@ TEST(HashtableDataTest, HashtableInlineDataMetadata) {
     seeds.insert(data.seed().seed() >> kSeedShift);
   }
   EXPECT_EQ(seeds.size(), size_t{1} << HashtableInlineData::kSeedBitCount);
-
-  data.set_sampled_seed();
-  EXPECT_TRUE(data.is_sampled_seed());
 
   // Infoz
   EXPECT_FALSE(data.has_infoz());
@@ -5415,6 +5412,42 @@ TEST(RawHashSamplerTest, ReportsNonZeroProbeLengthOnOverflowingRehash) {
     for (size_t i = 0; i < kNumElements; ++i) {
       ASSERT_TRUE(t.contains(static_cast<int64_t>(i))) << i;
     }
+  }
+}
+
+TYPED_TEST(RawHashSamplerTest, SampledTablesUseVariedSeeds) {
+  SampleEveryTable sample_all;
+  std::set<size_t> seeds;
+  for (int i = 0; i < 16; ++i) {
+    TypeParam t;
+    for (int k = 0; k < 4; ++k) t.insert(k);
+    ASSERT_NE(HashtablezInfoHandlePeer::GetInfo(t), nullptr);
+    seeds.insert(RawHashSetTestOnlyAccess::GetCommon(t).seed().seed());
+  }
+  EXPECT_GT(seeds.size(), size_t{8});
+}
+
+TEST(RawHashSamplerTest, RecordsUnseededHashes) {
+  SampleEveryTable sample_all;
+  using Table = absl::flat_hash_set<NonSooIntTableSlotType, BadFastHash>;
+  Table t;
+  ASSERT_EQ(t.capacity(), 0);
+  int next = 0;
+  for (int i = 0; i < 4; ++i) t.insert(next++);  // Covers non-SOO 1 -> 3.
+  t.rehash(64);
+  const size_t cap = t.capacity();
+  while (t.size() < CapacityToGrowth(cap)) t.insert(next++);
+  for (int i = 0; i < static_cast<int>(cap / 2); ++i) t.erase(i);
+  ASSERT_GT(RawHashSetTestOnlyAccess::CountTombstones(t), size_t{0});
+  t.insert(next++);  // Drops deletes in place.
+  EXPECT_EQ(t.capacity(), cap);
+  EXPECT_EQ(RawHashSetTestOnlyAccess::CountTombstones(t), size_t{0});
+  Table copy = t;
+  for (Table* table : {&t, &copy}) {
+    const HashtablezInfo* info = HashtablezInfoHandlePeer::GetInfo(*table);
+    ASSERT_NE(info, nullptr);
+    EXPECT_EQ(info->hashes_bitwise_or.load(std::memory_order_relaxed), 0);
+    EXPECT_EQ(TestOnlyStuckBits(*info), ~TestOnlyIgnoredBitsMask());
   }
 }
 #endif  // ABSL_INTERNAL_HASHTABLEZ_SAMPLE

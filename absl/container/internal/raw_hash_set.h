@@ -623,6 +623,13 @@ inline size_t ApplySeed(size_t hash, PerTableSeed seed) {
   return hash ^ seed.seed();
 }
 
+// Inverts `ApplySeed(unseeded, seed)`. Used on cold hashtablez paths so sampled
+// tables keep normal per-table seeds while still recording unseeded hashes for
+// stuck-bit detection.
+inline size_t UnapplySeed(size_t hash, PerTableSeed seed) {
+  return hash ^ seed.seed();
+}
+
 // Stored the information regarding number of slots we can still fill
 // without needing to rehash.
 //
@@ -831,12 +838,6 @@ class HashtableInlineData {
 
   void generate_new_seed() { set_seed(NextHashTableSeed()); }
 
-  // We need to use a constant seed when the table is sampled so that sampled
-  // hashes use the same seed and can e.g. identify stuck bits accurately.
-  void set_sampled_seed() { set_seed(kSampledSeed); }
-
-  bool is_sampled_seed() const { return (data_ & kSeedMask) == kSampledSeed; }
-
   // Returns true if the table has infoz.
   bool has_infoz() const {
     return ABSL_PREDICT_FALSE((data_ & kHasInfozMask) != 0);
@@ -942,10 +943,6 @@ class HashtableInlineData {
   // For SOO tables, the seed is unused, and its lowest bit is repurposed to
   // track whether the table has already queried should_sample_soo().
   static constexpr uint64_t kSooHasTriedSamplingMask = 1;
-
-  // We need to use a constant seed when the table is sampled so that sampled
-  // hashes use the same seed and can e.g. identify stuck bits accurately.
-  static constexpr uint8_t kSampledSeed = (1 << kSeedBitCount) - 1;
 
   // Returns the bits of `data_` that encode `capacity`.
   static uint64_t CapacityBits(HashtableCapacity capacity) {
@@ -1498,18 +1495,10 @@ class CommonFields : public CommonFieldsGenerationInfo {
 
   // The seed used for the hash function.
   PerTableSeed seed() const { return inline_data_.seed(); }
-  // Generates a new seed the hash function.
+  // Generates a new seed for the hash function.
   // The table will be invalidated if `!empty()` because hash is being changed.
   // In such cases, we will need to rehash the table.
-  void generate_new_seed(bool has_infoz) {
-    // Note: we can't use has_infoz() here because we set has_infoz later than
-    // we generate the seed.
-    if (ABSL_PREDICT_FALSE(has_infoz)) {
-      inline_data_.set_sampled_seed();
-      return;
-    }
-    inline_data_.generate_new_seed();
-  }
+  void generate_new_seed() { inline_data_.generate_new_seed(); }
   void set_no_seed_for_testing() {
     ABSL_SWISSTABLE_ASSERT(!has_infoz());
     inline_data_.set_no_seed_for_testing();
@@ -1589,10 +1578,7 @@ class CommonFields : public CommonFieldsGenerationInfo {
   GrowthInfoLowerBound RebalanceGrowthLeftLowerBound(size_t capacity);
 
   bool has_infoz() const { return inline_data_.has_infoz(); }
-  void set_has_infoz() {
-    ABSL_SWISSTABLE_ASSERT(inline_data_.is_sampled_seed());
-    inline_data_.set_has_infoz();
-  }
+  void set_has_infoz() { inline_data_.set_has_infoz(); }
 
   HashtablezInfoHandle infoz_from_control(ctrl_t* ctrl) const;
   HashtablezInfoHandle infoz_ptr() const;

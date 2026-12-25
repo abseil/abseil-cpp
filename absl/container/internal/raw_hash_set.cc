@@ -716,8 +716,12 @@ void* DropDeletesWithoutResizeAndPrepareInsert(
   ResetGrowthLeft(capacity, common.size(), common);
   FindInfo find_info = find_first_non_full(capacity, ctrl, new_hash);
   SetCtrl(capacity, ctrl, find_info.offset, H2(new_hash), slot_size);
-  common.infoz().RecordInsertMiss(new_hash, find_info.probe_length);
-  common.infoz().RecordRehash(total_probe_length);
+  if (ABSL_PREDICT_FALSE(common.has_infoz())) {
+    auto infoz = common.infoz();
+    infoz.RecordInsertMiss(UnapplySeed(new_hash, common.seed()),
+                           find_info.probe_length);
+    infoz.RecordRehash(total_probe_length);
+  }
   return SlotAddress(slot_array, find_info.offset, slot_size);
 }
 
@@ -1236,11 +1240,11 @@ size_t FindNewPositionsAndTransferSlots(
 }
 
 ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void ReportGrowthToInfozImpl(
-    CommonFields& common, HashtablezInfoHandle infoz, size_t hash,
+    CommonFields& common, HashtablezInfoHandle infoz, size_t unseeded_hash,
     size_t total_probe_length, size_t distance_from_desired) {
   infoz.RecordStorageChanged(common.size() - 1, common.capacity());
   infoz.RecordRehash(total_probe_length);
-  infoz.RecordInsertMiss(hash, distance_from_desired);
+  infoz.RecordInsertMiss(unseeded_hash, distance_from_desired);
   common.set_has_infoz();
   common.set_infoz(infoz);
 }
@@ -1249,19 +1253,19 @@ ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void ReportGrowthToInfozImpl(
 ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void
 ReportSingleGroupTableGrowthToInfoz(CommonFields& common, ctrl_t* old_ctrl,
                                     size_t hash) {
-  ReportGrowthToInfozImpl(common, common.infoz_from_control(old_ctrl), hash,
+  ReportGrowthToInfozImpl(common, common.infoz_from_control(old_ctrl),
+                          UnapplySeed(hash, common.seed()),
                           /*total_probe_length=*/0,
                           /*distance_from_desired=*/0);
 }
 
-// Specialization that computes hash and generates new seed.
+// Specialization that computes the unseeded hash for a single-element table.
 ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void
 ReportSingleElementTableGrowthToInfozAndForceSample(
     CommonFields& common, const AllocPolicy& __restrict policy,
     EncodedHashKey hasher, HashForKeyFn get_hash) {
   HashtablezInfoHandle infoz = ForcedTrySample(policy);
-  common.generate_new_seed(/*has_infoz=*/true);
-  ReportGrowthToInfozImpl(common, infoz, HashForKey(common, hasher, get_hash),
+  ReportGrowthToInfozImpl(common, infoz, get_hash(hasher),
                           /*total_probe_length=*/0,
                           /*distance_from_desired=*/0);
 }
@@ -1271,18 +1275,18 @@ ReportSingleElementTableGrowthToInfozAndForceSample(
 // match argument order in callers.
 ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void ReportInsertMissToInfoz(
     CommonFields& common, size_t probe_length, size_t hash) {
-  common.infoz().RecordInsertMiss(hash, probe_length);
+  common.infoz().RecordInsertMiss(UnapplySeed(hash, common.seed()),
+                                  probe_length);
 }
 
 // Outlines cold infoz recording with computation of hash so callers can
-// avoid calling the hash function and seed extraction in the hot path.
-// `common` is first and `get_hash` is third to match argument order in callers.
+// avoid calling the hash function in the hot path.
+// `common` is first and `hasher` is third to match argument order in callers.
 ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void
 ReportInsertMissToInfozAndComputeHash(CommonFields& common, size_t probe_length,
                                       EncodedHashKey hasher,
                                       HashForKeyFn get_hash) {
-  common.infoz().RecordInsertMiss(HashForKey(common, hasher, get_hash),
-                                  probe_length);
+  common.infoz().RecordInsertMiss(get_hash(hasher), probe_length);
 }
 
 // Outlines cold infoz recording with computation of probe_length and slot
@@ -1300,15 +1304,17 @@ ReportInsertMissToInfozAndGetSlot(CommonFields& common, size_t slot_size,
   while (probe_capacity.Distance(seq.offset(), target) >= Group::kWidth) {
     seq.next();
   }
-  common.infoz().RecordInsertMiss(hash, seq.index());
+  common.infoz().RecordInsertMiss(UnapplySeed(hash, common.seed()),
+                                  seq.index());
   return SlotAddress(common.slot_array(cap), target, slot_size);
 }
 
 ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void ReportGrowthToInfoz(
     CommonFields& common, ctrl_t* old_ctrl, size_t hash,
     size_t total_probe_length, size_t distance_from_desired) {
-  ReportGrowthToInfozImpl(common, common.infoz_from_control(old_ctrl), hash,
-                          total_probe_length, distance_from_desired);
+  ReportGrowthToInfozImpl(common, common.infoz_from_control(old_ctrl),
+                          UnapplySeed(hash, common.seed()), total_probe_length,
+                          distance_from_desired);
 }
 
 ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void ReportResizeToInfoz(
@@ -1407,7 +1413,7 @@ void ResizeEmptyNonAllocatedTableImpl(CommonFields& common,
   common.set_capacity(new_capacity);
   common.set_control(new_ctrl);
   common.set_size_to_zero();
-  common.generate_new_seed(has_infoz);
+  common.generate_new_seed();
 
   ResetCtrl(new_capacity, new_ctrl, new_slots, slot_size);
   ResetGrowthLeft(new_capacity, /*occupied_elements=*/0, common);
@@ -1494,7 +1500,7 @@ ABSL_ATTRIBUTE_NOINLINE void ResizeTableWithSeedChangeImpl(
   const auto [new_ctrl, new_slots] = AllocBackingArray(
       common, alloc_policy, new_capacity, slot_size, has_infoz);
   common.set_capacity(new_capacity);
-  common.generate_new_seed(has_infoz);
+  common.generate_new_seed();
   ResetCtrl(new_capacity, new_ctrl, new_slots, slot_size);
   const size_t total_probe_length = FindNewPositionsAndTransferSlots(
       common, policy, old_ctrl, old_slots, old_capacity, old_size, new_ctrl,
@@ -1659,10 +1665,7 @@ void* Grow1To3AndPrepareInsert(CommonFields& common,
   constexpr size_t kOldCapacity = 1;
   constexpr size_t kNewCapacity = kInitialAllocatedCapacity;
 
-  if (ABSL_PREDICT_TRUE(!has_infoz)) {
-    // When we're sampled, we already have a seed.
-    common.generate_new_seed(/*has_infoz=*/false);
-  }
+  common.generate_new_seed();
   const size_t new_hash = HashForKey(common, hasher, get_hash);
   h2_t new_h2 = H2(new_hash);
   // Seed bits do not overlap H2, so `common.seed()` does not affect
@@ -2250,7 +2253,7 @@ void* GrowSooTableToNextCapacityAndPrepareInsert(
   // Generate the seed and compute hashes before `AllocBackingArray` so
   // `hasher`, `get_hash`, and `new_ctrl`/`new_slots` do not need to be spilled
   // across calls.
-  common.generate_new_seed(/*has_infoz=*/false);
+  common.generate_new_seed();
   // Seed bits do not overlap H2; apply `common.seed()` after
   // `AllocBackingArray` so only one hash value stays live across calls.
   const size_t unseeded_new_hash = get_hash(hasher);
@@ -2418,12 +2421,13 @@ void Copy(CommonFields& common, const PolicyFunctions& __restrict policy,
       [&](const ctrl_t*, void* that_slot) {
         // The table is guaranteed to be empty, so we can do faster than
         // a full `insert`.
-        const size_t hash = ApplySeed((*hasher)(hash_fn, that_slot), seed);
+        const size_t unseeded = (*hasher)(hash_fn, that_slot);
+        const size_t hash = ApplySeed(unseeded, seed);
         ctrl_t* ctrl = common.control();
         FindInfo target = find_first_non_full(cap, ctrl, hash);
         offset = target.offset;
         SetCtrl(cap, ctrl, offset, H2(hash), slot_size);
-        infoz.RecordInsertMiss(hash, target.probe_length);
+        infoz.RecordInsertMiss(unseeded, target.probe_length);
         copy_fn(&common, SlotAddress(target_slot_array, offset, slot_size),
                 that_slot);
         common.maybe_increment_generation_on_insert();
