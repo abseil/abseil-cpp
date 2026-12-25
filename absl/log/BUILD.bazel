@@ -189,6 +189,7 @@ cc_library(
     deps = [
         ":log_entry",
         "//absl/base:config",
+        "//absl/base:log_severity",
     ],
 )
 
@@ -201,6 +202,7 @@ cc_library(
     deps = [
         ":log_sink",
         "//absl/base:config",
+        "//absl/base:log_severity",
         "//absl/base:nullability",
         "//absl/log/internal:log_sink_set",
     ],
