@@ -192,11 +192,17 @@ T& ObjectInLocalStorage(TypeErasedState* const state) {
 
 // The type for functions issuing lifetime-related operations: move and dispose
 // A pointer to such a function is contained in each `AnyInvocable` instance.
-// NOTE: When specifying `FunctionToCall::`dispose, the same state must be
-// passed as both "from" and "to".
-using ManagerType = void(FunctionToCall /*operation*/,
-                         TypeErasedState* /*from*/,
-                         TypeErasedState* /*to*/) noexcept(true);
+//
+// PERFORMANCE NOTE: DO NOT CHANGE THE ORDER (OR MEANING) OF THE PARAMETERS.
+// They have been tuned to optimize codegen, allowing e.g. the `this` pointer to
+// be passed as-is as the first argument in many cases, without register
+// reshuffling.
+//
+// NOTE: When specifying `FunctionToCall::`dispose, the state must be passed in
+// "to", and the "from" parameter must be `nullptr`. This is to optimize the
+// generated code.
+using ManagerType = void(TypeErasedState* /*to*/, TypeErasedState* /*from*/,
+                         FunctionToCall /*operation*/) noexcept(true);
 
 // The type for functions issuing the actual invocation of the object
 // A pointer to such a function is contained in each AnyInvocable instance.
@@ -206,8 +212,8 @@ using InvokerType = ReturnType(
 
 // The manager that is used when AnyInvocable is empty or holds an empty
 // trivially copyable target object in local storage.
-inline void EmptyManager(FunctionToCall operation, TypeErasedState* /*from*/,
-                         TypeErasedState* const to) noexcept {
+inline void EmptyManager(TypeErasedState* const to, TypeErasedState* /*from*/,
+                         FunctionToCall operation) noexcept {
   switch (operation) {
     case FunctionToCall::relocate_from_to:
     case FunctionToCall::relocate_from_to_and_query_rust:
@@ -223,9 +229,9 @@ inline void EmptyManager(FunctionToCall operation, TypeErasedState* /*from*/,
 
 // The manager that is used when a non-empty trivially copyable target function
 // fits in a single pointer-sized word of local storage.
-inline void LocalManagerTrivialSingleWord(FunctionToCall operation,
+inline void LocalManagerTrivialSingleWord(TypeErasedState* const to,
                                           TypeErasedState* const from,
-                                          TypeErasedState* const to) noexcept {
+                                          FunctionToCall operation) noexcept {
   switch (operation) {
     case FunctionToCall::relocate_from_to:
     case FunctionToCall::relocate_from_to_and_query_rust: {
@@ -257,9 +263,9 @@ inline void LocalManagerTrivialSingleWord(FunctionToCall operation,
 
 // The manager that is used when a target function is in local storage, is a
 // trivially copyable type, and spans more than one pointer-sized word.
-inline void LocalManagerTrivial(FunctionToCall operation,
+inline void LocalManagerTrivial(TypeErasedState* const to,
                                 TypeErasedState* const from,
-                                TypeErasedState* const to) noexcept {
+                                FunctionToCall operation) noexcept {
   switch (operation) {
     case FunctionToCall::relocate_from_to:
     case FunctionToCall::relocate_from_to_and_query_rust: {
@@ -305,24 +311,25 @@ inline void LocalManagerTrivial(FunctionToCall operation,
 // The manager that is used when a target function is in local storage and is
 // not a trivially copyable type.
 template <class T>
-void LocalManagerNontrivial(FunctionToCall operation,
+void LocalManagerNontrivial(TypeErasedState* const to,
                             TypeErasedState* const from,
-                            TypeErasedState* const to) noexcept {
+                            FunctionToCall operation) noexcept {
   static_assert(IsStoredLocally<T>(),
                 "Local storage must only be used for supported types.");
   static_assert(!std::is_trivially_copyable_v<T>,
                 "Locally stored types must be trivially copyable.");
 
-  T& from_object = (ObjectInLocalStorage<T>)(from);
-
   switch (operation) {
     case FunctionToCall::relocate_from_to:
-    case FunctionToCall::relocate_from_to_and_query_rust:
+    case FunctionToCall::relocate_from_to_and_query_rust: {
+      T& from_object = (ObjectInLocalStorage<T>)(from);
       // NOTE: Requires that the left-hand operand is already empty.
       ::new (static_cast<void*>(&to->storage)) T(std::move(from_object));
-      [[fallthrough]];
-    case FunctionToCall::dispose:
       from_object.~T();  // Must not throw. // NOLINT
+      return;
+    }
+    case FunctionToCall::dispose:
+      (ObjectInLocalStorage<T>)(to).~T();  // Must not throw. // NOLINT
       return;
   }
   ABSL_UNREACHABLE();
@@ -347,9 +354,9 @@ ReturnType LocalInvoker(
 
 // The manager that is used when a target function is in remote storage and it
 // has a trivial destructor
-inline void RemoteManagerTrivial(FunctionToCall operation,
+inline void RemoteManagerTrivial(TypeErasedState* const to,
                                  TypeErasedState* const from,
-                                 TypeErasedState* const to) noexcept {
+                                 FunctionToCall operation) noexcept {
   switch (operation) {
     case FunctionToCall::relocate_from_to:
     case FunctionToCall::relocate_from_to_and_query_rust:
@@ -364,9 +371,9 @@ inline void RemoteManagerTrivial(FunctionToCall operation,
       return;
     case FunctionToCall::dispose:
 #if defined(__cpp_sized_deallocation)
-      ::operator delete(from->remote.target, from->remote.size);
+      ::operator delete(to->remote.target, to->remote.size);
 #else   // __cpp_sized_deallocation
-      ::operator delete(from->remote.target);
+      ::operator delete(to->remote.target);
 #endif  // __cpp_sized_deallocation
       return;
   }
@@ -376,9 +383,9 @@ inline void RemoteManagerTrivial(FunctionToCall operation,
 // The manager that is used when a target function is in remote storage and the
 // destructor of the type is not trivial
 template <class T>
-void RemoteManagerNontrivial(FunctionToCall operation,
+void RemoteManagerNontrivial(TypeErasedState* const to,
                              TypeErasedState* const from,
-                             TypeErasedState* const to) noexcept {
+                             FunctionToCall operation) noexcept {
   static_assert(!IsStoredLocally<T>(),
                 "Remote storage must only be used for types that do not "
                 "qualify for local storage.");
@@ -390,7 +397,7 @@ void RemoteManagerNontrivial(FunctionToCall operation,
       to->remote.target = from->remote.target;
       return;
     case FunctionToCall::dispose:
-      ::delete static_cast<T*>(from->remote.target);  // Must not throw.
+      ::delete static_cast<T*>(to->remote.target);  // Must not throw.
       return;
   }
   ABSL_UNREACHABLE();
@@ -514,7 +521,7 @@ class CoreImpl {
       }
     } else if constexpr (IsCompatibleAnyInvocable<DecayedT>::value) {
       // In this case we can "steal the guts" of the other AnyInvocable.
-      f.manager_(FunctionToCall::relocate_from_to, &f.state_, &state_);
+      f.manager_(&state_, &f.state_, FunctionToCall::relocate_from_to);
       manager_ = f.manager_;
       invoker_ = f.invoker_;
 
@@ -541,7 +548,7 @@ class CoreImpl {
   }
 
   CoreImpl(CoreImpl&& other) noexcept {
-    other.manager_(FunctionToCall::relocate_from_to, &other.state_, &state_);
+    other.manager_(&state_, &other.state_, FunctionToCall::relocate_from_to);
     manager_ = other.manager_;
     invoker_ = other.invoker_;
     other.manager_ = EmptyManager;
@@ -559,7 +566,7 @@ class CoreImpl {
     Clear();
 
     // Perform the actual move/destroy operation on the target function.
-    other.manager_(FunctionToCall::relocate_from_to, &other.state_, &state_);
+    other.manager_(&state_, &other.state_, FunctionToCall::relocate_from_to);
     manager_ = other.manager_;
     invoker_ = other.invoker_;
     other.manager_ = EmptyManager;
@@ -568,14 +575,14 @@ class CoreImpl {
     return *this;
   }
 
-  ~CoreImpl() { manager_(FunctionToCall::dispose, &state_, &state_); }
+  ~CoreImpl() { manager_(&state_, nullptr, FunctionToCall::dispose); }
 
   // Check whether or not the AnyInvocable is in the empty state.
   bool HasValue() const { return invoker_ != nullptr; }
 
   // Effects: Puts the object into its empty state.
   void Clear() {
-    manager_(FunctionToCall::dispose, &state_, &state_);
+    manager_(&state_, nullptr, FunctionToCall::dispose);
     manager_ = EmptyManager;
     invoker_ = nullptr;
   }
