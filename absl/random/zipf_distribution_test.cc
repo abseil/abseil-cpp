@@ -425,6 +425,21 @@ TEST(ZipfDistributionTest, AlgorithmBounds) {
   }
 }
 
+TEST(ZipfDistributionTest, AlgorithmBoundsAtResultTypeMax) {
+  // `static_cast<double>(std::numeric_limits<int64_t>::max())` rounds up to
+  // 2^63, which is out of range for int64_t. A zero variate from
+  // absl::uniform_real_distribution puts the inverse CDF on exactly that
+  // value, so it has to be clamped to k() instead of converted.
+  absl::zipf_distribution<int64_t> dist;
+  absl::random_internal::sequence_urbg urbg({0x0ull, 0x1ull});
+  EXPECT_EQ(dist.max(), dist(urbg));
+
+  // The next-smallest variate stays well inside the range.
+  const int64_t next = dist(urbg);
+  EXPECT_GE(next, dist.min());
+  EXPECT_LT(next, dist.max());
+}
+
 MATCHER(FailsLeavingUnchanged,
         "fails stream extraction and leaves target and stream flags "
         "unchanged") {
