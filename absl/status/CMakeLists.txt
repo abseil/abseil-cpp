@@ -33,7 +33,9 @@ absl_cc_library(
     absl::config
     absl::cord
     absl::core_headers
+    absl::flat_hash_set
     absl::function_ref
+    absl::hash
     absl::inlined_vector
     absl::internal_optional_ref
     absl::leak_check
