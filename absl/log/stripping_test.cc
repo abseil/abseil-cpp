@@ -394,8 +394,8 @@ TEST_F(StrippingTest, Level) {
 
 TEST_F(StrippingTest, Check) {
   // Here we also need a variable name with enough entropy that it's unlikely to
-  // appear in the binary by chance.  `volatile` keeps the tautological
-  // comparison (and the rest of the `CHECK`) from being optimized away.
+  // appear in the binary by chance.  `volatile` keeps the comparison (and the
+  // rest of the `CHECK`) from being optimized away.
   const std::string var_needle = absl::Base64Escape("StrippingTestCheckVar");
   const std::string msg_needle = absl::Base64Escape("StrippingTest.Check");
   volatile int U3RyaXBwaW5nVGVzdENoZWNrVmFy = 0xCAFE;
@@ -403,7 +403,7 @@ TEST_F(StrippingTest, Check) {
   // Hiding it behind `kReallyDie` works around some overly aggressive
   // optimizations in older versions of MSVC.
   if (kReallyDie) {
-    CHECK(U3RyaXBwaW5nVGVzdENoZWNrVmFy != U3RyaXBwaW5nVGVzdENoZWNrVmFy)
+    CHECK(U3RyaXBwaW5nVGVzdENoZWNrVmFy != 0xCAFE)
         << "U3RyaXBwaW5nVGVzdC5DaGVjaw==";
   }
 
