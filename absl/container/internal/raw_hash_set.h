@@ -2009,17 +2009,6 @@ struct FindInfo {
   size_t probe_length;
 };
 
-// Returns `pos % num_positions` for `pos < 2 * num_positions`.
-inline size_t WrapOnce(size_t pos, size_t num_positions) {
-  ABSL_SWISSTABLE_ASSERT(pos < 2 * num_positions);
-#if ABSL_HAVE_BUILTIN(__builtin_sub_overflow)
-  size_t wrapped;
-  return __builtin_sub_overflow(pos, num_positions, &wrapped) ? pos : wrapped;
-#else
-  return pos >= num_positions ? pos - num_positions : pos;
-#endif
-}
-
 // Encapsulates capacity-dependent probe indexing operations: initial probe
 // offset, modular wrap, and probe distance.
 class ProbeCapacity {
@@ -2039,13 +2028,31 @@ class ProbeCapacity {
   }
 
   // Wraps `pos < 2 * num_positions` into `[0, num_positions)`.
-  size_t Wrap(size_t pos) const { return WrapOnce(pos, num_positions_); }
+  size_t Wrap(size_t pos) const {
+    ABSL_SWISSTABLE_ASSERT(pos < 2 * num_positions_);
+#if ABSL_HAVE_BUILTIN(__builtin_sub_overflow)
+    size_t wrapped;
+    return __builtin_sub_overflow(pos, num_positions_, &wrapped) ? pos
+                                                                 : wrapped;
+#else
+    return pos >= num_positions_ ? pos - num_positions_ : pos;
+#endif
+  }
+
+  // Returns `(pos - step) % num_positions` for `pos, step < num_positions`.
+  size_t WrapSub(size_t pos, size_t step) const {
+    ABSL_SWISSTABLE_ASSERT(pos < num_positions_ && step < num_positions_);
+#if ABSL_HAVE_BUILTIN(__builtin_sub_overflow)
+    size_t diff;
+    return __builtin_sub_overflow(pos, step, &diff) ? diff + num_positions_
+                                                    : diff;
+#else
+    return pos >= step ? pos - step : pos + num_positions_ - step;
+#endif
+  }
 
   // Returns `(pos - from) % num_positions` for `pos, from < num_positions`.
-  size_t Distance(size_t from, size_t pos) const {
-    ABSL_SWISSTABLE_ASSERT(from < num_positions_ && pos < num_positions_);
-    return pos >= from ? pos - from : pos + num_positions_ - from;
-  }
+  size_t Distance(size_t from, size_t pos) const { return WrapSub(pos, from); }
 
  private:
   size_t num_positions_;
@@ -2053,13 +2060,16 @@ class ProbeCapacity {
 
 // The state for a probe sequence:
 //   p(0) := H1ToOffset(h1)
-//   p(i) := (p(i - 1) + step(i)) mod num_positions
+//   p(i) := (p(i - 1) - step(i)) mod num_positions
 // where step(i) = min(i * Width, num_positions - Width). While
-// i * Width < num_positions, this is standard triangular probing (which visits
-// every group for power-of-two num_positions). Once step reaches
-// num_positions - Width (congruent to -Width mod num_positions), it falls back
-// to reverse linear probing so non-power-of-two num_positions (always a
-// multiple of Width) visits every group in at most
+// i * Width < num_positions, this is backward triangular probing
+// (-Width, -2*Width, -3*Width, ...), which visits every group for power-of-two
+// num_positions. Probing backward keeps the second group adjacent on the left
+// for cache locality while avoiding the right edge of full groups where
+// `LowestBitSet()` inserts spillover keys, shortening probe sequences. Once
+// step reaches num_positions - Width (congruent to +Width mod num_positions),
+// it falls back to forward linear probing so non-power-of-two num_positions
+// (always a multiple of Width) visits every group in at most
 // 2 * num_positions / Width steps.
 template <size_t Width>
 class probe_seq {
@@ -2079,10 +2089,10 @@ class probe_seq {
     ABSL_SWISSTABLE_ASSERT((capacity_.num_positions() & (Width - 1)) == 0);
     ABSL_SWISSTABLE_ASSERT(index_ < 2 * capacity_.num_positions() &&
                            "full table!");
-    offset_ = capacity_.Wrap(offset_ + step_);
+    offset_ = capacity_.WrapSub(offset_, step_);
     const size_t next_step = step_ + Width;
     // In bad probing cases, step_ reaches `num_positions - Width` and then
-    // stops increasing. At that point, we do reverse linear probing.
+    // stops increasing. At that point, we do forward linear probing.
     if (next_step < capacity_.num_positions()) step_ = next_step;
     index_ += Width;
   }

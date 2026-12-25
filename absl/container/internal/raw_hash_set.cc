@@ -730,7 +730,7 @@ bool WasNeverFull(size_t capacity, ctrl_t* ctrl, size_t index) {
     return true;
   }
   const size_t index_before =
-      ProbeCapacity(capacity).Distance(Group::kWidth, index);
+      ProbeCapacity(capacity).WrapSub(index, Group::kWidth);
   const auto empty_after = Group(ctrl + index).MaskEmpty();
   const auto empty_before = Group(ctrl + index_before).MaskEmpty();
 

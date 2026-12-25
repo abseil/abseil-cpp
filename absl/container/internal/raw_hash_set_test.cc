@@ -839,18 +839,18 @@ TEST(Util, probe_seq) {
   std::vector<size_t> offsets(8);
   offsets[0] = seq.offset();
   std::generate_n(offsets.begin() + 1, 7, gen);
-  EXPECT_THAT(offsets, ElementsAre(0, 16, 48, 96, 32, 112, 80, 64));
+  EXPECT_THAT(offsets, ElementsAre(0, 112, 80, 32, 96, 16, 48, 64));
 
-  // Non-power-of-two capacity (`num_positions = 80 = 5 * 16`): triangular
-  // steps until step reaches `num_positions - 16` (`= -16 mod num_positions`),
-  // then reverse-linear fallback visits every group within
-  // `2 * (num_positions / Width)`.
+  // Non-power-of-two capacity (`num_positions = 80 = 5 * 16`): backward
+  // triangular steps (-16, -32, -48, -64) until step reaches
+  // `num_positions - 16` (`-64 = +16 mod num_positions`), then forward-linear
+  // fallback visits every group within `2 * (num_positions / Width)`.
   const ProbeCapacity non_pow2(79);
   seq = probe_seq<16>(non_pow2, /*offset=*/40);
   std::vector<size_t> np2_offsets(9);
   np2_offsets[0] = seq.offset();
   std::generate_n(np2_offsets.begin() + 1, 8, gen);
-  EXPECT_THAT(np2_offsets, ElementsAre(40, 56, 8, 56, 40, 24, 8, 72, 56));
+  EXPECT_THAT(np2_offsets, ElementsAre(40, 24, 72, 24, 40, 56, 72, 8, 24));
   EXPECT_EQ(seq.index(), 8 * 16);
 }
 
@@ -7019,7 +7019,7 @@ TEST(Table, NonPowerOfTwoCollisionAndTombstoneProbing) {
     }
     EXPECT_EQ(t.capacity(), cap);
     // Erase half and re-insert different keys to stress tombstones + wraparound
-    // in triangular-then-reverse-linear probing.
+    // in backward-triangular-then-forward-linear probing.
     for (size_t i = 0; i < limit; i += 2) {
       ASSERT_EQ(t.erase(static_cast<int64_t>(i)), 1u);
     }
