@@ -75,10 +75,11 @@ static const unsigned char* GetKernelRtSigreturnAddress() {
 template<typename T>
 static size_t ComputeStackFrameSize(const T* low,
                                            const T* high) {
-  const char* low_char_ptr = reinterpret_cast<const char *>(low);
-  const char* high_char_ptr = reinterpret_cast<const char *>(high);
-  return low < high ? static_cast<size_t>(high_char_ptr - low_char_ptr)
-                    : kUnknownFrameSize;
+  const uintptr_t low_address = reinterpret_cast<uintptr_t>(low);
+  const uintptr_t high_address = reinterpret_cast<uintptr_t>(high);
+  return low_address < high_address
+             ? static_cast<size_t>(high_address - low_address)
+             : kUnknownFrameSize;
 }
 
 // Saves stack info that is expensive to calculate to avoid recalculating per frame.
