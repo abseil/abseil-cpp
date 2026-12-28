@@ -48,6 +48,8 @@ static_assert(noexcept(SupportsAvx2()));
 static_assert(noexcept(SupportsBmi2()));
 static_assert(noexcept(SupportsArmCRC32PMULL()));
 static_assert(noexcept(SupportsArmSHA3()));
+static_assert(noexcept(SupportsRiscvClmul()));
+static_assert(noexcept(SupportsRiscvZvbc()));
 static_assert(noexcept(SupportsRandenHwAes()));
 
 TEST(CpuDetectTest, GetCpuFeaturesIsConsistentAcrossCalls) {
@@ -87,6 +89,17 @@ TEST(CpuDetectTest, GetCpuFeaturesIsConsistentAcrossCalls) {
   EXPECT_EQ(a.has_vsx, b.has_vsx);
   EXPECT_EQ(a.has_vcrypto, b.has_vcrypto);
   EXPECT_EQ(SupportsRandenHwAes(), a.has_vcrypto);
+#elif defined(ABSL_INTERNAL_CPU_DETECT_RISCV)
+  EXPECT_EQ(a.has_v, b.has_v);
+  EXPECT_EQ(a.has_zbc, b.has_zbc);
+  EXPECT_EQ(a.has_zbkc, b.has_zbkc);
+  EXPECT_EQ(a.has_zvbc, b.has_zvbc);
+  EXPECT_EQ(a.has_zvkned, b.has_zvkned);
+#if __riscv_xlen == 64
+  EXPECT_EQ(SupportsRiscvClmul(), a.has_zbc || a.has_zbkc);
+  EXPECT_EQ(SupportsRiscvZvbc(), a.has_v && a.has_zvbc);
+  EXPECT_EQ(SupportsRandenHwAes(), a.has_v && a.has_zvkned);
+#endif
 #endif
 }
 
@@ -100,9 +113,13 @@ TEST(CpuDetectTest, ForeignArchitectureFeaturesAreUnsupported) {
 #if defined(ABSL_INTERNAL_CPU_DETECT_X86)
   EXPECT_FALSE(SupportsArmCRC32PMULL());
   EXPECT_FALSE(SupportsArmSHA3());
+  EXPECT_FALSE(SupportsRiscvClmul());
+  EXPECT_FALSE(SupportsRiscvZvbc());
 #elif defined(ABSL_INTERNAL_CPU_DETECT_ARM)
   EXPECT_FALSE(SupportsAvx2());
   EXPECT_FALSE(SupportsBmi2());
+  EXPECT_FALSE(SupportsRiscvClmul());
+  EXPECT_FALSE(SupportsRiscvZvbc());
 #if !defined(__aarch64__) && !defined(__arm64__) && !defined(_M_ARM64)
   EXPECT_FALSE(SupportsArmCRC32PMULL());
   EXPECT_FALSE(SupportsArmSHA3());
@@ -112,11 +129,25 @@ TEST(CpuDetectTest, ForeignArchitectureFeaturesAreUnsupported) {
   EXPECT_FALSE(SupportsBmi2());
   EXPECT_FALSE(SupportsArmCRC32PMULL());
   EXPECT_FALSE(SupportsArmSHA3());
+  EXPECT_FALSE(SupportsRiscvClmul());
+  EXPECT_FALSE(SupportsRiscvZvbc());
+#elif defined(ABSL_INTERNAL_CPU_DETECT_RISCV)
+  EXPECT_FALSE(SupportsAvx2());
+  EXPECT_FALSE(SupportsBmi2());
+  EXPECT_FALSE(SupportsArmCRC32PMULL());
+  EXPECT_FALSE(SupportsArmSHA3());
+#if __riscv_xlen != 64
+  EXPECT_FALSE(SupportsRiscvClmul());
+  EXPECT_FALSE(SupportsRiscvZvbc());
+  EXPECT_FALSE(SupportsRandenHwAes());
+#endif
 #else
   EXPECT_FALSE(SupportsAvx2());
   EXPECT_FALSE(SupportsBmi2());
   EXPECT_FALSE(SupportsArmCRC32PMULL());
   EXPECT_FALSE(SupportsArmSHA3());
+  EXPECT_FALSE(SupportsRiscvClmul());
+  EXPECT_FALSE(SupportsRiscvZvbc());
   EXPECT_FALSE(SupportsRandenHwAes());
 #endif
 }
@@ -140,6 +171,9 @@ TEST(CpuDetectTest, BaselineArchitectureFeaturesAndImplicationsHold) {
 #elif defined(ABSL_INTERNAL_CPU_DETECT_PPC)
   const CpuFeatures f = GetCpuFeatures();
   EXPECT_TRUE(!f.has_vcrypto || f.has_vsx);
+#elif defined(ABSL_INTERNAL_CPU_DETECT_RISCV)
+  const CpuFeatures f = GetCpuFeatures();
+  EXPECT_TRUE(f.has_v || (!f.has_zvbc && !f.has_zvkned));
 #else
   GTEST_SKIP();
 #endif
@@ -502,6 +536,82 @@ TEST(CpuDetectTest, DecodePpcLinuxHwcapBits) {
                                            &vcrypto);
   EXPECT_TRUE(vsx);
   EXPECT_TRUE(vcrypto);
+}
+
+TEST(CpuDetectTest, DecodeRiscvLinuxHwprobeBits) {
+  constexpr uint64_t kImaV = uint64_t{1} << 2;
+  constexpr uint64_t kZbc = uint64_t{1} << 7;
+  constexpr uint64_t kZbkc = uint64_t{1} << 9;
+  constexpr uint64_t kZvbc = uint64_t{1} << 18;
+  constexpr uint64_t kZvkned = uint64_t{1} << 21;
+
+  // Without V, scalar Zbc/Zbkc are decoded and stale vector flags are cleared.
+  bool v = true;
+  bool zbc = false;
+  bool zbkc = false;
+  bool zvbc = true;
+  bool zvkned = true;
+  cpu_detect_internal::DecodeRiscvLinuxHwprobe(
+      kZbc | kZbkc | kZvbc | kZvkned, &v, &zbc, &zbkc, &zvbc, &zvkned);
+  EXPECT_FALSE(v);
+  EXPECT_TRUE(zbc);
+  EXPECT_TRUE(zbkc);
+  EXPECT_FALSE(zvbc);
+  EXPECT_FALSE(zvkned);
+
+  // With V, vector crypto extensions are decoded and scalar flags remain
+  // independent.
+  v = zvbc = zvkned = false;
+  zbc = zbkc = true;
+  cpu_detect_internal::DecodeRiscvLinuxHwprobe(kImaV | kZvbc | kZvkned, &v,
+                                               &zbc, &zbkc, &zvbc, &zvkned);
+  EXPECT_TRUE(v);
+  EXPECT_FALSE(zbc);
+  EXPECT_FALSE(zbkc);
+  EXPECT_TRUE(zvbc);
+  EXPECT_TRUE(zvkned);
+
+  // Single-bit checks ensure each hwprobe bit maps to the expected flag.
+  cpu_detect_internal::DecodeRiscvLinuxHwprobe(kZbc, &v, &zbc, &zbkc, &zvbc,
+                                               &zvkned);
+  EXPECT_FALSE(v);
+  EXPECT_TRUE(zbc);
+  EXPECT_FALSE(zbkc);
+  EXPECT_FALSE(zvbc);
+  EXPECT_FALSE(zvkned);
+
+  cpu_detect_internal::DecodeRiscvLinuxHwprobe(kZbkc, &v, &zbc, &zbkc, &zvbc,
+                                               &zvkned);
+  EXPECT_FALSE(v);
+  EXPECT_FALSE(zbc);
+  EXPECT_TRUE(zbkc);
+  EXPECT_FALSE(zvbc);
+  EXPECT_FALSE(zvkned);
+
+  cpu_detect_internal::DecodeRiscvLinuxHwprobe(kImaV | kZvbc, &v, &zbc, &zbkc,
+                                               &zvbc, &zvkned);
+  EXPECT_TRUE(v);
+  EXPECT_FALSE(zbc);
+  EXPECT_FALSE(zbkc);
+  EXPECT_TRUE(zvbc);
+  EXPECT_FALSE(zvkned);
+
+  cpu_detect_internal::DecodeRiscvLinuxHwprobe(kImaV | kZvkned, &v, &zbc, &zbkc,
+                                               &zvbc, &zvkned);
+  EXPECT_TRUE(v);
+  EXPECT_FALSE(zbc);
+  EXPECT_FALSE(zbkc);
+  EXPECT_FALSE(zvbc);
+  EXPECT_TRUE(zvkned);
+
+  // Zero mask clears all flags.
+  cpu_detect_internal::DecodeRiscvLinuxHwprobe(0, &v, &zbc, &zbkc, &zvbc,
+                                               &zvkned);
+  EXPECT_FALSE(v);
+  EXPECT_FALSE(zbc);
+  EXPECT_FALSE(zbkc);
+  EXPECT_FALSE(zvbc);
+  EXPECT_FALSE(zvkned);
 }
 
 TEST(CpuDetectTest, DarwinKernelVersionAtLeast) {

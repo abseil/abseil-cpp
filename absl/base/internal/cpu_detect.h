@@ -30,6 +30,8 @@
 #elif defined(__powerpc64__) || defined(__PPC64__) || defined(__powerpc__) || \
     defined(__PPC__) || defined(__ppc__)
 #define ABSL_INTERNAL_CPU_DETECT_PPC 1
+#elif defined(__riscv)
+#define ABSL_INTERNAL_CPU_DETECT_RISCV 1
 #endif
 #endif  // !defined(_M_ARM64EC) && !defined(__arm64ec__)
 
@@ -108,6 +110,12 @@ struct CpuFeatures {
 #elif defined(ABSL_INTERNAL_CPU_DETECT_PPC)
   bool has_vsx = false;      // Power ISA 2.06 VSX.
   bool has_vcrypto = false;  // Power ISA 2.07 Vector.Crypto + POWER8 vector.
+#elif defined(ABSL_INTERNAL_CPU_DETECT_RISCV)
+  bool has_v = false;       // RISC-V Vector extension (V).
+  bool has_zbc = false;     // Carry-less multiplication (Zbc).
+  bool has_zbkc = false;    // Carry-less multiplication for crypto (Zbkc).
+  bool has_zvbc = false;    // Vector carry-less multiplication (Zvbc).
+  bool has_zvkned = false;  // NIST Suite: Vector AES block cipher (Zvkned).
 #endif
 };
 
@@ -169,6 +177,28 @@ inline bool SupportsArmSHA3() noexcept {
 #endif
 }
 
+// Returns whether the host CPU supports 64-bit RISC-V scalar carry-less
+// multiplication instructions (Zbc or Zbkc).
+inline bool SupportsRiscvClmul() noexcept {
+#if defined(ABSL_INTERNAL_CPU_DETECT_RISCV) && (__riscv_xlen == 64)
+  const CpuFeatures f = GetCpuFeatures();
+  return f.has_zbc || f.has_zbkc;
+#else
+  return false;
+#endif
+}
+
+// Returns whether the host CPU supports 64-bit RISC-V vector carry-less
+// multiplication instructions (V and Zvbc).
+inline bool SupportsRiscvZvbc() noexcept {
+#if defined(ABSL_INTERNAL_CPU_DETECT_RISCV) && (__riscv_xlen == 64)
+  const CpuFeatures f = GetCpuFeatures();
+  return f.has_v && f.has_zvbc;
+#else
+  return false;
+#endif
+}
+
 // Returns whether the host CPU supports the cryptographic extensions needed by
 // the hardware-accelerated Randen implementation.
 inline bool SupportsRandenHwAes() noexcept {
@@ -179,6 +209,9 @@ inline bool SupportsRandenHwAes() noexcept {
   return f.has_neon && f.has_aes;
 #elif defined(ABSL_INTERNAL_CPU_DETECT_PPC)
   return GetCpuFeatures().has_vcrypto;
+#elif defined(ABSL_INTERNAL_CPU_DETECT_RISCV) && (__riscv_xlen == 64)
+  const CpuFeatures f = GetCpuFeatures();
+  return f.has_v && f.has_zvkned;
 #else
   return false;
 #endif

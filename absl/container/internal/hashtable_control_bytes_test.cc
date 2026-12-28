@@ -17,6 +17,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -60,6 +61,27 @@ TEST(BitMask, WithShift_MatchPortable) {
   BitMask<uint64_t, 8, 3> b(mask);
   EXPECT_EQ(*b, 2);
 }
+
+#ifdef ABSL_INTERNAL_HAVE_RISCV_ZBB
+TEST(GroupRiscvZbbTest, MatchHasNoFalsePositives) {
+  // Same input as WithShift_MatchPortable where SWAR produces a false positive
+  // at index 3 (byte 0x13 after matching byte 0x12). Zbb orc.b must match only
+  // index 2 and keep GroupPortableImpl's NullifyBitsOnIteration=false BitMask.
+  static_assert(std::is_same_v<Group, GroupRiscvZbbImpl>);
+  static_assert(std::is_same_v<GroupFullEmptyOrDeleted, GroupPortableImpl>);
+  static_assert(std::is_same_v<GroupRiscvZbbImpl::BitMaskType,
+                               GroupPortableImpl::BitMaskType>);
+  ctrl_t group[] = {CtrlT(0x10), CtrlT(0x11), CtrlT(0x12), CtrlT(0x13),
+                    CtrlT(0x14), CtrlT(0x15), CtrlT(0x16), CtrlT(0x17)};
+  EXPECT_THAT(GroupRiscvZbbImpl{group}.Match(0x12), ElementsAre(2));
+  EXPECT_THAT(GroupRiscvZbbImpl{group}.Match(0x7f), ElementsAre());
+
+  ctrl_t repeated[] = {CtrlT(0x2a), CtrlT(0x00), CtrlT(0x2a), CtrlT(0x2b),
+                       CtrlT(0x2a), CtrlT(0x7f), CtrlT(0x2a), CtrlT(0x2a)};
+  EXPECT_THAT(GroupRiscvZbbImpl{repeated}.Match(0x2a),
+              ElementsAre(0, 2, 4, 6, 7));
+}
+#endif
 
 constexpr uint64_t kSome8BytesMask = /*  */ 0x8000808080008000ULL;
 constexpr uint64_t kSome8BytesMaskAllOnes = 0xff00ffffff00ff00ULL;

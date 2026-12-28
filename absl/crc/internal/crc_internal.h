@@ -154,6 +154,10 @@ const uint8_t* RoundUp(const uint8_t* p) {
 // or ARM's CRC acceleration for a given polynomial.  Return nullptr otherwise.
 CRCImpl* TryNewCRC32AcceleratedX86ARMCombined();
 
+// Return a newly created RISC-V accelerated CRC32 implementation if the host
+// CPU supports Zvbc or Zbc/Zbkc.  Return nullptr otherwise.
+CRCImpl* TryNewCRC32AcceleratedRISCV();
+
 // Return all possible hardware accelerated implementations. For testing only.
 std::vector<std::unique_ptr<CRCImpl>> NewCRC32AcceleratedX86ARMCombinedAll();
 

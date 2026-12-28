@@ -488,6 +488,49 @@ TEST(LowLevelHashTest, VerifyGolden) {
       0xd3a57a466ea37bf1, 0x0418acab06779206, 0xd5e304cb708562f0,
       0xcc63db86d91fe00c,
   };
+#elif defined(__riscv) && (__riscv_xlen == 64) && defined(__riscv_v) && \
+    defined(__riscv_zvkned) && defined(ABSL_IS_LITTLE_ENDIAN) &&        \
+    ((defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 14)) ||  \
+     (defined(__clang__) && (__clang_major__ >= 20)))
+  constexpr uint64_t kGolden[kNumGoldenOutputs] = {
+      0xc1adb108569a628a, 0x7f58ec450d5ae475, 0x117eeee64d6b91f5,
+      0x5008c9b2470c06d3, 0xb74ef82214667de4, 0x460abdf1e8989504,
+      0x165e4a7329359704, 0xe2ff0d0681676968, 0xf296c088e51c7490,
+      0x7670f5ecb8a6ceb5, 0x6e321428bc05e55a, 0x66cab0f6f8082ad6,
+      0xc3b7e30cfd112fdb, 0x39575acea425d599, 0xf5afaec7e1908f64,
+      0x93d704a2da6af2b6, 0x14366a38b5e3b5fe, 0x3260d656bc5f648d,
+      0xc95d4910c143c9db, 0x07321fabcd531a24, 0x2a81609c613c8871,
+      0x530e635aab795153, 0x54476a97dc84fc91, 0xf2a08752281794b4,
+      0xb4966ee1c04f7544, 0x88174677b66cff94, 0xb861d8e412860a1e,
+      0xece84a00dd4df3be, 0x90cd9eb9da29dc31, 0x99795fc4f6c6558a,
+      0x96233d2a85780e91, 0x47283c250d05a7de, 0x7b20ee6b78688465,
+      0x2b1ed18ae44a467e, 0xaec12cae9f0e0f57, 0xf7bf6c4f1a9818a7,
+      0x6e447f6bdb65e07d, 0x99913d73d7f77eaa, 0xb5750d2255ad2ba0,
+      0x15b27a67b9224bdf, 0x08bac0841077347b, 0xf1dcd446d7bd6f88,
+      0x23e5d37b77985a80, 0x006d44d207a43cb2, 0x810600cc6f68700e,
+      0x919f8a2c156ba7a5, 0x50c1d60fe4247f78, 0xb8716b4d43bcc03c,
+      0xf1ae66f573c12787, 0xf3b423e61057c429, 0x2fcea67fd587561c,
+      0x8dc30cf398691dec, 0x155a2bfa293c972b, 0x2acc46096b04c07a,
+      0x6d97f0a8d28168e7, 0xf50d6dd6e84ff6f0, 0x4f4ec04f389174cb,
+      0xa7e9a03e6299e87f, 0x5d4a0c7d8cd14cec, 0x886e225dc304ef2f,
+      0xb2d9667106d233cb, 0x17e60a3ed0de4599, 0x6ac3a9d6ca7368cf,
+      0x0bd5e6a732cfced9, 0x1a57fb2970e93cee, 0x942c1c0914c7fdab,
+      0xb71ab9c7f6ba0375, 0x90991d19362dfbf0, 0xb67f0761b8e42d2b,
+      0x719db9464986080b, 0x748d3b93adeafb28, 0x31147d5761ada572,
+      0x7f9aad24d3e8da81, 0x6670caa0256363b1, 0xc979c299e5262b06,
+      0xce6a0794e42c19e9, 0xd5ce82950d9046ef, 0x04bafacdacef7929,
+      0x8d25141b932f055a, 0x745ba24323f6c96a, 0x72c00838aeaba982,
+      0x167034eee394ce81, 0xbf5150ca7db6d12f, 0xb80be032b8e08812,
+      0xf4ea8ab3486207f5, 0xb66da98771a45504, 0xab304876c4123ad0,
+      0x4bc8d3851f90a9e4, 0xea02934aea5b79a5, 0x8f6b57f4732fec84,
+      0x13dbf66632abf7d0, 0x9be8d5b9d9b73104, 0x1bca388e419ee582,
+      0xcdb99926c6987f93, 0x4cf1bc4fb9c83a75, 0x916b9c4d55048f1b,
+      0x3085f17e42697570, 0x3c7f7062392777b6, 0x5649d6beab266d4c,
+      0xfdc14587bd6b3dbb, 0xcf1406a0de72e6e9, 0x1643f68062217eff,
+      0x92561489c383981d, 0x603021839e5466af, 0x6091bab1888c6113,
+      0xc3bacdc92f6d51d3, 0xed8898d90d3a2c95, 0x675ae1d85e238427,
+      0xa59da1c8260545a5,
+  };
 #else
   constexpr uint64_t kGolden[kNumGoldenOutputs] = {
       0x669da02f8d009e0f, 0xceb19bf2255445cd, 0x0e746992d6d43a7c,
@@ -577,6 +620,37 @@ TEST(LowLevelHashTest, VerifyGolden) {
     SCOPED_TRACE(::testing::Message()
                  << "i = " << i << "; len = " << inputs[i].data.size());
     EXPECT_EQ(hash_fn(inputs[i].data, inputs[i].seed), kGolden[i]);
+  }
+
+  // Verify unaligned base pointers (offsets 1..15) across all size regimes:
+  // 33..64 B, 65..320 B, 321..1024 B, and >1024 B.
+  constexpr size_t kUnalignedIndices[] = {
+      0,                    // 34 B (33..64 B)
+      30,                   // 64 B (33..64 B)
+      31,                   // 65 B (65..320 B)
+      kNumShortCases + 1,   // 320 B (65..320 B)
+      kNumShortCases + 2,   // 321 B (321..1024 B)
+      kNumShortCases + 5,   // 1024 B (321..1024 B)
+      kNumShortCases + 6,   // 1057 B (>1024 B)
+      kNumShortCases + 13,  // 4072 B (>1024 B)
+  };
+  std::vector<char> padded(max_long_len + 48, '\x5a');
+  const uintptr_t raw = reinterpret_cast<uintptr_t>(padded.data());
+  char* const aligned_base = padded.data() + ((16 - (raw & 15)) & 15);
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(aligned_base) & 15, uintptr_t{0});
+  for (size_t i : kUnalignedIndices) {
+    const std::string& data = inputs[i].data;
+    for (size_t offset = 1; offset < 16; ++offset) {
+      SCOPED_TRACE(::testing::Message()
+                   << "i = " << i << "; len = " << data.size()
+                   << "; offset = " << offset);
+      std::copy(data.begin(), data.end(), aligned_base + offset);
+      EXPECT_EQ(
+          hash_fn(std::string_view(aligned_base + offset, data.size()),
+                  inputs[i].seed),
+          kGolden[i]);
+      aligned_base[offset] = '\x5a';
+    }
   }
 #endif
 }

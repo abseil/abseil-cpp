@@ -22,6 +22,10 @@ absl_cc_library(
   SRCS
     "internal/crc.cc"
     "internal/crc_internal.h"
+    "internal/crc_riscv.cc"
+    "internal/crc_riscv_internal.h"
+    "internal/crc_riscv_zbc.cc"
+    "internal/crc_riscv_zvbc.cc"
     "internal/crc_x86_arm_combined.cc"
   COPTS
     ${ABSL_DEFAULT_COPTS}
