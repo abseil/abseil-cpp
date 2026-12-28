@@ -57,7 +57,6 @@ namespace container_internal {
   assert((CONDITION) && "Try enabling sanitizers.")
 #endif
 
-
 template <typename T>
 constexpr uint32_t TrailingZeros(T x) {
   ABSL_ASSUME(x != 0);

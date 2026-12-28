@@ -64,12 +64,12 @@ TEST_F(FormatEntryPointTest, FormatWithV) {
 
 TEST_F(FormatEntryPointTest, UntypedFormat) {
   constexpr const char* formats[] = {
-    "",
-    "a",
-    "%80d",
+      "",
+      "a",
+      "%80d",
 #if !defined(_MSC_VER) && !defined(__ANDROID__)
-    // MSVC and Android don't support positional syntax.
-    "complicated multipart %% %1$d format %1$0999d",
+      // MSVC and Android don't support positional syntax.
+      "complicated multipart %% %1$d format %1$0999d",
 #endif  // _MSC_VER
   };
   for (const char* fmt : formats) {
@@ -264,13 +264,13 @@ TEST_F(FormatEntryPointTest, FormatCountCaptureExampleWithV) {
 
 TEST_F(FormatEntryPointTest, Stream) {
   const std::string formats[] = {
-    "",
-    "a",
-    "%80d",
-    "%d %u %c %s %f %g",
+      "",
+      "a",
+      "%80d",
+      "%d %u %c %s %f %g",
 #if !defined(_MSC_VER) && !defined(__ANDROID__)
-    // MSVC and Android don't support positional syntax.
-    "complicated multipart %% %1$d format %1$080d",
+      // MSVC and Android don't support positional syntax.
+      "complicated multipart %% %1$d format %1$080d",
 #endif  // _MSC_VER
   };
   std::string buf(4096, '\0');
@@ -380,10 +380,8 @@ TEST_F(FormatEntryPointTest, FloatPrecisionArg) {
 }
 namespace streamed_test {
 struct X {};
-std::ostream& operator<<(std::ostream& os, const X&) {
-  return os << "X";
-}
-}  // streamed_test
+std::ostream& operator<<(std::ostream& os, const X&) { return os << "X"; }
+}  // namespace streamed_test
 
 TEST_F(FormatEntryPointTest, FormatStreamed) {
   EXPECT_EQ("123", StrFormat("%s", FormatStreamed(123)));
@@ -1006,9 +1004,9 @@ TEST_F(ParsedFormatTest, UncheckedIgnoredArgsWithV) {
   EXPECT_FALSE(
       (ExtendedParsedFormat<absl::FormatConversionCharSet::v,
                             absl::FormatConversionCharSet::v>::New("%vABC")));
-  EXPECT_FALSE((ExtendedParsedFormat<absl::FormatConversionCharSet::v,
-                                     absl::FormatConversionCharSet::s>::
-                    New("ABC%2$s")));
+  EXPECT_FALSE(
+      (ExtendedParsedFormat<absl::FormatConversionCharSet::v,
+                            absl::FormatConversionCharSet::s>::New("ABC%2$s")));
   auto f = ExtendedParsedFormat<
       absl::FormatConversionCharSet::v,
       absl::FormatConversionCharSet::v>::NewAllowIgnored("ABC");

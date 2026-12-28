@@ -160,7 +160,7 @@ class FormatSpecTemplate
 
 #else  // ABSL_INTERNAL_ENABLE_FORMAT_CHECKER
 
-  FormatSpecTemplate(const char* s) : Base(s) {}  // NOLINT
+  FormatSpecTemplate(const char* s) : Base(s) {}       // NOLINT
   FormatSpecTemplate(std::string_view s) : Base(s) {}  // NOLINT
 
 #endif  // ABSL_INTERNAL_ENABLE_FORMAT_CHECKER

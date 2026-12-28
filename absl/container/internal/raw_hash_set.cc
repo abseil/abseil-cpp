@@ -147,9 +147,7 @@ inline void* PrevSlot(void* slot, size_t slot_size) {
 
 // Must be defined out-of-line to avoid MSVC error C2482 on some platforms,
 // which is caused by non-constexpr initialization.
-uint8_t NextHashTableSeed() {
-  return static_cast<uint8_t>(RandomSeed());
-}
+uint8_t NextHashTableSeed() { return static_cast<uint8_t>(RandomSeed()); }
 
 GenerationType* EmptyGeneration() {
   if (SwisstableGenerationsEnabled()) {
@@ -948,8 +946,8 @@ void EraseMetaOnlyLarge(CommonFields& c, size_t index, size_t slot_size) {
   SetCtrl(cap, ctrl, index, ctrl_t::kDeleted, slot_size);
 }
 
-void ClearBackingArray(CommonFields& c,
-                       const AllocPolicy& __restrict policy, bool reuse) {
+void ClearBackingArray(CommonFields& c, const AllocPolicy& __restrict policy,
+                       bool reuse) {
   ABSL_SWISSTABLE_ASSERT(c.capacity() > kMaxSmallCapacity);
   if (reuse) {
     c.set_size_to_zero();
@@ -1006,8 +1004,8 @@ void Clear(CommonFields& c, const AllocPolicy& __restrict policy,
       DecrementSmallSize<kSooEnabled>(c);
       if constexpr (!kSooEnabled) {
         c.increment_generation();
-        SanitizerPoisonMemoryRegion(
-            SingleSlotAddress</*kSooEnabled=*/false>(c), policy.slot_size);
+        SanitizerPoisonMemoryRegion(SingleSlotAddress</*kSooEnabled=*/false>(c),
+                                    policy.slot_size);
       }
       c.infoz().RecordStorageChanged(0, cap);
     }
@@ -1079,7 +1077,7 @@ void AssertHashEqConsistentImpl(CommonFields& common, const void* hash_fn,
     assert_consistent(
         /*unused*/ nullptr,
         soo_enabled ? SingleSlotAddress</*kSooEnabled=*/true>(common)
-                           : SingleSlotAddress</*kSooEnabled=*/false>(common));
+                    : SingleSlotAddress</*kSooEnabled=*/false>(common));
     return;
   }
   // We only do validation for small tables so that it's constant time.
@@ -1421,9 +1419,9 @@ BackingArrayPtrs InitBackingArrayPtrs(CommonFields& common, char* mem,
           mem + layout.slot_offset()};
 }
 
-BackingArrayPtrs AllocBackingArray(
-    CommonFields& common, const AllocPolicy& __restrict policy,
-    const RawHashSetLayout& layout) {
+BackingArrayPtrs AllocBackingArray(CommonFields& common,
+                                   const AllocPolicy& __restrict policy,
+                                   const RawHashSetLayout& layout) {
   // Perform a direct call in the common case to allow for profile-guided
   // heap optimization (PGHO) to understand which allocation function is used.
   char* mem = static_cast<char*>(
@@ -1472,14 +1470,12 @@ void ResizeEmptyNonAllocatedTableImpl(CommonFields& common,
 }
 
 void AssertSoo([[maybe_unused]] CommonFields& common,
-               [[maybe_unused]] const AllocPolicy& __restrict
-                   policy) {
+               [[maybe_unused]] const AllocPolicy& __restrict policy) {
   ABSL_SWISSTABLE_ASSERT(policy.soo_enabled);
   ABSL_SWISSTABLE_ASSERT(common.capacity() == policy.soo_capacity());
 }
 void AssertFullSoo([[maybe_unused]] CommonFields& common,
-                   [[maybe_unused]] const AllocPolicy& __restrict
-                       policy) {
+                   [[maybe_unused]] const AllocPolicy& __restrict policy) {
   AssertSoo(common, policy);
   ABSL_SWISSTABLE_ASSERT(common.size() == policy.soo_capacity());
 }
@@ -1812,9 +1808,9 @@ void* GrowToNextCapacityAndPrepareInsert(
   h2_t new_h2 = H2(new_hash);
   size_t total_probe_length = 0;
   FindInfo find_info;
-  if (ABSL_PREDICT_TRUE(is_single_group(new_capacity) &&
-                        (sizeof(size_t) >= 8 ||
-                         new_capacity > 2 * old_capacity))) {
+  if (ABSL_PREDICT_TRUE(
+          is_single_group(new_capacity) &&
+          (sizeof(size_t) >= 8 || new_capacity > 2 * old_capacity))) {
     ABSL_SWISSTABLE_ASSERT(old_capacity < Group::kWidth / 2);
     ABSL_SWISSTABLE_ASSERT(new_capacity >= old_capacity + 2);
     SanitizerPoisonMemoryRegion(new_slots, new_capacity * slot_size);
@@ -1889,12 +1885,9 @@ RawHashSetLayout RawHashSetLayout::CreateForSmallNonSooGrowth(
   return layout;
 }
 
-size_t RawHashSetLayout::ExpandForAllocatedBytes(size_t capacity,
-                                                 size_t max_capacity,
-                                                 size_t max_alloc_bytes,
-                                                 size_t slot_size,
-                                                 size_t slot_align_mask,
-                                                 bool has_infoz) {
+size_t RawHashSetLayout::ExpandForAllocatedBytes(
+    size_t capacity, size_t max_capacity, size_t max_alloc_bytes,
+    size_t slot_size, size_t slot_align_mask, bool has_infoz) {
   ABSL_SWISSTABLE_ASSERT(!IsSmallCapacity(capacity));
   ABSL_SWISSTABLE_ASSERT(IsValidCapacity(capacity));
   ABSL_SWISSTABLE_ASSERT(IsValidCapacity(max_capacity));
@@ -1985,9 +1978,8 @@ void* PrepareInsertSmallNonSoo(CommonFields& common,
   const AllocPolicy& alloc_policy = *policy.alloc_policy;
   const size_t slot_align_mask = alloc_policy.slot_align_mask;
   const bool has_infoz =
-      is_empty
-          ? (alloc_policy.is_hashtablez_enabled && ShouldSampleNextTable())
-          : common.has_infoz();
+      is_empty ? (alloc_policy.is_hashtablez_enabled && ShouldSampleNextTable())
+               : common.has_infoz();
   void* new_slots =
       AllocBackingArray(common, alloc_policy,
                         RawHashSetLayout::CreateForSmallNonSooGrowth(
@@ -2004,8 +1996,8 @@ void* PrepareInsertSmallNonSoo(CommonFields& common,
     common.maybe_increment_generation_on_insert();
 
     if (ABSL_PREDICT_FALSE(has_infoz)) {
-      ReportSingleElementTableGrowthToInfozAndForceSample(
-          common, alloc_policy, hasher, get_hash);
+      ReportSingleElementTableGrowthToInfozAndForceSample(common, alloc_policy,
+                                                          hasher, get_hash);
     }
     return new_slots;
   }
@@ -2490,23 +2482,20 @@ void ReserveTableToFitNewSize(CommonFields& common,
                               size_t new_size) {
   common.AssertNotDebugCapacity();
   const AllocPolicy& alloc_policy = *policy.alloc_policy;
-  new_size = std::min(new_size,
-                      MaxValidSize(alloc_policy.key_size, policy.slot_size));
+  new_size =
+      std::min(new_size, MaxValidSize(alloc_policy.key_size, policy.slot_size));
   common.update_for_reserve(new_size);
   ABSL_SWISSTABLE_ASSERT(new_size > alloc_policy.soo_capacity());
   const size_t cap = common.capacity();
-  if (ABSL_PREDICT_TRUE(common.empty() &&
-                        cap <= alloc_policy.soo_capacity())) {
+  if (ABSL_PREDICT_TRUE(common.empty() && cap <= alloc_policy.soo_capacity())) {
     return ReserveEmptyNonAllocatedTable(common, alloc_policy, new_size);
   }
 
-  ABSL_SWISSTABLE_ASSERT(!common.empty() ||
-                         cap > alloc_policy.soo_capacity());
+  ABSL_SWISSTABLE_ASSERT(!common.empty() || cap > alloc_policy.soo_capacity());
   ABSL_SWISSTABLE_ASSERT(cap > 0);
   const size_t max_size_before_growth =
-      IsSmallCapacity(cap)
-          ? cap
-          : common.size() + common.GetGrowthLeftTotalSlow(cap);
+      IsSmallCapacity(cap) ? cap
+                           : common.size() + common.GetGrowthLeftTotalSlow(cap);
   if (new_size <= max_size_before_growth) {
     if (common.has_infoz()) {
       ReportReserveToInfoz(common, new_size);
@@ -2644,10 +2633,12 @@ template void DeallocateBackingArray<kStandardBackingArrayAlignment,
                                                            void* backing_array,
                                                            size_t n);
 
-template void Clear</*kSooEnabled=*/true>(
-    CommonFields& c, const AllocPolicy& policy, DestroySlotFn destroy_slot);
-template void Clear</*kSooEnabled=*/false>(
-    CommonFields& c, const AllocPolicy& policy, DestroySlotFn destroy_slot);
+template void Clear</*kSooEnabled=*/true>(CommonFields& c,
+                                          const AllocPolicy& policy,
+                                          DestroySlotFn destroy_slot);
+template void Clear</*kSooEnabled=*/false>(CommonFields& c,
+                                           const AllocPolicy& policy,
+                                           DestroySlotFn destroy_slot);
 
 template void Destruct</*kSooEnabled=*/true>(CommonFields& c,
                                              const DtorPolicy& policy,
