@@ -215,13 +215,59 @@ FindInfo find_first_non_full_from_offset(size_t cap, const ctrl_t* ctrl,
   return {seq.offset(mask.LowestBitSet()), seq.index()};
 }
 
-// Fallback when the single-byte guess is occupied.
-ABSL_ATTRIBUTE_NOINLINE FindInfo find_first_non_full_for_transfer(
-    ProbeCapacity probe_capacity, const ctrl_t* ctrl, size_t offset) {
-  auto seq = probe_from_offset(probe_capacity, offset);
-  auto mask =
-      probe_till_first_non_full_group(ctrl, seq, probe_capacity.capacity());
-  return {seq.offset(mask.LowestBitSet()), seq.index()};
+// Copies the leading control bytes into the cloned tail past the sentinel,
+// clamping the length for single-group tables.
+inline void CopyClonedCtrlBytes(size_t capacity, ctrl_t* ctrl) {
+  ABSL_SWISSTABLE_ASSERT(!IsSmallCapacity(capacity));
+  std::memcpy(ctrl + capacity + 1, ctrl,
+              (std::min)(capacity, NumClonedBytes()));
+}
+
+// Cold fallback when the first group is full.
+ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE size_t
+FindTransferSlotCold(ProbeCapacity probe_cap, size_t offset, ctrl_t* ctrl,
+                     size_t& total_probe_length) {
+  const size_t cap = probe_cap.capacity();
+  // A table with a single group always has an empty slot in the first group.
+  ABSL_ASSUME(cap >= Group::kWidth);
+  CopyClonedCtrlBytes(cap, ctrl);
+  auto seq = probe_from_offset(probe_cap, offset);
+  seq.next();
+  const auto mask = probe_till_first_non_full_group(ctrl, seq, cap);
+  total_probe_length += seq.index();
+  return seq.offset(mask.LowestBitSet());
+}
+
+// Finds an empty slot for transfer starting at the given offset without relying
+// on the cloned tail being mirrored.
+inline size_t FindTransferSlot(ProbeCapacity probe_cap, size_t offset,
+                               ctrl_t* ctrl, size_t& total_probe_length) {
+  const auto first = GroupFullEmptyOrDeleted(ctrl + offset).MaskEmpty();
+  if (ABSL_PREDICT_TRUE(first)) {
+    const size_t dst = offset + first.LowestBitSet();
+    if (ABSL_PREDICT_TRUE(dst < probe_cap.capacity())) return dst;
+    // The group wraps, and its slots before the end are full.
+    const auto wrapped = GroupFullEmptyOrDeleted(ctrl).MaskEmpty();
+    if (wrapped) {
+      const size_t wrapped_dst = wrapped.LowestBitSet();
+      const size_t limit = offset + Group::kWidth - probe_cap.num_positions();
+      if (wrapped_dst < limit) return wrapped_dst;
+    }
+  }
+  return FindTransferSlotCold(probe_cap, offset, ctrl, total_probe_length);
+}
+
+// Fallback when the single-byte guess is occupied. Finds an empty slot without
+// relying on the cloned tail being mirrored and stores the new control byte.
+ABSL_ATTRIBUTE_NOINLINE size_t
+FindAndSetTransferSlot(ProbeCapacity probe_cap, size_t offset, h2_t h2,
+                       ctrl_t* ctrl, size_t& total_probe_length) {
+  const size_t dst =
+      FindTransferSlot(probe_cap, offset, ctrl, total_probe_length);
+  ABSL_SWISSTABLE_ASSERT(dst < probe_cap.capacity());
+  ABSL_SWISSTABLE_ASSERT(IsEmpty(ctrl[dst]));
+  ctrl[dst] = static_cast<ctrl_t>(h2);
+  return dst;
 }
 
 // Probes an array of control bits using a probe sequence derived from `hash`,
@@ -1147,24 +1193,26 @@ ABSL_ATTRIBUTE_NOINLINE size_t FindNewPositionsAndTransferSlotsLarge(
       [&](const ctrl_t*, void* src_slot) {
         const size_t hash = ApplySeed(hash_slot(hash_fn, src_slot), seed);
         const size_t offset = new_probe_cap.H1ToOffset(H1(hash));
+        const h2_t h2 = H2(hash);
         size_t dst_offset;
-        if (ABSL_PREDICT_FALSE(
-                !filled.TryClaimFirstEmpty(new_ctrl, offset, dst_offset))) {
-          const FindInfo target =
-              find_first_non_full_for_transfer(new_probe_cap, new_ctrl, offset);
-          dst_offset = target.offset;
-          total_probe_length += target.probe_length;
+        if (ABSL_PREDICT_TRUE(
+                filled.TryClaimFirstEmpty(new_ctrl, offset, dst_offset))) {
+          ABSL_SWISSTABLE_ASSERT(dst_offset < new_capacity);
+          new_ctrl[dst_offset] = static_cast<ctrl_t>(h2);
+        } else {
+          dst_offset = FindAndSetTransferSlot(new_probe_cap, offset, h2,
+                                              new_ctrl, total_probe_length);
           filled.MarkFullIfInWindow(dst_offset);
         }
-        ABSL_SWISSTABLE_ASSERT(IsEmpty(new_ctrl[dst_offset]));
-        SetCtrl(new_capacity, new_ctrl, dst_offset, H2(hash), slot_size);
         void* const dst_slot = SlotAddress(new_slots, dst_offset, slot_size);
+        SanitizerUnpoisonMemoryRegion(dst_slot, slot_size);
         if constexpr (kRelocatable) {
           std::memcpy(dst_slot, src_slot, slot_size);
         } else {
           transfer_n(&common, dst_slot, src_slot, 1);
         }
       });
+  CopyClonedCtrlBytes(new_capacity, new_ctrl);
   return total_probe_length;
 }
 

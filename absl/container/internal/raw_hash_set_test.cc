@@ -1842,6 +1842,77 @@ TEST(Table, LargeResizeWithClusteredCollisions) {
   verify_range(kNumKeys / 2, kNumKeys);
 }
 
+TEST(Table, LargeResizeWrappingFirstGroupFallbacks) {
+  // Spread keys across 64 evenly spaced hash buckets (top 6 bits) so that
+  // regardless of per-table seed, buckets land both at leading slots [0..3]
+  // and at wrapping offsets near capacity.
+  struct DenseClusterHash {
+    size_t operator()(int64_t k) const {
+      return static_cast<size_t>(k & 63) << (sizeof(size_t) * 8 - 6);
+    }
+  };
+  using DenseClusterTable =
+      raw_hash_set<IntPolicy, DenseClusterHash, std::equal_to<int64_t>,
+                   std::allocator<int>>;
+
+  DenseClusterTable t;
+  std::vector<int64_t> keys;
+  auto insert_bucket_keys = [&](int64_t bucket, int64_t start_idx,
+                                int64_t count) {
+    for (int64_t i = start_idx; i < start_idx + count; ++i) {
+      const int64_t key = (i << 6) | bucket;
+      ASSERT_TRUE(t.emplace(key).second) << key;
+      keys.push_back(key);
+    }
+  };
+  auto verify_all = [&]() {
+    ASSERT_EQ(t.size(), keys.size());
+    for (int64_t key : keys) {
+      auto it = t.find(key);
+      ASSERT_NE(it, t.end()) << key;
+      EXPECT_EQ(*it, key);
+    }
+  };
+
+  // Phase 1: 3 keys per bucket (192 keys) stay well below Group::kWidth per
+  // cluster, exercising wrapping first-group fallbacks before any cold probe
+  // mirrors the cloned tail.
+  for (int64_t bucket = 0; bucket < 64; ++bucket) {
+    insert_bucket_keys(bucket, /*start_idx=*/0, /*count=*/3);
+  }
+  ASSERT_GE(t.capacity(), sizeof(size_t) * 8);
+  for (int round = 0; round < 6; ++round) {
+    t.rehash(511);
+    verify_all();
+    t.rehash(0);
+    verify_all();
+  }
+
+  // Phase 2: Add 4 overflowing clusters spaced across the hash space so a cold
+  // probe mirrors the cloned tail early in the transfer, later elements fill
+  // leading slots without re-mirroring, and subsequent wrapping clusters must
+  // consult the live leading control bytes (both finding an empty slot before
+  // the wrap limit and overflowing to the cold path when full).
+  for (int64_t bucket : {0, 16, 32, 48}) {
+    insert_bucket_keys(bucket, /*start_idx=*/3,
+                       static_cast<int64_t>(Group::kWidth + 4));
+  }
+  for (int round = 0; round < 8; ++round) {
+    t.rehash(511);
+    verify_all();
+    t.rehash(0);
+    verify_all();
+  }
+
+  // Shrink down to a single-group table to also cover clamped tail mirroring.
+  while (keys.size() > 3) {
+    ASSERT_EQ(t.erase(keys.back()), 1u);
+    keys.pop_back();
+  }
+  t.rehash(0);
+  verify_all();
+}
+
 TEST(Table, ReservedTableWithTombstonesDestructWell) {
   constexpr int64_t kCoef = 17;
   for (size_t capacity = Group::kWidth * 2 - 1; capacity < 256;
