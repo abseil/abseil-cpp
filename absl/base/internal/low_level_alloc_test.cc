@@ -27,6 +27,19 @@
 #include <emscripten.h>
 #endif
 
+#if !defined(ABSL_LOW_LEVEL_ALLOC_ASYNC_SIGNAL_SAFE_MISSING) && \
+    !defined(__Fuchsia__)
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#if defined(__GLIBC__) && defined(__linux__)
+#include <stddef.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+#endif
+
 namespace absl {
 ABSL_NAMESPACE_BEGIN
 namespace base_internal {
@@ -37,6 +50,7 @@ namespace {
 #define TEST_ASSERT(x)                                           \
   if (!(x)) {                                                    \
     printf("TEST_ASSERT(%s) FAILED ON LINE %d\n", #x, __LINE__); \
+    fflush(stdout);                                              \
     abort();                                                     \
   }
 
@@ -158,8 +172,157 @@ static struct BeforeMain {
 ABSL_NAMESPACE_END
 }  // namespace absl
 
+namespace {
+
+// Signals do not exist on Fuchsia, where pthread_sigmask is a no-op.
+#if !defined(ABSL_LOW_LEVEL_ALLOC_ASYNC_SIGNAL_SAFE_MISSING) && \
+    !defined(__Fuchsia__)
+bool IsSignalBlocked(int sig) {
+  sigset_t current;
+  TEST_ASSERT(pthread_sigmask(SIG_BLOCK, nullptr, &current) == 0);
+  return sigismember(&current, sig) == 1;
+}
+
+void TestAsyncSignalSafeRestoresMask() {
+  std::thread([] {
+    sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    TEST_ASSERT(pthread_sigmask(SIG_BLOCK, &usr1, nullptr) == 0);
+
+    sigset_t usr2;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+#ifdef SIGRTMAX
+    const int rtmax = SIGRTMAX;
+    sigaddset(&usr2, rtmax);
+#endif
+    TEST_ASSERT(pthread_sigmask(SIG_UNBLOCK, &usr2, nullptr) == 0);
+
+    TEST_ASSERT(IsSignalBlocked(SIGUSR1));
+    TEST_ASSERT(!IsSignalBlocked(SIGUSR2));
+#ifdef SIGRTMAX
+    TEST_ASSERT(!IsSignalBlocked(rtmax));
+#endif
+
+    using absl::base_internal::LowLevelAlloc;
+    LowLevelAlloc::Arena *arena =
+        LowLevelAlloc::NewArena(LowLevelAlloc::kAsyncSignalSafe);
+    TEST_ASSERT(IsSignalBlocked(SIGUSR1));
+    TEST_ASSERT(!IsSignalBlocked(SIGUSR2));
+#ifdef SIGRTMAX
+    TEST_ASSERT(!IsSignalBlocked(rtmax));
+#endif
+
+    void *ptr = LowLevelAlloc::AllocWithArena(64, arena);
+    TEST_ASSERT(ptr != nullptr);
+    TEST_ASSERT(IsSignalBlocked(SIGUSR1));
+    TEST_ASSERT(!IsSignalBlocked(SIGUSR2));
+#ifdef SIGRTMAX
+    TEST_ASSERT(!IsSignalBlocked(rtmax));
+#endif
+
+    errno = ENOENT;
+    LowLevelAlloc::Free(ptr);
+    TEST_ASSERT(errno == ENOENT);
+    TEST_ASSERT(IsSignalBlocked(SIGUSR1));
+    TEST_ASSERT(!IsSignalBlocked(SIGUSR2));
+#ifdef SIGRTMAX
+    TEST_ASSERT(!IsSignalBlocked(rtmax));
+#endif
+
+    TEST_ASSERT(LowLevelAlloc::DeleteArena(arena));
+    TEST_ASSERT(IsSignalBlocked(SIGUSR1));
+    TEST_ASSERT(!IsSignalBlocked(SIGUSR2));
+#ifdef SIGRTMAX
+    TEST_ASSERT(!IsSignalBlocked(rtmax));
+#endif
+  }).join();
+}
+
+#if defined(__GLIBC__) && defined(__linux__) && defined(SYS_rt_sigprocmask) && \
+    defined(_NSIG)
+// Linux's kernel_sigset_t is an array of `unsigned long` words of total size
+// `_NSIG / 8`.
+// NOLINTNEXTLINE(google-runtime-int)
+using KernelSigsetWord = unsigned long;  // NOLINT(runtime/int)
+constexpr size_t kKernelSigsetSize = static_cast<size_t>(_NSIG) / 8;
+static_assert(sizeof(sigset_t) >= kKernelSigsetSize,
+              "sigset_t smaller than kernel signal mask");
+static_assert(kKernelSigsetSize % sizeof(KernelSigsetWord) == 0,
+              "kernel sigset size must be a multiple of KernelSigsetWord");
+
+sigset_t KernelSigmask() {
+  // Zero-initialize so MSan sees the buffer as initialized after the raw
+  // syscall and unused trailing bytes compare equal.
+  sigset_t mask = {};
+  TEST_ASSERT(syscall(SYS_rt_sigprocmask, SIG_BLOCK, nullptr, &mask,
+                      kKernelSigsetSize) == 0);
+  return mask;
+}
+
+bool SigmasksEqual(const sigset_t &a, const sigset_t &b) {
+  return memcmp(&a, &b, kKernelSigsetSize) == 0;
+}
+
+// glibc's SIGEV_THREAD timer helper thread blocks SIGTIMER with a raw syscall;
+// pthread_sigmask(SIG_SETMASK) cannot restore it.
+void TestAsyncSignalSafePreservesSigtimer() {
+  std::thread([] {
+    // glibc uses the first real-time signal as SIGTIMER (and SIGCANCEL), and
+    // newer glibc versions reject it in sigaddset() with EINVAL. Populate a
+    // sigset_t buffer using Linux's `unsigned long[]` kernel_sigset_t layout so
+    // 32-bit big-endian and 16-byte (MIPS) masks have the right bit order.
+    constexpr size_t kBitsPerWord = sizeof(KernelSigsetWord) * 8;
+    constexpr size_t kSigIndex = static_cast<size_t>(__SIGRTMIN - 1);
+    constexpr size_t kWordIndex = kSigIndex / kBitsPerWord;
+    constexpr KernelSigsetWord kSigBit =
+        static_cast<KernelSigsetWord>(1) << (kSigIndex % kBitsPerWord);
+    KernelSigsetWord sigtimer_words[kKernelSigsetSize /
+                                    sizeof(KernelSigsetWord)] = {};
+    sigtimer_words[kWordIndex] |= kSigBit;
+    sigset_t sigtimer = {};
+    memcpy(&sigtimer, sigtimer_words, sizeof(sigtimer_words));
+
+    TEST_ASSERT(syscall(SYS_rt_sigprocmask, SIG_BLOCK, &sigtimer, nullptr,
+                        kKernelSigsetSize) == 0);
+    const sigset_t before = KernelSigmask();
+    KernelSigsetWord before_words[kKernelSigsetSize /
+                                  sizeof(KernelSigsetWord)] = {};
+    memcpy(before_words, &before, sizeof(before_words));
+    TEST_ASSERT((before_words[kWordIndex] & kSigBit) != 0);
+
+    using absl::base_internal::LowLevelAlloc;
+    LowLevelAlloc::Arena *arena =
+        LowLevelAlloc::NewArena(LowLevelAlloc::kAsyncSignalSafe);
+    TEST_ASSERT(SigmasksEqual(KernelSigmask(), before));
+
+    void *ptr = LowLevelAlloc::AllocWithArena(64, arena);
+    TEST_ASSERT(ptr != nullptr);
+    TEST_ASSERT(SigmasksEqual(KernelSigmask(), before));
+
+    LowLevelAlloc::Free(ptr);
+    TEST_ASSERT(SigmasksEqual(KernelSigmask(), before));
+
+    TEST_ASSERT(LowLevelAlloc::DeleteArena(arena));
+    TEST_ASSERT(SigmasksEqual(KernelSigmask(), before));
+  }).join();
+}
+#endif  // __GLIBC__ && __linux__ && SYS_rt_sigprocmask && _NSIG
+#endif  // !ABSL_LOW_LEVEL_ALLOC_ASYNC_SIGNAL_SAFE_MISSING && !__Fuchsia__
+
+}  // namespace
+
 int main(int argc, char *argv[]) {
-  // The actual test runs in the global constructor of `before_main`.
+  // Most of the test runs in the global constructor of `before_main`.
+#if !defined(ABSL_LOW_LEVEL_ALLOC_ASYNC_SIGNAL_SAFE_MISSING) && \
+    !defined(__Fuchsia__)
+  TestAsyncSignalSafeRestoresMask();
+#if defined(__GLIBC__) && defined(__linux__) && defined(SYS_rt_sigprocmask) && \
+    defined(_NSIG)
+  TestAsyncSignalSafePreservesSigtimer();
+#endif
+#endif
   printf("PASS\n");
 #ifdef __EMSCRIPTEN__
   // clang-format off

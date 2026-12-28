@@ -331,7 +331,35 @@ class ABSL_SCOPED_LOCKABLE ArenaLock {
     arena_->mu.unlock();
 #ifndef ABSL_LOW_LEVEL_ALLOC_ASYNC_SIGNAL_SAFE_MISSING
     if (mask_valid_) {
+#if (defined(__linux__) || defined(__GLIBC__)) && \
+    (defined(_NSIG) || defined(NSIG))
+      // pthread_sigmask filters libc-internal signals (such as glibc's
+      // SIGTIMER) out of the new mask, so SIG_SETMASK would unblock them on
+      // threads that blocked them with a raw syscall. Unblock only what was
+      // unblocked on entry. Cap to the bit width of sigset_t (e.g. 32-bit
+      // Android Bionic defines _NSIG as 65 while sigset_t is 32 bits) and
+      // preserve errno in case sigismember/sigaddset reject internal signals
+      // (e.g. musl signals 32-34).
+#if defined(_NSIG)
+      const size_t nsig = static_cast<size_t>(_NSIG);
+#else
+      const size_t nsig = static_cast<size_t>(NSIG);
+#endif
+      const int num_signals =
+          static_cast<int>(std::min(nsig, sizeof(sigset_t) * 8 + 1));
+      const int saved_errno = errno;
+      sigset_t unblock;
+      sigemptyset(&unblock);
+      for (int sig = 1; sig < num_signals; ++sig) {
+        if (sigismember(&mask_, sig) == 0) {
+          sigaddset(&unblock, sig);
+        }
+      }
+      errno = saved_errno;
+      const int err = pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
+#else
       const int err = pthread_sigmask(SIG_SETMASK, &mask_, nullptr);
+#endif
       if (err != 0) {
         ABSL_RAW_LOG(FATAL, "pthread_sigmask failed: %d", err);
       }
