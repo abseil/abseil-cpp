@@ -19,7 +19,8 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <utility>
+#include <vector>
 
 #include "absl/base/config.h"
 #include "absl/crc/crc32c.h"
@@ -69,6 +70,76 @@ class CrcCordState {
     absl::crc32c_t crc = absl::crc32c_t{0};
   };
 
+  // Contiguous prefix list backed by std::vector with a head offset for O(1)
+  // front erase and single-allocation copies.
+  class PrefixCrcList {
+   public:
+    using iterator = std::vector<PrefixCrc>::iterator;
+    using const_iterator = std::vector<PrefixCrc>::const_iterator;
+
+    PrefixCrcList() = default;
+    PrefixCrcList(const PrefixCrcList& other)
+        : vec_(other.begin(), other.end()) {}
+    PrefixCrcList& operator=(const PrefixCrcList& other) {
+      if (this != &other) assign(other.begin(), other.end());
+      return *this;
+    }
+    PrefixCrcList(PrefixCrcList&& other) noexcept
+        : vec_(std::move(other.vec_)), head_(other.head_) {
+      other.head_ = 0;
+    }
+    PrefixCrcList& operator=(PrefixCrcList&& other) noexcept {
+      if (this != &other) {
+        vec_ = std::move(other.vec_);
+        head_ = other.head_;
+        other.head_ = 0;
+      }
+      return *this;
+    }
+
+    bool empty() const { return head_ == vec_.size(); }
+    size_t size() const { return vec_.size() - head_; }
+    iterator begin() {
+      return vec_.begin() + static_cast<std::ptrdiff_t>(head_);
+    }
+    const_iterator begin() const {
+      return vec_.begin() + static_cast<std::ptrdiff_t>(head_);
+    }
+    iterator end() { return vec_.end(); }
+    const_iterator end() const { return vec_.end(); }
+    PrefixCrc& back() { return vec_.back(); }
+    const PrefixCrc& back() const { return vec_.back(); }
+    PrefixCrc& operator[](size_t i) { return vec_[head_ + i]; }
+    const PrefixCrc& operator[](size_t i) const { return vec_[head_ + i]; }
+
+    void push_back(PrefixCrc value) {
+      if (head_ > 0 && vec_.size() == vec_.capacity() &&
+          size() <= vec_.capacity() / 2) {
+        vec_.erase(vec_.begin(), begin());
+        head_ = 0;
+      }
+      vec_.push_back(value);
+    }
+    void emplace_back(size_t n, crc32c_t c) { push_back(PrefixCrc(n, c)); }
+    void assign(const_iterator first, const_iterator last) {
+      vec_.assign(first, last);
+      head_ = 0;
+    }
+    iterator erase(const_iterator first, const_iterator last) {
+      if (first != begin()) return vec_.erase(first, last);
+      head_ += static_cast<size_t>(last - first);
+      if (head_ == vec_.size()) {
+        vec_.clear();
+        head_ = 0;
+      }
+      return begin();
+    }
+
+   private:
+    std::vector<PrefixCrc> vec_;
+    size_t head_ = 0;
+  };
+
   // The representation of the chunked CRC32C data.
   struct Rep {
     // `removed_prefix` is the crc and length of any prefix that has been
@@ -80,12 +151,12 @@ class CrcCordState {
     // CrcCordState is said to be "normalized" if removed_prefix.length == 0.
     PrefixCrc removed_prefix;
 
-    // A deque of (length, crc) pairs, representing length and crc of a prefix
+    // A list of (length, crc) pairs, representing length and crc of a prefix
     // of the Cord, before removed_prefix has been subtracted. The lengths of
     // the prefixes are stored in increasing order. If the Cord is not empty,
-    // the last value in deque is the contains the CRC32C of the entire Cord
+    // the last value in the list contains the CRC32C of the entire Cord
     // when removed_prefix is subtracted from it.
-    std::deque<PrefixCrc> prefix_crc;
+    PrefixCrcList prefix_crc;
   };
 
   // Returns a reference to the representation of the chunked CRC32C data.
