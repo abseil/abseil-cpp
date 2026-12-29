@@ -206,8 +206,8 @@ std::string FormatPack(UntypedFormatSpecImpl format,
 
 int FprintF(std::FILE* output, UntypedFormatSpecImpl format,
             absl::Span<const FormatArgImpl> args);
-int SnprintF(char* output, size_t size, UntypedFormatSpecImpl format,
-             absl::Span<const FormatArgImpl> args);
+int SpanPrintF(absl::Span<char> output, UntypedFormatSpecImpl format,
+               absl::Span<const FormatArgImpl> args);
 
 // Returned by Streamed(v). Converts via '%s' to the std::string created
 // by std::ostream << v.

@@ -14,16 +14,20 @@
 
 #include "absl/strings/str_format.h"
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
+#include <limits>
 #include <ostream>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "absl/base/config.h"
@@ -521,6 +525,119 @@ TEST_F(FormatEntryPointTest, SNPrintF) {
   result = SNPrintF(buffer, 0, "Just checking the %s of the output.", "size");
   EXPECT_EQ(result, 37);
   EXPECT_EQ(buffer[0], '\0');
+}
+
+TEST_F(FormatEntryPointTest, SpanPrintF) {
+  char buffer[16];
+  int result = SpanPrintF(buffer, "STRING: %s", std::string("ABC"));
+  EXPECT_EQ(result, 11);
+  EXPECT_EQ(std::string(buffer), "STRING: ABC");
+
+  result = SpanPrintF(buffer, "plain");
+  EXPECT_EQ(result, 5);
+  EXPECT_EQ(std::string(buffer), "plain");
+
+  result = SpanPrintF(buffer, "NUMBER: %v", 123456);
+  EXPECT_EQ(result, 14);
+  EXPECT_EQ(std::string(buffer), "NUMBER: 123456");
+
+  result = SpanPrintF(buffer, "NUMBER: %d", 1234567);
+  EXPECT_EQ(result, 15);
+  EXPECT_EQ(std::string(buffer), "NUMBER: 1234567");
+
+  result = SpanPrintF(buffer, "NUMBER: %d", 12345678);
+  EXPECT_EQ(result, 16);
+  EXPECT_EQ(std::string(buffer), "NUMBER: 1234567");
+
+  result = SpanPrintF(buffer, "NUMBER: %d", 123456789);
+  EXPECT_EQ(result, 17);
+  EXPECT_EQ(std::string(buffer), "NUMBER: 1234567");
+
+  ParsedFormat<'d'> parsed("N=%d");
+  result = SpanPrintF(buffer, parsed, 7);
+  EXPECT_EQ(result, 3);
+  EXPECT_EQ(std::string(buffer), "N=7");
+
+  // Subspan writes only within its bounds and leaves following bytes intact.
+  buffer[6] = 'X';
+  result = SpanPrintF(absl::MakeSpan(buffer, 6), "abcdefghi");
+  EXPECT_EQ(result, 9);
+  EXPECT_EQ(std::string(buffer), "abcde");
+  EXPECT_EQ(buffer[6], 'X');
+
+  std::array<char, 8> arr;
+  result = SpanPrintF(absl::MakeSpan(arr), "hi %d", 42);
+  EXPECT_EQ(result, 5);
+  EXPECT_EQ(std::string(arr.data()), "hi 42");
+
+  result = SpanPrintF(absl::MakeSpan(arr), "0123456789");
+  EXPECT_EQ(result, 10);
+  EXPECT_EQ(std::string(arr.data()), "0123456");
+
+  std::vector<char> vec(8, 'Z');
+  result = SpanPrintF(absl::MakeSpan(vec), "vec=%s", std::string_view("ok"));
+  EXPECT_EQ(result, 6);
+  EXPECT_EQ(std::string(vec.data()), "vec=ok");
+
+  // A one-byte span writes only the NUL-terminator.
+  char one[2] = {'A', 'B'};
+  result = SpanPrintF(absl::MakeSpan(one, 1), "hello");
+  EXPECT_EQ(result, 5);
+  EXPECT_EQ(one[0], '\0');
+  EXPECT_EQ(one[1], 'B');
+
+  // An empty span never writes to its backing buffer.
+  buffer[0] = 'X';
+  result = SpanPrintF(absl::MakeSpan(buffer, 0),
+                      "Just checking the %s of the output.", "size");
+  EXPECT_EQ(result, 37);
+  EXPECT_EQ(buffer[0], 'X');
+
+  // A default-constructed span (null data, zero size) safely returns the count.
+  result = SpanPrintF(absl::Span<char>(),
+                      "Just checking the %s of the output.", "size");
+  EXPECT_EQ(result, 37);
+}
+
+struct FailingFormatArg {
+  friend FormatConvertResult<FormatConversionCharSet::kString>
+  AbslFormatConvert(const FailingFormatArg&, const FormatConversionSpec&,
+                    FormatSink*) {
+    return {false};
+  }
+};
+
+TEST_F(FormatEntryPointTest, SpanPrintFError) {
+  char buffer[] = "initial";
+  errno = 0;
+  int result = SpanPrintF(buffer, "hello %s", FailingFormatArg{});
+  EXPECT_LT(result, 0);
+  EXPECT_EQ(errno, EINVAL);
+  EXPECT_EQ(buffer[0], '\0');
+
+  // An empty span is not written to on error.
+  buffer[0] = 'X';
+  errno = 0;
+  result =
+      SpanPrintF(absl::MakeSpan(buffer).first(0), "hello %s", FailingFormatArg{});
+  EXPECT_LT(result, 0);
+  EXPECT_EQ(errno, EINVAL);
+  EXPECT_EQ(buffer[0], 'X');
+}
+
+TEST_F(FormatEntryPointTest, SpanPrintFTooLarge) {
+  char buffer[16];
+  std::fill(std::begin(buffer), std::end(buffer), 'x');
+  int width = std::numeric_limits<int>::max();
+  errno = 0;
+  // Total output is `2 * width + 5` (> 2^32) bytes, exercising saturation in
+  // `BufferRawSink::Write` on 32-bit platforms so `size_t` does not wrap
+  // around. Because the total exceeds `INT_MAX`, `SpanPrintF` returns -1, sets
+  // `errno` to `EFBIG`, and NUL-terminates at the end of `buffer`.
+  int result = SpanPrintF(buffer, "%*d %*d abc", width, 0, width, 0);
+  EXPECT_LT(result, 0);
+  EXPECT_EQ(errno, EFBIG);
+  EXPECT_EQ(buffer[sizeof(buffer) - 1], '\0');
 }
 
 TEST_F(FormatEntryPointTest, SNPrintFTooLarge) {
