@@ -18,7 +18,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+
+#if defined(__BMI2__)
+#include <immintrin.h>
+#endif
 
 #include "absl/base/config.h"
 #include "absl/base/macros.h"
@@ -28,33 +33,55 @@ ABSL_NAMESPACE_BEGIN
 namespace strings_internal {
 
 size_t EncodeUTF8Char(char* buffer, char32_t utf8_char) {
-  if (utf8_char <= 0x7F) {
-    *buffer = static_cast<char>(utf8_char);
-    return 1;
-  } else if (utf8_char <= 0x7FF) {
-    buffer[1] = static_cast<char>(0x80 | (utf8_char & 0x3F));
-    utf8_char >>= 6;
-    buffer[0] = static_cast<char>(0xC0 | utf8_char);
+  const uint32_t cp = static_cast<uint32_t>(utf8_char);
+  if (utf8_char <= 0x7FF) {
+    if (utf8_char <= 0x7F) {
+      *buffer = static_cast<char>(utf8_char);
+      return 1;
+    }
+#if defined(ABSL_IS_LITTLE_ENDIAN)
+    const uint16_t word =
+        static_cast<uint16_t>(0x80C0u | (cp >> 6) | ((cp & 0x3Fu) << 8));
+    std::memcpy(buffer, &word, sizeof(word));
+#else
+    buffer[0] = static_cast<char>(0xC0u | (cp >> 6));
+    buffer[1] = static_cast<char>(0x80u | (cp & 0x3Fu));
+#endif
     return 2;
-  } else if (utf8_char <= 0xFFFF) {
+  }
+  if (utf8_char <= 0xFFFF) {
     // A surrogate code point cannot be represented in well-formed UTF-8.
     ABSL_HARDENING_ASSERT(utf8_char < 0xD800 || 0xDFFF < utf8_char);
-    buffer[2] = static_cast<char>(0x80 | (utf8_char & 0x3F));
-    utf8_char >>= 6;
-    buffer[1] = static_cast<char>(0x80 | (utf8_char & 0x3F));
-    utf8_char >>= 6;
-    buffer[0] = static_cast<char>(0xE0 | utf8_char);
+#if defined(ABSL_IS_LITTLE_ENDIAN)
+    const uint16_t word =
+        static_cast<uint16_t>(0x80E0u | (cp >> 12) | ((cp << 2) & 0x3F00u));
+    std::memcpy(buffer, &word, sizeof(word));
+    buffer[2] = static_cast<char>(0x80u | (cp & 0x3Fu));
+#else
+    buffer[0] = static_cast<char>(0xE0u | (cp >> 12));
+    buffer[1] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+    buffer[2] = static_cast<char>(0x80u | (cp & 0x3Fu));
+#endif
     return 3;
-  } else {
-    buffer[3] = static_cast<char>(0x80 | (utf8_char & 0x3F));
-    utf8_char >>= 6;
-    buffer[2] = static_cast<char>(0x80 | (utf8_char & 0x3F));
-    utf8_char >>= 6;
-    buffer[1] = static_cast<char>(0x80 | (utf8_char & 0x3F));
-    utf8_char >>= 6;
-    buffer[0] = static_cast<char>(0xF0 | utf8_char);
-    return 4;
   }
+#if defined(ABSL_IS_LITTLE_ENDIAN)
+#if defined(__BMI2__) && \
+    (ABSL_HAVE_BUILTIN(__builtin_bswap32) || defined(__GNUC__))
+  const uint32_t word =
+      __builtin_bswap32(_pdep_u32(cp, 0x073F3F3Fu) | 0xF0808080u);
+#else
+  const uint32_t word = 0x808080F0u | ((cp >> 18) & 0x00000007u) |
+                        ((cp >> 4) & 0x00003F00u) | ((cp << 10) & 0x003F0000u) |
+                        ((cp << 24) & 0x3F000000u);
+#endif
+  std::memcpy(buffer, &word, sizeof(word));
+#else
+  buffer[0] = static_cast<char>(0xF0u | ((cp >> 18) & 0x07u));
+  buffer[1] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+  buffer[2] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+  buffer[3] = static_cast<char>(0x80u | (cp & 0x3Fu));
+#endif
+  return 4;
 }
 
 size_t WideToUtf8(wchar_t wc, char* buf, ShiftState& s) {

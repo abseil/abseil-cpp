@@ -88,6 +88,38 @@ bool IsHardened() {
   return hardened;
 }
 
+TEST(EncodeUTF8Char, BoundaryCodePointsExactWidthAndNoOverrun) {
+  struct TestCase {
+    char32_t code_point;
+    std::string_view expected;
+  };
+  constexpr TestCase kCases[] = {
+      {0x0000, std::string_view("\x00", 1)},
+      {0x007F, "\x7F"},
+      {0x0080, "\xC2\x80"},
+      {0x07FF, "\xDF\xBF"},
+      {0x0800, "\xE0\xA0\x80"},
+      {0xD7FF, "\xED\x9F\xBF"},
+      {0xE000, "\xEE\x80\x80"},
+      {0xFFFF, "\xEF\xBF\xBF"},
+      {0x10000, "\xF0\x90\x80\x80"},
+      {0x10FFFF, "\xF4\x8F\xBF\xBF"},
+  };
+  for (const TestCase& tc : kCases) {
+    char buf[8];
+    std::memset(buf, 0xA5, sizeof(buf));
+    const size_t n = absl::strings_internal::EncodeUTF8Char(buf, tc.code_point);
+    EXPECT_EQ(n, tc.expected.size()) << static_cast<uint32_t>(tc.code_point);
+    EXPECT_EQ(std::string_view(buf, n), tc.expected)
+        << static_cast<uint32_t>(tc.code_point);
+    for (size_t i = n; i < sizeof(buf); ++i) {
+      EXPECT_EQ(static_cast<unsigned char>(buf[i]), 0xA5u)
+          << "overrun at byte " << i << " for code point "
+          << static_cast<uint32_t>(tc.code_point);
+    }
+  }
+}
+
 TEST(EncodeUTF8Char, SurrogatesAssert) {
   if (!IsHardened()) {
     GTEST_SKIP() << "ABSL_HARDENING_ASSERT is disabled.";
