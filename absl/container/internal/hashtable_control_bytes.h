@@ -146,6 +146,13 @@ class BitMask : public NonIterableBitMask<T, SignificantBits, Shift> {
 
   uint32_t operator*() const { return Base::LowestBitSet(); }
 
+  // Keeps only the first n abstract bits in the mask.
+  // Requires: n < SignificantBits.
+  BitMask MaskFirstN(size_t n) const {
+    ABSL_SWISSTABLE_ASSERT(n < static_cast<size_t>(SignificantBits));
+    return BitMask(static_cast<T>(this->mask_ & ((T{1} << (n << Shift)) - 1)));
+  }
+
   BitMask begin() const { return *this; }
   BitMask end() const { return BitMask(0); }
 

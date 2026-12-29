@@ -291,37 +291,55 @@ std::pair<FindInfo, Group::NonIterableBitMaskType> find_first_non_full_group(
 }
 
 template <class Fn>
-void IterateOverFullSlotsImpl(const ctrl_t* ctrl, void* slot, size_t remaining,
+void IterateOverFullSlotsImpl(const ctrl_t* ctrl, void* slot, size_t capacity,
                               size_t slot_size, Fn cb) {
-  if (remaining == 0) return;
-  // MaskFull visits occupied positions in ascending order, so for half-group
-  // tables the remaining counter reaches zero before reaching the sentinel or
-  // any cloned control bytes.
+  ABSL_SWISSTABLE_ASSERT(IsValidCapacity(capacity));
+  ABSL_SWISSTABLE_ASSERT(!IsSmallCapacity(capacity));
+  ABSL_SWISSTABLE_ASSERT(ctrl[capacity] == ctrl_t::kSentinel);
+  // Multi-group capacities align the sentinel to a group boundary, so only
+  // single-group tables need masking to exclude cloned control bytes.
+  const ctrl_t* const ctrl_end = ctrl + capacity + 1;
+  auto mask = GroupFullEmptyOrDeleted(ctrl).MaskFull();
+  if (capacity < Group::kWidth - 1) {
+    mask = mask.MaskFirstN(capacity);
+  }
   while (true) {
-    for (uint32_t i : GroupFullEmptyOrDeleted(ctrl).MaskFull()) {
+    for (uint32_t i : mask) {
       ABSL_SWISSTABLE_ASSERT(IsFull(ctrl[i]) &&
                              "hash table was modified unexpectedly");
       cb(ctrl + i, SlotAddress(slot, i, slot_size));
-      if (--remaining == 0) return;
     }
     ctrl += Group::kWidth;
+    if (ctrl >= ctrl_end) return;
     slot = NextSlot(slot, slot_size, Group::kWidth);
-    ABSL_SWISSTABLE_ASSERT(*(ctrl - 1) != ctrl_t::kSentinel &&
-                           "hash table was modified unexpectedly");
+    mask = GroupFullEmptyOrDeleted(ctrl).MaskFull();
   }
 }
 
 template <class Fn>
 void IterateOverFullSlotsImpl(const CommonFields& c, size_t slot_size, Fn cb) {
+  if (c.empty()) return;
   const size_t cap = c.capacity();
   ABSL_ASSUME(cap > kMaxSmallCapacity);
-  const size_t original_size = c.size();
-  IterateOverFullSlotsImpl(c.control(), c.slot_array(cap), original_size,
-                           slot_size, cb);
-  // Erasure of the current element is allowed in the callback for
-  // absl::erase_if, so the final size may be smaller than the initial size.
-  ABSL_SWISSTABLE_ASSERT(original_size >= c.size() &&
-                         "hash table was modified unexpectedly");
+  // Count visited slots only in debug builds so the optimizer does not emit an
+  // unused induction counter in release builds.
+  if constexpr (kIsDebug) {
+    [[maybe_unused]] const size_t original_size = c.size();
+    [[maybe_unused]] size_t visited = 0;
+    IterateOverFullSlotsImpl(c.control(), c.slot_array(cap), cap, slot_size,
+                             [&](const ctrl_t* ctrl, void* slot) {
+                               cb(ctrl, slot);
+                               ++visited;
+                             });
+    // Erasure of the current element is allowed in the callback for
+    // absl::erase_if, so the final size may be smaller than the initial size.
+    ABSL_SWISSTABLE_ASSERT(visited == original_size &&
+                           original_size >= c.size() &&
+                           "hash table was modified unexpectedly");
+  } else {
+    IterateOverFullSlotsImpl(c.control(), c.slot_array(cap), cap, slot_size,
+                             cb);
+  }
 }
 
 }  // namespace
@@ -1169,11 +1187,11 @@ template <size_t kFixedSlotSize, bool kRelocatable>
 ABSL_ATTRIBUTE_NOINLINE size_t FindNewPositionsAndTransferSlotsLarge(
     CommonFields& __restrict common, const PolicyFunctions& __restrict policy,
     const ctrl_t* __restrict old_ctrl, void* __restrict old_slots,
-    size_t old_size, ctrl_t* __restrict new_ctrl) {
+    size_t old_capacity, ctrl_t* __restrict new_ctrl) {
   const size_t new_capacity = common.capacity();
-  ABSL_SWISSTABLE_ASSERT(!IsSmallCapacity(new_capacity) && old_size > 0);
+  ABSL_SWISSTABLE_ASSERT(!IsSmallCapacity(new_capacity) &&
+                         !IsSmallCapacity(old_capacity));
   ABSL_SWISSTABLE_ASSERT(kRelocatable == (policy.transfer_n == nullptr));
-  ABSL_ASSUME(old_size > 0);
 
   const void* const hash_fn = policy.hash_fn(common);
   const HashSlotFn hash_slot = policy.hash_slot;
@@ -1187,7 +1205,7 @@ ABSL_ATTRIBUTE_NOINLINE size_t FindNewPositionsAndTransferSlotsLarge(
   FilledSlotsWindow filled;
   size_t total_probe_length = 0;
   IterateOverFullSlotsImpl(
-      old_ctrl, old_slots, old_size, slot_size,
+      old_ctrl, old_slots, old_capacity, slot_size,
       [&](const ctrl_t*, void* src_slot) {
         const size_t hash = ApplySeed(hash_slot(hash_fn, src_slot), seed);
         const size_t offset = new_probe_cap.H1ToOffset(H1(hash));
@@ -1218,31 +1236,31 @@ ABSL_ATTRIBUTE_NOINLINE size_t FindNewPositionsAndTransferSlotsLarge(
 // specialization. Returns the total probe length.
 size_t FindNewPositionsAndTransferSlotsLargeDispatch(
     CommonFields& common, const PolicyFunctions& __restrict policy,
-    const ctrl_t* old_ctrl, void* old_slots, size_t old_size,
+    const ctrl_t* old_ctrl, void* old_slots, size_t old_capacity,
     ctrl_t* new_ctrl) {
   if (policy.transfer_n != nullptr) {
     return FindNewPositionsAndTransferSlotsLarge<0, false>(
-        common, policy, old_ctrl, old_slots, old_size, new_ctrl);
+        common, policy, old_ctrl, old_slots, old_capacity, new_ctrl);
   }
   switch (policy.slot_size) {
     case 4:
       return FindNewPositionsAndTransferSlotsLarge<4, true>(
-          common, policy, old_ctrl, old_slots, old_size, new_ctrl);
+          common, policy, old_ctrl, old_slots, old_capacity, new_ctrl);
     case 8:
       return FindNewPositionsAndTransferSlotsLarge<8, true>(
-          common, policy, old_ctrl, old_slots, old_size, new_ctrl);
+          common, policy, old_ctrl, old_slots, old_capacity, new_ctrl);
     case 16:
       return FindNewPositionsAndTransferSlotsLarge<16, true>(
-          common, policy, old_ctrl, old_slots, old_size, new_ctrl);
+          common, policy, old_ctrl, old_slots, old_capacity, new_ctrl);
     case 24:
       return FindNewPositionsAndTransferSlotsLarge<24, true>(
-          common, policy, old_ctrl, old_slots, old_size, new_ctrl);
+          common, policy, old_ctrl, old_slots, old_capacity, new_ctrl);
     case 32:
       return FindNewPositionsAndTransferSlotsLarge<32, true>(
-          common, policy, old_ctrl, old_slots, old_size, new_ctrl);
+          common, policy, old_ctrl, old_slots, old_capacity, new_ctrl);
     default:
       return FindNewPositionsAndTransferSlotsLarge<0, true>(
-          common, policy, old_ctrl, old_slots, old_size, new_ctrl);
+          common, policy, old_ctrl, old_slots, old_capacity, new_ctrl);
   }
 }
 
@@ -1282,7 +1300,7 @@ size_t FindNewPositionsAndTransferSlots(
     return 0;
   }
   return FindNewPositionsAndTransferSlotsLargeDispatch(
-      common, policy, old_ctrl, old_slots, old_size, new_ctrl);
+      common, policy, old_ctrl, old_slots, old_capacity, new_ctrl);
 }
 
 ABSL_ATTRIBUTE_COLD ABSL_ATTRIBUTE_NOINLINE void ReportGrowthToInfozImpl(
@@ -1835,7 +1853,7 @@ void* GrowToNextCapacityAndPrepareInsert(
   } else {
     ResetCtrl(new_capacity, new_ctrl, new_slots, slot_size);
     total_probe_length = FindNewPositionsAndTransferSlotsLargeDispatch(
-        common, policy, old_ctrl, old_slots, old_size, new_ctrl);
+        common, policy, old_ctrl, old_slots, old_capacity, new_ctrl);
     find_info = find_first_non_full(new_capacity, new_ctrl, new_hash);
     SetCtrl(new_capacity, new_ctrl, find_info.offset, new_h2, slot_size);
   }
@@ -2456,22 +2474,26 @@ void Copy(CommonFields& common, const PolicyFunctions& __restrict policy,
   auto hasher = policy.hash_slot;
   const PerTableSeed seed = common.seed();
   void* target_slot_array = common.slot_array(cap);
-  IterateOverFullSlotsImpl(
-      other.control(), other.slot_array(other_cap), size, slot_size,
-      [&](const ctrl_t*, void* that_slot) {
-        // The table is guaranteed to be empty, so we can do faster than
-        // a full `insert`.
-        const size_t unseeded = (*hasher)(hash_fn, that_slot);
-        const size_t hash = ApplySeed(unseeded, seed);
-        ctrl_t* ctrl = common.control();
-        FindInfo target = find_first_non_full(cap, ctrl, hash);
-        offset = target.offset;
-        SetCtrl(cap, ctrl, offset, H2(hash), slot_size);
-        infoz.RecordInsertMiss(unseeded, target.probe_length);
-        copy_fn(&common, SlotAddress(target_slot_array, offset, slot_size),
-                that_slot);
-        common.maybe_increment_generation_on_insert();
-      });
+  auto copy_slot = [&](const ctrl_t*, void* that_slot) {
+    // The table is guaranteed to be empty, so we can do faster than
+    // a full `insert`.
+    const size_t unseeded = (*hasher)(hash_fn, that_slot);
+    const size_t hash = ApplySeed(unseeded, seed);
+    ctrl_t* ctrl = common.control();
+    FindInfo target = find_first_non_full(cap, ctrl, hash);
+    offset = target.offset;
+    SetCtrl(cap, ctrl, offset, H2(hash), slot_size);
+    infoz.RecordInsertMiss(unseeded, target.probe_length);
+    copy_fn(&common, SlotAddress(target_slot_array, offset, slot_size),
+            that_slot);
+    common.maybe_increment_generation_on_insert();
+  };
+  if constexpr (kIsDebug) {
+    IterateOverFullSlotsImpl(other, slot_size, copy_slot);
+  } else {
+    IterateOverFullSlotsImpl(other.control(), other.slot_array(other_cap),
+                             other_cap, slot_size, copy_slot);
+  }
   ABSL_SWISSTABLE_ASSERT(common.empty());
   common.set_size(size);
   ResetGrowthLeft(cap, size, common);
