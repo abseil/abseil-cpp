@@ -18,6 +18,7 @@
 #include <cassert>
 #include <cstddef>
 
+#include "absl/base/attributes.h"
 #include "absl/base/config.h"
 #include "absl/base/optimization.h"
 #include "absl/strings/internal/cord_data_edge.h"
@@ -86,7 +87,7 @@ class CordRepBtreeReader {
   using Position = CordRepBtreeNavigator::Position;
 
   // Returns true if this instance is not empty.
-  explicit operator bool() const { return navigator_.btree() != nullptr; }
+  explicit operator bool() const { return static_cast<bool>(navigator_); }
 
   // Returns the tree referenced by this instance or nullptr if empty.
   CordRepBtree* btree() const { return navigator_.btree(); }
@@ -175,8 +176,9 @@ inline std::string_view CordRepBtreeReader::Init(CordRepBtree* tree) {
   return EdgeData(edge);
 }
 
-inline std::string_view CordRepBtreeReader::Next() {
-  if (remaining_ == 0) return {};
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline std::string_view
+CordRepBtreeReader::Next() {
+  if (ABSL_PREDICT_FALSE(remaining_ == 0)) return {};
   const CordRep* edge = navigator_.Next();
   assert(edge != nullptr);
   remaining_ -= edge->length;
