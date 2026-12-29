@@ -151,7 +151,9 @@ struct ThreadIdentity {
   struct SchedulerState {
     std::atomic<void*> bound_schedulable{nullptr};
     // Storage space for a SpinLock, which is created through a placement new to
-    // break a dependency cycle.
+    // break a dependency cycle. Once constructed, it stays alive across
+    // ThreadIdentity reuse because concurrent imprecise wake-ups may still
+    // acquire it. Do not overwrite this storage directly.
     uint32_t association_lock_word;
     std::atomic<int> scheduling_disabled_depth;
     int potentially_blocking_depth;

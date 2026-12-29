@@ -109,7 +109,6 @@ static void ResetThreadIdentityBetweenReuse(
   base_internal::ThreadIdentity::SchedulerState* ss =
       &identity->scheduler_state;
   ss->bound_schedulable.store(nullptr, std::memory_order_relaxed);
-  ss->association_lock_word = 0;
   ss->scheduling_disabled_depth.store(0, std::memory_order_relaxed);
   ss->potentially_blocking_depth = 0;
   ss->schedule_next_state = 0;
