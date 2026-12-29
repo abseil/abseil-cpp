@@ -108,6 +108,7 @@ cc_library(
         "//absl/base",
         "//absl/base:config",
         "//absl/base:core_headers",
+        "//absl/base:cpu_detect",
         "//absl/base:endian",
         "//absl/base:iterator_traits_internal",
         "//absl/base:nullability",

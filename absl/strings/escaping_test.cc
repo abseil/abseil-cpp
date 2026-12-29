@@ -660,6 +660,146 @@ TEST(Base64, Padding) {
   }
 }
 
+TEST(Base64, SimdBoundariesAndAlphabets) {
+  auto ref_encode = [](std::string_view in, const char* alpha, bool pad) {
+    std::string out;
+    size_t i = 0;
+    while (i + 3 <= in.size()) {
+      uint32_t v = (uint32_t{static_cast<unsigned char>(in[i])} << 16) |
+                   (uint32_t{static_cast<unsigned char>(in[i + 1])} << 8) |
+                   uint32_t{static_cast<unsigned char>(in[i + 2])};
+      out.push_back(alpha[(v >> 18) & 63]);
+      out.push_back(alpha[(v >> 12) & 63]);
+      out.push_back(alpha[(v >> 6) & 63]);
+      out.push_back(alpha[v & 63]);
+      i += 3;
+    }
+    if (i + 1 == in.size()) {
+      uint32_t v = static_cast<unsigned char>(in[i]);
+      out.push_back(alpha[v >> 2]);
+      out.push_back(alpha[(v & 3) << 4]);
+      if (pad) out.append("==");
+    } else if (i + 2 == in.size()) {
+      uint32_t v = (uint32_t{static_cast<unsigned char>(in[i])} << 8) |
+                   uint32_t{static_cast<unsigned char>(in[i + 1])};
+      out.push_back(alpha[v >> 10]);
+      out.push_back(alpha[(v >> 4) & 63]);
+      out.push_back(alpha[(v & 15) << 2]);
+      if (pad) out.push_back('=');
+    }
+    return out;
+  };
+  constexpr char kStdAlpha[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  constexpr char kWebAlpha[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+  // Cover all 256 byte values and all remainders across SSSE3/AVX2/NEON sizes.
+  for (size_t len = 0; len <= 260; ++len) {
+    std::string raw(len, '\0');
+    for (size_t i = 0; i < len; ++i) {
+      raw[i] = static_cast<char>((i * 37 + len * 13 + 0xf8) & 0xff);
+    }
+    const std::string std_enc = absl::Base64Escape(raw);
+    EXPECT_EQ(std_enc, ref_encode(raw, kStdAlpha, true)) << "len=" << len;
+    std::string std_dec;
+    EXPECT_TRUE(absl::Base64Unescape(std_enc, &std_dec)) << "len=" << len;
+    EXPECT_EQ(std_dec, raw) << "len=" << len;
+
+    const std::string web_enc = absl::WebSafeBase64Escape(raw);
+    EXPECT_EQ(web_enc, ref_encode(raw, kWebAlpha, false)) << "len=" << len;
+    std::string web_dec;
+    EXPECT_TRUE(absl::WebSafeBase64Unescape(web_enc, &web_dec))
+        << "len=" << len;
+    EXPECT_EQ(web_dec, raw) << "len=" << len;
+  }
+}
+
+TEST(Base64, SimdDecodeInvalidBytesAndCrossAlphabet) {
+  auto is_valid_b64 = [](unsigned char c, bool web_safe) {
+    if (c >= 'A' && c <= 'Z') return true;
+    if (c >= 'a' && c <= 'z') return true;
+    if (c >= '0' && c <= '9') return true;
+    if (web_safe) return c == '-' || c == '_';
+    return c == '+' || c == '/';
+  };
+
+  // Build a 96-byte encoded payload exercising AVX2, SSSE3, NEON, and tail.
+  std::string raw(72, '\0');
+  for (size_t i = 0; i < raw.size(); ++i) {
+    raw[i] = static_cast<char>(i * 3 + 0x55);
+  }
+  const std::string base_std = absl::Base64Escape(raw);
+  const std::string base_web = absl::WebSafeBase64Escape(raw);
+  ASSERT_EQ(base_std.size(), 96u);
+  ASSERT_EQ(base_web.size(), 96u);
+
+  const size_t kPositions[] = {0, 1, 15, 16, 31, 32, 47, 48, 63, 64, 95};
+  for (size_t pos : kPositions) {
+    for (int byte = 0; byte < 256; ++byte) {
+      const unsigned char c = static_cast<unsigned char>(byte);
+      // Whitespace and trailing padding have dedicated tests below.
+      if (c == '=' || c == '.' || absl::ascii_isspace(c)) continue;
+
+      std::string mut_std = base_std;
+      mut_std[pos] = static_cast<char>(c);
+      std::string out_std;
+      EXPECT_EQ(absl::Base64Unescape(mut_std, &out_std), is_valid_b64(c, false))
+          << "std pos=" << pos << " byte=" << byte;
+
+      std::string mut_web = base_web;
+      mut_web[pos] = static_cast<char>(c);
+      std::string out_web;
+      EXPECT_EQ(absl::WebSafeBase64Unescape(mut_web, &out_web),
+                is_valid_b64(c, true))
+          << "web pos=" << pos << " byte=" << byte;
+    }
+  }
+}
+
+TEST(Base64, SimdDecodeWhitespaceAndPadding) {
+  for (size_t len : {size_t{70}, size_t{71}, size_t{72}, size_t{250},
+                     size_t{251}, size_t{252}}) {
+    std::string raw(len, '\0');
+    for (size_t i = 0; i < len; ++i) {
+      raw[i] = static_cast<char>((i * 53 + 7) & 0xff);
+    }
+    const std::string std_enc = absl::Base64Escape(raw);
+    const std::string web_enc = absl::WebSafeBase64Escape(raw);
+
+    // MIME 76-character CRLF line wrapping across multiple SIMD chunks.
+    std::string mime;
+    for (size_t i = 0; i < std_enc.size(); i += 76) {
+      mime.append(std_enc, i, std::min<size_t>(76, std_enc.size() - i));
+      mime.append("\r\n");
+    }
+    std::string dec;
+    EXPECT_TRUE(absl::Base64Unescape(mime, &dec)) << "len=" << len;
+    EXPECT_EQ(dec, raw) << "len=" << len;
+
+    // Whitespace injected inside the first SIMD chunk and dot-padding at tail.
+    std::string spaced = std_enc;
+    spaced.insert(17, " \t\n ");
+    for (char& c : spaced) {
+      if (c == '=') c = '.';
+    }
+    EXPECT_TRUE(absl::Base64Unescape(spaced, &dec)) << "len=" << len;
+    EXPECT_EQ(dec, raw) << "len=" << len;
+
+    // Web-safe with whitespace inside SIMD chunk.
+    std::string web_spaced = web_enc;
+    web_spaced.insert(33, "\r\n");
+    EXPECT_TRUE(absl::WebSafeBase64Unescape(web_spaced, &dec)) << "len=" << len;
+    EXPECT_EQ(dec, raw) << "len=" << len;
+
+    // Extra padding character after a multi-block SIMD payload must fail.
+    if (len % 3 != 0) {
+      std::string bad_pad = std_enc + "=";
+      EXPECT_FALSE(absl::Base64Unescape(bad_pad, &dec)) << "len=" << len;
+    }
+  }
+}
+
 TEST(Base64, DISABLED_HugeData) {
   const size_t kSize = size_t(3) * 1000 * 1000 * 1000;
   static_assert(kSize % 3 == 0, "kSize must be divisible by 3");
