@@ -22,6 +22,7 @@
 #define ABSL_LOG_LOG_SINK_H_
 
 #include "absl/base/config.h"
+#include "absl/base/log_severity.h"
 #include "absl/log/log_entry.h"
 
 namespace absl {
@@ -53,6 +54,16 @@ class LogSink {
   // Sinks that buffer messages should override this method to flush the buffer
   // and return.  `Flush` must be thread-safe.
   virtual void Flush() {}
+
+  // LogSink::WantsStacktrace()
+  //
+  // Returns true if this sink wants callers (e.g. FFI bridges) to attach an
+  // encoded stacktrace payload for log entries at `severity`.  Implementations
+  // must be thread-safe and must not log or acquire locks that might be held
+  // by a `LOG` caller.
+  virtual bool WantsStacktrace(absl::LogSeverity /*severity*/) const {
+    return false;
+  }
 
  protected:
   LogSink() = default;

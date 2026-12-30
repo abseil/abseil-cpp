@@ -177,6 +177,7 @@ LogMessage::LogMessageData::LogMessageData(std::string_view file, int line,
   entry_.verbose_level_ = absl::LogEntry::kNoVerbosityLevel;
   entry_.timestamp_ = timestamp;
   entry_.tid_ = absl::base_internal::GetCachedTID();
+  entry_.encoded_stacktrace_ = {};
 }
 
 void LogMessage::LogMessageData::InitializeEncodingAndFormat() {
@@ -313,6 +314,11 @@ void LogMessage::LogMessageData::WithMetadataFrom(const absl::LogEntry& entry) {
   entry_.verbose_level_ = entry.verbose_level_;
   entry_.timestamp_ = entry.timestamp_;
   entry_.tid_ = entry.tid_;
+}
+
+void LogMessage::LogMessageData::WithEncodedStacktrace(
+    std::string_view encoded_stacktrace) {
+  entry_.encoded_stacktrace_ = encoded_stacktrace;
 }
 
 void LogMessage::LogMessageData::WithPerror() { is_perror_ = true; }

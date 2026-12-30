@@ -154,6 +154,14 @@ class LogMessage {
     data_->WithMetadataFrom(entry);
     return *this;
   }
+  // Attaches a caller-owned encoded stacktrace payload (e.g. from an FFI
+  // bridge) to this `absl::LogEntry`.  The string pointed to by
+  // `encoded_stacktrace` must be valid until the end of the statement.
+  ABSL_LOG_INTERNAL_INLINE_IN_OPT LogMessage& WithEncodedStacktrace(
+      std::string_view encoded_stacktrace) {
+    data_->WithEncodedStacktrace(encoded_stacktrace);
+    return *this;
+  }
   // Appends to the logged message a colon, a space, a textual description of
   // the current value of `errno` (as by strerror(3)), and the numerical value
   // of `errno`.
@@ -390,6 +398,7 @@ class LogMessage {
     void WithTimestamp(absl::Time timestamp);
     void WithThreadID(absl::LogEntry::tid_t tid);
     void WithMetadataFrom(const absl::LogEntry& entry);
+    void WithEncodedStacktrace(std::string_view encoded_stacktrace);
     void WithPerror();
     void ToSinkAlso(absl::LogSink* absl_nonnull sink);
     void ToSinkOnly(absl::LogSink* absl_nonnull sink);
