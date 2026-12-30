@@ -246,11 +246,36 @@ class GlobalLogSinkSet final {
     }
   }
 
+  bool WantsStacktrace(absl::LogSeverity severity) ABSL_LOCKS_EXCLUDED(guard_) {
+    if (ThreadIsLoggingToLogSink()) {
+      // Reentrant log entries bypass registered sinks and go directly to
+      // stderr, so no registered sink will receive an encoded stacktrace.
+      return false;
+    }
+    absl::ReaderMutexLock global_sinks_lock(guard_);
+    // In case a LogSink::WantsStacktrace override logs or calls back in.
+    ThreadIsLoggingStatus() = true;
+    auto status_cleanup =
+        absl::MakeCleanup([] { ThreadIsLoggingStatus() = false; });
+    return WantsStacktraceLocked(severity);
+  }
+
  private:
   void FlushLogSinksLocked() ABSL_SHARED_LOCKS_REQUIRED(guard_) {
     for (absl::LogSink* sink : sinks_) {
       sink->Flush();
     }
+  }
+
+  bool WantsStacktraceLocked(absl::LogSeverity severity)
+      ABSL_SHARED_LOCKS_REQUIRED(guard_) {
+    const absl::LogSeverity normalized = absl::NormalizeLogSeverity(severity);
+    for (const absl::LogSink* sink : sinks_) {
+      if (sink->WantsStacktrace(normalized)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // Helper routine for LogToSinks.
@@ -290,6 +315,10 @@ void RemoveLogSink(absl::LogSink* sink) {
 }
 
 void FlushLogSinks() { log_internal::GlobalSinks().FlushLogSinks(); }
+
+bool WantsStacktrace(absl::LogSeverity severity) {
+  return log_internal::GlobalSinks().WantsStacktrace(severity);
+}
 
 }  // namespace log_internal
 ABSL_NAMESPACE_END

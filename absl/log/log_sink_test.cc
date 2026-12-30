@@ -15,7 +15,9 @@
 
 #include "absl/log/log_sink.h"
 
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -37,6 +39,7 @@ using ::absl::log_internal::DeathTestValidateExpectations;
 using ::absl::log_internal::DiedOfFatal;
 using ::testing::_;
 using ::testing::AnyNumber;
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::InSequence;
 
@@ -416,6 +419,90 @@ TEST_F(ReentrancyDeathTest, RegisteredOnlyLogSinkThatLogsFatalInSend) {
         // No need to call RemoveLogSink - process is dead at this point.
       },
       DiedOfFatal, DeathTestValidateExpectations());
+}
+
+TEST(LogSinkTest, EncodedStacktrace) {
+  class EncodedStacktraceCapturingSink : public absl::LogSink {
+   public:
+    void Send(const absl::LogEntry& entry) override {
+      captured_.emplace_back(entry.encoded_stacktrace());
+    }
+    const std::vector<std::string>& captured() const { return captured_; }
+
+   private:
+    std::vector<std::string> captured_;
+  };
+
+  EncodedStacktraceCapturingSink sink;
+  const std::string payload("abc\0def", 7);
+
+  LOG(ERROR).ToSinkOnly(&sink) << "without payload";
+  LOG(ERROR).ToSinkOnly(&sink).WithEncodedStacktrace(payload) << "with payload";
+
+  EXPECT_THAT(sink.captured(), ElementsAre("", payload));
+}
+
+TEST(LogSinkTest, WantsStacktrace) {
+  class StacktraceWantingSink : public absl::LogSink {
+   public:
+    explicit StacktraceWantingSink(absl::LogSeverity min_severity)
+        : min_severity_(min_severity) {}
+    void Send(const absl::LogEntry&) override {
+      reentrant_wants_error_ =
+          absl::LogSinksWantStacktrace(absl::LogSeverity::kError);
+    }
+    bool WantsStacktrace(absl::LogSeverity severity) const override {
+      // Calling LogSinksWantStacktrace reentrantly must not deadlock or recurse.
+      if (check_reentrant_in_wants_) {
+        reentrant_in_wants_ =
+            absl::LogSinksWantStacktrace(absl::LogSeverity::kError);
+      }
+      return severity >= min_severity_;
+    }
+    bool reentrant_wants_error() const { return reentrant_wants_error_; }
+    bool reentrant_in_wants() const { return reentrant_in_wants_; }
+    void set_check_reentrant_in_wants(bool value) {
+      check_reentrant_in_wants_ = value;
+    }
+
+   private:
+    absl::LogSeverity min_severity_;
+    bool reentrant_wants_error_ = true;
+    bool check_reentrant_in_wants_ = false;
+    mutable bool reentrant_in_wants_ = true;
+  };
+
+  EXPECT_FALSE(absl::LogSinksWantStacktrace(absl::LogSeverity::kInfo));
+  EXPECT_FALSE(absl::LogSinksWantStacktrace(absl::LogSeverity::kWarning));
+  EXPECT_FALSE(absl::LogSinksWantStacktrace(absl::LogSeverity::kError));
+
+  StacktraceWantingSink sink(absl::LogSeverity::kError);
+  sink.set_check_reentrant_in_wants(true);
+  absl::AddLogSink(&sink);
+  EXPECT_FALSE(absl::LogSinksWantStacktrace(absl::LogSeverity::kInfo));
+  EXPECT_FALSE(sink.reentrant_in_wants());
+  EXPECT_FALSE(absl::LogSinksWantStacktrace(absl::LogSeverity::kWarning));
+  EXPECT_TRUE(absl::LogSinksWantStacktrace(absl::LogSeverity::kError));
+  EXPECT_TRUE(absl::LogSinksWantStacktrace(absl::LogSeverity::kFatal));
+  EXPECT_FALSE(
+      absl::LogSinksWantStacktrace(static_cast<absl::LogSeverity>(-1)));
+  EXPECT_TRUE(absl::LogSinksWantStacktrace(static_cast<absl::LogSeverity>(99)));
+
+  // Out-of-range severities above kFatal normalize to kError, not kFatal.
+  StacktraceWantingSink fatal_only_sink(absl::LogSeverity::kFatal);
+  absl::RemoveLogSink(&sink);
+  absl::AddLogSink(&fatal_only_sink);
+  EXPECT_FALSE(
+      absl::LogSinksWantStacktrace(static_cast<absl::LogSeverity>(99)));
+  EXPECT_TRUE(absl::LogSinksWantStacktrace(absl::LogSeverity::kFatal));
+  absl::RemoveLogSink(&fatal_only_sink);
+
+  absl::AddLogSink(&sink);
+  LOG(INFO) << "check reentrant LogSinksWantStacktrace";
+  EXPECT_FALSE(sink.reentrant_wants_error());
+
+  absl::RemoveLogSink(&sink);
+  EXPECT_FALSE(absl::LogSinksWantStacktrace(absl::LogSeverity::kError));
 }
 
 }  // namespace

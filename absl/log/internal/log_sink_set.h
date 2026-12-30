@@ -20,6 +20,7 @@
 #define ABSL_LOG_INTERNAL_LOG_SINK_SET_H_
 
 #include "absl/base/config.h"
+#include "absl/base/log_severity.h"
 #include "absl/log/log_entry.h"
 #include "absl/log/log_sink.h"
 #include "absl/types/span.h"
@@ -46,6 +47,7 @@ void LogToSinks(const absl::LogEntry& entry,
 void AddLogSink(absl::LogSink* sink);
 void RemoveLogSink(absl::LogSink* sink);
 void FlushLogSinks();
+bool WantsStacktrace(absl::LogSeverity severity);
 
 }  // namespace log_internal
 ABSL_NAMESPACE_END
