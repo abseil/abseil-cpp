@@ -64,6 +64,7 @@
 #include <new>  // for placement-new
 
 #include "absl/base/dynamic_annotations.h"
+#include "absl/base/internal/errno_saver.h"
 #include "absl/base/internal/raw_logging.h"
 #include "absl/base/internal/spinlock.h"
 
@@ -612,9 +613,13 @@ static void* DoAllocWithArena(size_t request, LowLevelAlloc::Arena* arena) {
       //
       // This invocation of prctl() may fail if the Linux kernel was not
       // configured with the CONFIG_ANON_VMA_NAME option.  This is OK since
-      // the naming of arenas is primarily a debugging aid.
-      prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, new_pages, new_pages_size,
-            "absl");
+      // the naming of arenas is primarily a debugging aid.  Preserve errno
+      // so that this expected failure does not leak to the caller.
+      {
+        const ErrnoSaver errno_saver;
+        prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, new_pages, new_pages_size,
+              "absl");
+      }
 #endif
 #endif  // __linux__
 #endif  // _WIN32

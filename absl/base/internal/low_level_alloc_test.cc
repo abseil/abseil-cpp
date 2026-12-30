@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <cerrno>
 #include <thread>  // NOLINT(build/c++11)
 
 #include "absl/base/config.h"
@@ -145,6 +146,26 @@ static void Test(bool use_new_arena, bool call_malloc_hook, int n) {
   }
 }
 
+#ifdef __linux__
+// Naming new arena pages with prctl() is best effort and may fail on
+// kernels without CONFIG_ANON_VMA_NAME.  That expected failure must not
+// overwrite the caller's errno.  On kernels with the option the call
+// succeeds and this also passes, so the failing path is exercised by
+// running under strace fault injection:
+//   strace -e inject=prctl:error=EINVAL ./low_level_alloc_test
+static void TestAllocPreservesErrno() {
+  LowLevelAlloc::Arena* arena = LowLevelAlloc::NewArena(0);
+  errno = EDOM;
+  // Large enough to force a fresh mmap, and with it the prctl() call.
+  void* ptr = LowLevelAlloc::AllocWithArena(1 << 20, arena);
+  const int saved_errno = errno;
+  TEST_ASSERT(ptr != nullptr);
+  TEST_ASSERT(saved_errno == EDOM);
+  LowLevelAlloc::Free(ptr);
+  TEST_ASSERT(LowLevelAlloc::DeleteArena(arena));
+}
+#endif  // __linux__
+
 // LowLevelAlloc is designed to be safe to call before main().
 static struct BeforeMain {
   BeforeMain() {
@@ -160,6 +181,9 @@ ABSL_NAMESPACE_END
 }  // namespace absl
 
 int main(int argc, char* argv[]) {
+#ifdef __linux__
+  absl::base_internal::TestAllocPreservesErrno();
+#endif
   // The actual test runs in the global constructor of `before_main`.
   printf("PASS\n");
 #ifdef __EMSCRIPTEN__

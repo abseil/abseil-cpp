@@ -26,6 +26,7 @@
 
 #include "absl/base/attributes.h"
 #include "absl/base/config.h"
+#include "absl/base/internal/errno_saver.h"
 #include "absl/base/internal/raw_logging.h"
 #include "absl/base/internal/sysinfo.h"
 #include "absl/debugging/internal/examine_stack.h"
@@ -201,9 +202,13 @@ static bool SetupAlternateStackOnce() {
   //
   // The call to prctl() may fail if the kernel was not configured with the
   // CONFIG_ANON_VMA_NAME kernel option.  This is OK since the call is
-  // primarily a debugging aid.
-  prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, sigstk.ss_sp, sigstk.ss_size,
-        "absl-signalstack");
+  // primarily a debugging aid.  Preserve errno so that this expected
+  // failure does not leak to the caller.
+  {
+    const base_internal::ErrnoSaver errno_saver;
+    prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, sigstk.ss_sp, sigstk.ss_size,
+          "absl-signalstack");
+  }
 #endif
 #endif  // __linux__
 
