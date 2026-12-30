@@ -24,6 +24,9 @@
 
 namespace {
 
+[[maybe_unused]] ABSL_DEPRECATED("avoid this") void foo();
+[[maybe_unused]] ABSL_DEPRECATED("avoid this too", "foo") void bar();
+
 TEST(Attributes, RequireExplicitInit) {
   struct Agg {
     int f1;

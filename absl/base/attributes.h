@@ -37,6 +37,7 @@
 #define ABSL_BASE_ATTRIBUTES_H_
 
 #include "absl/base/config.h"
+#include "absl/base/internal/preprocessor.h"
 
 // ABSL_HAVE_ATTRIBUTE
 //
@@ -862,13 +863,18 @@ struct [[deprecated("Use [[maybe_unused]] instead.")]] _absl_unused_macro;
   (void)sizeof(_absl_fallthrough_intended_macro*);                        \
   [[fallthrough]]
 
-// ABSL_DEPRECATED()
+// ABSL_DEPRECATED(message[, new_name])
+//
+// Deprecated (1-arg only): Use the standard `[[deprecated("message")]]` macro
+// instead.
 //
 // Marks a deprecated class, struct, enum, function, method and variable
 // declarations. The macro argument is used as a custom diagnostic message (e.g.
 // suggestion of a better alternative).
 //
-// Deprecated: Use the standard `[[deprecated("message")]]` macro instead.
+// The second argument suggests the new name to migrate to, in cases where
+// tooling supports automatically performing a simple rename. This use is not
+// deprecated.
 //
 // Examples:
 //
@@ -891,10 +897,24 @@ struct [[deprecated("Use [[maybe_unused]] instead.")]] _absl_unused_macro;
 #ifdef ABSL_DEPRECATED
 #error "ABSL_DEPRECATED should not be defined."
 #endif
+// Workaround for pre-C++20 where '...' needs at least one argument
+#define ABSL_INTERNAL_DEPRECATED(message, ...) [[deprecated(message)]]
 #if ABSL_HAVE_ATTRIBUTE(deprecated)
-#define ABSL_DEPRECATED(message) [[deprecated(message)]]
+#ifdef __clang__
+#if __has_extension(attribute_deprecated_with_replacement)
+#define ABSL_DEPRECATED(...)                                     \
+  ABSL_INTERNAL_PP_IIF(                                          \
+      ABSL_INTERNAL_PP_IS_EMPTY(__VA_ARGS__),                    \
+      ABSL_INTERNAL_DEPRECATED(__VA_ARGS__, _),                  \
+      [[ABSL_INTERNAL_PP_EAT(/* to make clang-format happy */)]] \
+      __attribute__((deprecated(__VA_ARGS__))))
+#endif
+#endif
+#ifndef ABSL_DEPRECATED
+#define ABSL_DEPRECATED(...) ABSL_INTERNAL_DEPRECATED(__VA_ARGS__, _)
+#endif
 #else
-#define ABSL_DEPRECATED(message)
+#define ABSL_DEPRECATED(...)
 #endif
 
 // When deprecating Abseil code, it is sometimes necessary to turn off the
