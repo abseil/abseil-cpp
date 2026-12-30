@@ -886,6 +886,22 @@ TEST(CivilTime, ParseYearCarryDoesNotOverflow) {
   EXPECT_EQ("9223372036854775807-12-31T23:59:59", absl::FormatCivilTime(ss));
 }
 
+TEST(CivilTime, ParseRejectsEmbeddedNul) {
+  using std::string_view_literals::operator""sv;
+
+  absl::CivilYear y;
+  EXPECT_FALSE(absl::ParseCivilTime("2015\0garbage"sv, &y));
+  EXPECT_FALSE(absl::ParseCivilTime("2015\0"sv, &y));
+
+  absl::CivilDay d;
+  EXPECT_FALSE(absl::ParseCivilTime("2015-01-02\0garbage"sv, &d));
+  EXPECT_FALSE(absl::ParseCivilTime("2015-01-02\0"sv, &d));
+
+  absl::CivilSecond ss;
+  EXPECT_FALSE(absl::ParseCivilTime("2015-01-02T03:04:05\0garbage"sv, &ss));
+  EXPECT_FALSE(absl::ParseLenientCivilTime("2015-01-02\0garbage"sv, &ss));
+}
+
 TEST(CivilTime, AbslStringify) {
   static_assert(absl::HasAbslStringify<absl::CivilSecond>::value);
   static_assert(absl::HasAbslStringify<absl::CivilMinute>::value);
