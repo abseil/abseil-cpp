@@ -235,13 +235,12 @@ class linked_hash_map : public container_internal::raw_linked_hash_set<
  private:
   template <class K, class V>
   std::pair<iterator, bool> InsertOrAssignInternal(K&& k, V&& v) {
-    auto [it, inserted] =
-        this->LazyEmplaceMap(std::forward<K>(k), std::forward<V>(v));
-    if (!inserted) {
+    auto res = this->LazyEmplaceMap(std::forward<K>(k), std::forward<V>(v));
+    if (!res.second) {
       // NOLINTNEXTLINE(bugprone-use-after-move)
-      it->second = std::forward<V>(v);
+      res.first->second = std::forward<V>(v);
     }
-    return {it, inserted};
+    return res;
   }
 };
 

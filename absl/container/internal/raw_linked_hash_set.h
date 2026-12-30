@@ -454,11 +454,11 @@ class raw_linked_hash_set {
 
   insert_return_type insert(node_type&& node) {
     if (node.empty()) return {end(), false, node_type()};
-    if (auto [set_itr, inserted] = set_.emplace(node.list_.begin()); inserted) {
+    if (auto res = set_.emplace(node.list_.begin()); res.second) {
       list_.splice(list_.end(), node.list_);
-      return {*set_itr, true, node_type()};
+      return {*res.first, true, node_type()};
     } else {
-      return {*set_itr, false, std::move(node)};
+      return {*res.first, false, std::move(node)};
     }
   }
 
