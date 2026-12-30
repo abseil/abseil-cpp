@@ -4214,6 +4214,35 @@ TEST(Table, RehashZeroDeallocatesEmptyTable) {
   EXPECT_EQ(0, t.bucket_count());
 }
 
+TEST(Table, RehashZeroNeverIncreasesCapacity) {
+  // Use a custom allocator to disable size-returning-new expansion so capacity
+  // stays deterministic across allocator sampling.
+  CustomAllocIntTable t;
+  int clamped_cases = 0;
+  for (int i = 0; i < 600; ++i) {
+    t.insert(i);
+    const size_t cap = t.capacity();
+    if (ReservedSizeToCapacity(t.size()) > cap) {
+      ++clamped_cases;
+      t.rehash(0);
+      ASSERT_EQ(t.capacity(), cap) << "size=" << t.size();
+      ASSERT_EQ(t.size(), static_cast<size_t>(i + 1));
+      ASSERT_TRUE(t.contains(i));
+    }
+  }
+  EXPECT_GT(clamped_cases, 0);
+
+  CustomAllocIntTable u;
+  for (int i = 0; i < 100; ++i) {
+    u.insert(i);
+    const size_t cap = u.capacity();
+    u.rehash(0);
+    ASSERT_LE(u.capacity(), cap) << "size=" << u.size();
+    ASSERT_EQ(u.size(), static_cast<size_t>(i + 1));
+    ASSERT_TRUE(u.contains(i));
+  }
+}
+
 TEST(Table, ConstructFromInitList) {
   using P = std::pair<std::string, std::string>;
   struct Q {

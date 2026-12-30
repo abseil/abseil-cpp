@@ -2213,16 +2213,17 @@ void GrowFullSooTableToNextCapacityForceSampling(
                                 /*force_sample_soo=*/true);
 }
 
-// Returns the target capacity for shrinking an allocated table, or `nullopt` if
-// already minimal (`cap <= soo_capacity`, or a sampled SOO table at or below
-// `kInitialAllocatedCapacity`).
+// Returns the target capacity for shrinking an allocated table (always at most
+// the current capacity), or `nullopt` if already minimal (at or below inline
+// SOO capacity, or a sampled SOO table at or below the initial allocated
+// capacity).
 ABSL_ATTRIBUTE_NOINLINE std::optional<size_t> FindCompactTargetCapacity(
     CommonFields& common, const AllocPolicy& __restrict policy) {
   const size_t cap = common.capacity();
   const size_t soo_capacity = policy.soo_capacity();
   if (cap <= soo_capacity) return std::nullopt;
   const size_t size = common.size();
-  if (size > soo_capacity) return ReservedSizeToCapacity(size);
+  if (size > soo_capacity) return (std::min)(cap, ReservedSizeToCapacity(size));
   if (soo_capacity == 0 || !common.infoz().IsSampled()) return soo_capacity;
   if (cap <= kInitialAllocatedCapacity) return std::nullopt;
   return kInitialAllocatedCapacity;
