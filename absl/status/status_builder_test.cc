@@ -312,6 +312,14 @@ TEST(WithExtraMessagePolicyTest,
       std::is_same_v<ExtraMessage&&, decltype(ExtraMessage() << "foo")>);
 }
 
+TEST(WithExtraMessagePolicyTest, ExtraMessageMoveConstructor) {
+  auto policy = ExtraMessage() << "doing foo";
+
+  EXPECT_THAT(
+      StatusBuilder(absl::AbortedError("taco")).With(std::move(policy)),
+      StatusIs(absl::StatusCode::kAborted, "taco; doing foo"));
+}
+
 TEST_F(StatusBuilderTest, StatusSourceLocationChaining) {
   {
     absl::Status src = absl::OkStatus();
