@@ -758,7 +758,17 @@ TEST_F(FlagTest, TestNonConstexprHelp) {
       absl::GetFlagReflectionHandle(FLAGS_test_flag_with_non_const_help).Help(),
       "test flag non const help");
 }
-#endif  //! ABSL_FLAGS_STRIP_HELP
+#else
+TEST_F(FlagTest, TestStrippedHelpUsesLiteral) {
+  constexpr flags::FlagHelpArg help_arg =
+      ABSL_FLAG_IMPL_HELP_ARG(test_flag_with_non_const_help);
+  EXPECT_EQ(help_arg.kind, flags::FlagHelpKind::kLiteral);
+  EXPECT_EQ(help_arg.source.literal, flags::kStrippedFlagHelp);
+  EXPECT_EQ(
+      absl::GetFlagReflectionHandle(FLAGS_test_flag_with_non_const_help).Help(),
+      flags::kStrippedFlagHelp);
+}
+#endif  // !ABSL_FLAGS_STRIP_HELP
 
 // --------------------------------------------------------------------
 

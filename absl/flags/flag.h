@@ -196,9 +196,6 @@ ABSL_NAMESPACE_END
 
 // ABSL_FLAG_IMPL macro definition conditional on ABSL_FLAGS_STRIP_NAMES
 #define ABSL_FLAG_IMPL_FLAG_PTR(flag) flag
-#define ABSL_FLAG_IMPL_HELP_ARG(name)                      \
-  absl::flags_internal::HelpArg<AbslFlagHelpGenFor##name>( \
-      FLAGS_help_storage_##name)
 #define ABSL_FLAG_IMPL_DEFAULT_ARG(Type, name) \
   absl::flags_internal::DefaultArg<Type, AbslFlagDefaultGenFor##name>(0)
 
@@ -237,10 +234,15 @@ ABSL_NAMESPACE_END
 
 #if ABSL_FLAGS_STRIP_HELP
 #define ABSL_FLAG_IMPL_FLAGHELP(txt) absl::flags_internal::kStrippedFlagHelp
+#define ABSL_FLAG_IMPL_DECLARE_HELP_WRAPPER(name, txt)
+#define ABSL_FLAG_IMPL_HELP_ARG(name)             \
+  absl::flags_internal::FlagHelpArg {             \
+    absl::flags_internal::FlagHelpMsg(            \
+        absl::flags_internal::kStrippedFlagHelp), \
+    absl::flags_internal::FlagHelpKind::kLiteral  \
+  }
 #else
 #define ABSL_FLAG_IMPL_FLAGHELP(txt) txt
-#endif
-
 // AbslFlagHelpGenFor##name is used to encapsulate both immediate (method Const)
 // and lazy (method NonConst) evaluation of help message expression. We choose
 // between the two via the call to HelpArg in absl::Flag instantiation below.
@@ -264,6 +266,10 @@ ABSL_NAMESPACE_END
   ABSL_ATTRIBUTE_SECTION_VARIABLE(flags_help_cold)                             \
   constexpr auto FLAGS_help_storage_##name ABSL_INTERNAL_UNIQUE_SMALL_NAME() = \
       absl::flags_internal::HelpStringAsArray<AbslFlagHelpGenFor##name>(0);
+#define ABSL_FLAG_IMPL_HELP_ARG(name)                      \
+  absl::flags_internal::HelpArg<AbslFlagHelpGenFor##name>( \
+      FLAGS_help_storage_##name)
+#endif
 
 #define ABSL_FLAG_IMPL_DECLARE_DEF_VAL_WRAPPER(name, Type, default_value)     \
   struct AbslFlagDefaultGenFor##name {                                        \
