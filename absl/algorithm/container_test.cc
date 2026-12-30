@@ -1244,6 +1244,13 @@ TEST(MutatingTest, TransformToContainer) {
   EXPECT_THAT(actual, ElementsAre(2, 4, 6, 4, 5));
 }
 
+TEST(MutatingTest, TransformToSpanRvalue) {
+  const std::vector<int> input = {1, 2, 3};
+  std::vector<int> actual = {0, 0, 0, 4, 5};
+  absl::c_transform(input, absl::MakeSpan(actual), [](int x) { return x * 2; });
+  EXPECT_THAT(actual, ElementsAre(2, 4, 6, 4, 5));
+}
+
 TEST(MutatingTest, BinaryTransformToContainer) {
   {
     const std::vector<int> input1 = {1, 2, 3};
@@ -1266,6 +1273,14 @@ TEST(MutatingTest, BinaryTransformToContainer) {
     absl::c_transform(input1, input2, actual, std::plus<int>());
     EXPECT_THAT(actual, ElementsAre(11, 22, 0, 4, 5));
   }
+}
+
+TEST(MutatingTest, BinaryTransformToSpanRvalue) {
+  const std::vector<int> input1 = {1, 2, 3};
+  const std::vector<int> input2 = {10, 20, 30};
+  std::vector<int> actual = {0, 0, 0, 4, 5};
+  absl::c_transform(input1, input2, absl::MakeSpan(actual), std::plus<int>());
+  EXPECT_THAT(actual, ElementsAre(11, 22, 33, 4, 5));
 }
 
 TEST(MutatingTest, TransformToDifferentContainerType) {
@@ -3029,6 +3044,16 @@ TEST(CanTransformTest, AmbiguousTypeFailsToCompile) {
                 "Ambiguous types should not compile!");
   static_assert(!CanTransformBinary<Vec, Vec, AmbiguousType&, Plus>::value,
                 "Ambiguous types should not compile!");
+}
+
+TEST(CanTransformTest, TransformToNonSpanRValueFailsToCompile) {
+  static_assert(!CanTransformUnary<std::vector<int>, std::vector<int>,
+                                   std::negate<int>>::value,
+                "Should not be able to transform to rvalue vector");
+  static_assert(
+      !CanTransformBinary<std::vector<int>, std::vector<int>, std::vector<int>,
+                          std::plus<int>>::value,
+      "Should not be able to binary transform to rvalue vector");
 }
 
 template <typename C, typename T, typename = void>

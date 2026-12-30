@@ -785,10 +785,8 @@ constexpr container_algorithm_internal::ResultOfRangeToRangeTransfer<
 c_transform(const InputSequence& input, OutputRange&& output,
             UnaryOp&& unary_op) {
   container_algorithm_internal::AssertCopySize(input, output);
-  absl::c_transform(
-      input,
-      container_algorithm_internal::c_begin(std::forward<OutputRange>(output)),
-      std::forward<UnaryOp>(unary_op));
+  absl::c_transform(input, container_algorithm_internal::c_begin(output),
+                    std::forward<UnaryOp>(unary_op));
 }
 
 // Overload of c_transform() for performing a transformation using a binary
@@ -864,10 +862,9 @@ c_transform(const InputSequence1& input1, const InputSequence2& input2,
           output_size);
     }
   }
-  absl::c_transform(
-      input1, input2,
-      container_algorithm_internal::c_begin(std::forward<OutputRange>(output)),
-      std::forward<BinaryOp>(binary_op));
+  absl::c_transform(input1, input2,
+                    container_algorithm_internal::c_begin(output),
+                    std::forward<BinaryOp>(binary_op));
 }
 
 // c_replace()
