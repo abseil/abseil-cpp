@@ -1376,4 +1376,17 @@ struct AbslInternal_YouForgotToExplicitlyInitializeAField {
 #define ABSL_ATTRIBUTE_UNSAFE_CONTAINER_CONSTRUCTOR
 #endif
 
+// ABSL_ATTRIBUTE_EMPTY_BASES
+//
+// Explicitly requests the Empty Base Class Optimization (EBCO) on compilers
+// which do not perform it automatically. Must be placed on the most derived
+// class/struct which you own. See
+// https://learn.microsoft.com/en-us/cpp/cpp/empty-bases?view=msvc-180 for more
+// information.
+#if defined(_MSC_VER) && !defined(__NVCC__)
+#define ABSL_ATTRIBUTE_EMPTY_BASES __declspec(empty_bases)
+#else
+#define ABSL_ATTRIBUTE_EMPTY_BASES
+#endif
+
 #endif  // ABSL_BASE_ATTRIBUTES_H_
