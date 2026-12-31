@@ -30,6 +30,7 @@
 #include <string_view>
 #include <type_traits>
 
+#include "absl/base/attributes.h"
 #include "absl/base/config.h"
 #include "absl/base/optimization.h"
 #include "absl/container/fixed_array.h"
@@ -82,13 +83,13 @@ class IntDigits {
   template <typename T>
   void PrintAsOct(T v) {
     static_assert(!IsSigned<T>::value);
-    char* p = storage_ + sizeof(storage_);
+    size_t pos = sizeof(storage_);
     do {
-      *--p = static_cast<char>('0' + (static_cast<size_t>(v) & 7));
+      storage_[--pos] = static_cast<char>('0' + (static_cast<size_t>(v) & 7));
       v >>= 3;
     } while (v);
-    start_ = p;
-    size_ = static_cast<size_t>(storage_ + sizeof(storage_) - p);
+    start_ = pos;
+    size_ = sizeof(storage_) - pos;
   }
 
   // Print the signed or unsigned integer as decimal.
@@ -96,39 +97,23 @@ class IntDigits {
   template <typename T>
   void PrintAsDec(T v) {
     static_assert(std::is_integral_v<T>);
-    start_ = storage_;
+    start_ = 0;
     size_ = static_cast<size_t>(numbers_internal::FastIntToBuffer(v, storage_) -
                                 storage_);
   }
 
   void PrintAsDec(int128 v) {
-    auto u = static_cast<uint128>(v);
-    bool add_neg = false;
-    if (v < 0) {
-      add_neg = true;
-      u = uint128{} - u;
-    }
-    PrintAsDec(u, add_neg);
+    static_assert(sizeof(storage_) >= numbers_internal::kFastToBuffer128Size);
+    start_ = 0;
+    size_ = static_cast<size_t>(numbers_internal::FastIntToBuffer(v, storage_) -
+                                storage_);
   }
 
-  void PrintAsDec(uint128 v, bool add_neg = false) {
-    // This function can be sped up if needed. We can call FastIntToBuffer
-    // twice, or fix FastIntToBuffer to support uint128.
-    char* p = storage_ + sizeof(storage_);
-    do {
-      p -= 2;
-      numbers_internal::PutTwoDigits(static_cast<uint32_t>(v % 100), p);
-      v /= 100;
-    } while (v);
-    if (p[0] == '0') {
-      // We printed one too many hexits.
-      ++p;
-    }
-    if (add_neg) {
-      *--p = '-';
-    }
-    size_ = static_cast<size_t>(storage_ + sizeof(storage_) - p);
-    start_ = p;
+  void PrintAsDec(uint128 v) {
+    static_assert(sizeof(storage_) >= numbers_internal::kFastToBuffer128Size);
+    start_ = 0;
+    size_ = static_cast<size_t>(numbers_internal::FastIntToBuffer(v, storage_) -
+                                storage_);
   }
 
   // Print the unsigned integer as hex using lowercase.
@@ -136,21 +121,22 @@ class IntDigits {
   template <typename T>
   void PrintAsHexLower(T v) {
     static_assert(!IsSigned<T>::value);
-    char* p = storage_ + sizeof(storage_);
+    size_t pos = sizeof(storage_);
 
     do {
-      p -= 2;
-      constexpr const char* table = numbers_internal::kHexTable;
-      std::memcpy(p, table + 2 * (static_cast<size_t>(v) & 0xFF), 2);
+      pos -= 2;
+      const size_t offset = 2 * (static_cast<size_t>(v) & 0xFF);
+      storage_[pos] = numbers_internal::kHexTable[offset];
+      storage_[pos + 1] = numbers_internal::kHexTable[offset + 1];
       if (sizeof(T) == 1) break;
       v >>= 8;
     } while (v);
-    if (p[0] == '0') {
+    if (storage_[pos] == '0') {
       // We printed one too many digits.
-      ++p;
+      ++pos;
     }
-    start_ = p;
-    size_ = static_cast<size_t>(storage_ + sizeof(storage_) - p);
+    start_ = pos;
+    size_ = sizeof(storage_) - pos;
   }
 
   // Print the unsigned integer as hex using uppercase.
@@ -158,33 +144,37 @@ class IntDigits {
   template <typename T>
   void PrintAsHexUpper(T v) {
     static_assert(!IsSigned<T>::value);
-    char* p = storage_ + sizeof(storage_);
+    size_t pos = sizeof(storage_);
 
     // kHexTable is only lowercase, so do it manually for uppercase.
     do {
-      *--p = "0123456789ABCDEF"[static_cast<size_t>(v) & 15];
+      storage_[--pos] = "0123456789ABCDEF"[static_cast<size_t>(v) & 15];
       v >>= 4;
     } while (v);
-    start_ = p;
-    size_ = static_cast<size_t>(storage_ + sizeof(storage_) - p);
+    start_ = pos;
+    size_ = sizeof(storage_) - pos;
   }
 
   // The printed value including the '-' sign if available.
   // For inputs of value `0`, this will return "0"
-  std::string_view with_neg_and_zero() const { return {start_, size_}; }
+  std::string_view with_neg_and_zero() const {
+    return std::string_view(storage_, sizeof(storage_)).substr(start_, size_);
+  }
 
   // The printed value not including the '-' sign.
   // For inputs of value `0`, this will return "".
   std::string_view without_neg_or_zero() const {
     static_assert('-' < '0', "The check below verifies both.");
-    size_t advance = start_[0] <= '0' ? 1 : 0;
-    return {start_ + advance, size_ - advance};
+    size_t advance = storage_[start_] <= '0' ? 1 : 0;
+    std::string_view v = with_neg_and_zero();
+    v.remove_prefix(advance);
+    return v;
   }
 
-  bool is_negative() const { return start_[0] == '-'; }
+  bool is_negative() const { return storage_[start_] == '-'; }
 
  private:
-  const char* start_;
+  size_t start_;
   size_t size_;
   // Max size: 128 bit value as octal -> 43 digits, plus sign char
   char storage_[128 / 3 + 1 + 1];
@@ -309,30 +299,30 @@ inline bool ConvertStringArg(std::string_view v,
 
 inline bool IsLowSurrogate(uint32_t c) { return c >= 0xDC00 && c <= 0xDFFF; }
 
-inline bool ConvertStringArg(const wchar_t* v, size_t len,
+inline bool ConvertStringArg(std::wstring_view v,
                              const FormatConversionSpecImpl conv,
                              FormatSinkImpl* sink) {
   // Each wide character may result in up to 4 bytes (UTF-8 code units).
   constexpr size_t kMaxUtf8CodeUnitsPerWideChar = 4;
-  if (len > (std::numeric_limits<decltype(len)>::max)() /
-                kMaxUtf8CodeUnitsPerWideChar) {
+  if (v.size() >
+      (std::numeric_limits<size_t>::max)() / kMaxUtf8CodeUnitsPerWideChar) {
     // Size too large; we can't handle this.
     return false;
   }
-  FixedArray<char> mb(len * kMaxUtf8CodeUnitsPerWideChar);
+  FixedArray<char> mb(v.size() * kMaxUtf8CodeUnitsPerWideChar);
   strings_internal::ShiftState s;
   size_t chars_written = 0;
-  for (size_t i = 0; i < len; ++i) {
+  for (wchar_t wc : v) {
     // A high surrogate must be immediately followed by a low surrogate. If it
     // isn't, the UTF-16 input is malformed and WideToUtf8() would otherwise
     // leave a partial sequence in the buffer. The single wchar_t path already
     // rejects an unpaired surrogate, so reject it here too.
     if (s.saw_high_surrogate) {
-      const uint32_t cu = static_cast<uint32_t>(v[i]);
+      const uint32_t cu = static_cast<uint32_t>(wc);
       if (!IsLowSurrogate(cu)) return false;
     }
     const size_t chars =
-        strings_internal::WideToUtf8(v[i], &mb[chars_written], s);
+        strings_internal::WideToUtf8(wc, &mb[chars_written], s);
     if (chars == static_cast<size_t>(-1)) {
       return false;
     }
@@ -340,8 +330,9 @@ inline bool ConvertStringArg(const wchar_t* v, size_t len,
   }
   // A trailing high surrogate has no low surrogate to complete it.
   if (s.saw_high_surrogate) return false;
-  return ConvertStringArg(std::string_view(mb.data(), chars_written), conv,
-                          sink);
+  return ConvertStringArg(
+      std::string_view(mb.data(), mb.size()).substr(0, chars_written), conv,
+      sink);
 }
 
 bool ConvertWCharTImpl(wchar_t v, const FormatConversionSpecImpl conv,
@@ -350,7 +341,9 @@ bool ConvertWCharTImpl(wchar_t v, const FormatConversionSpecImpl conv,
   strings_internal::ShiftState s;
   const size_t chars_written = strings_internal::WideToUtf8(v, mb, s);
   return chars_written != static_cast<size_t>(-1) && !s.saw_high_surrogate &&
-         ConvertStringArg(std::string_view(mb, chars_written), conv, sink);
+         ConvertStringArg(
+             std::string_view(mb, sizeof(mb)).substr(0, chars_written), conv,
+             sink);
 }
 
 }  // namespace
@@ -465,7 +458,7 @@ StringConvertResult FormatConvertImpl(const std::string& v,
 StringConvertResult FormatConvertImpl(const std::wstring& v,
                                       const FormatConversionSpecImpl conv,
                                       FormatSinkImpl* sink) {
-  return {ConvertStringArg(v.data(), v.size(), conv, sink)};
+  return {ConvertStringArg(v, conv, sink)};
 }
 
 StringConvertResult FormatConvertImpl(std::string_view v,
@@ -477,7 +470,7 @@ StringConvertResult FormatConvertImpl(std::string_view v,
 StringConvertResult FormatConvertImpl(std::wstring_view v,
                                       const FormatConversionSpecImpl conv,
                                       FormatSinkImpl* sink) {
-  return {ConvertStringArg(v.data(), v.size(), conv, sink)};
+  return {ConvertStringArg(v, conv, sink)};
 }
 
 StringPtrConvertResult FormatConvertImpl(const char* v,
@@ -492,7 +485,14 @@ StringPtrConvertResult FormatConvertImpl(const char* v,
     len = std::strlen(v);
   } else {
     // If precision is set, we look for the NUL-terminator on the valid range.
-    len = static_cast<size_t>(std::find(v, v + conv.precision(), '\0') - v);
+    // SAFETY: Caller passes a valid C-string or buffer of at least
+    // `conv.precision()` bytes; the loop stops at the first NUL byte without
+    // forming a pointer past it.
+    const size_t max_len = static_cast<size_t>(conv.precision());
+    len = 0;
+    while (len < max_len && ABSL_UNSAFE_BUFFERS(v[len]) != '\0') {
+      ++len;
+    }
   }
   return {ConvertStringArg(std::string_view(v, len), conv, sink)};
 }
@@ -510,9 +510,16 @@ StringPtrConvertResult FormatConvertImpl(const wchar_t* v,
     len = std::wcslen(v);
   } else {
     // If precision is set, we look for the NUL-terminator on the valid range.
-    len = static_cast<size_t>(std::find(v, v + conv.precision(), L'\0') - v);
+    // SAFETY: Caller passes a valid wide C-string or buffer of at least
+    // `conv.precision()` wchar_ts; the loop stops at the first NUL without
+    // forming a pointer past it.
+    const size_t max_len = static_cast<size_t>(conv.precision());
+    len = 0;
+    while (len < max_len && ABSL_UNSAFE_BUFFERS(v[len]) != L'\0') {
+      ++len;
+    }
   }
-  return {ConvertStringArg(v, len, conv, sink)};
+  return {ConvertStringArg(std::wstring_view(v, len), conv, sink)};
 }
 
 StringPtrConvertResult FormatConvertImpl(std::nullptr_t,
