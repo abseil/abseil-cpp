@@ -155,6 +155,37 @@ TEST(CordRepBtreeReaderTest, Seek) {
   }
 }
 
+TEST(CordRepBtreeReaderTest, BoolOperatorAndMaxDepthInitNext) {
+  CordRepBtreeReader reader;
+  EXPECT_FALSE(static_cast<bool>(reader));
+  EXPECT_THAT(reader.btree(), Eq(nullptr));
+
+  CordRepFlat* flat1 = MakeFlat("Hello ");
+  CordRepFlat* flat2 = MakeFlat("world");
+  CordRepBtree* node = CordRepBtree::Create(flat1);
+  node = CordRepBtree::Append(node, flat2);
+  while (node->height() < CordRepBtree::kMaxHeight) {
+    node = CordRepBtree::New(node);
+  }
+
+  EXPECT_THAT(reader.Init(node), Eq("Hello "));
+  EXPECT_TRUE(static_cast<bool>(reader));
+  EXPECT_THAT(reader.btree(), Eq(node));
+  EXPECT_THAT(reader.remaining(), Eq(5u));
+
+  EXPECT_THAT(reader.Next(), Eq("world"));
+  EXPECT_TRUE(static_cast<bool>(reader));
+  EXPECT_THAT(reader.remaining(), Eq(0u));
+  EXPECT_THAT(reader.Next(), IsEmpty());
+  EXPECT_TRUE(static_cast<bool>(reader));
+
+  reader.Reset();
+  EXPECT_FALSE(static_cast<bool>(reader));
+  EXPECT_THAT(reader.btree(), Eq(nullptr));
+
+  CordRep::Unref(node);
+}
+
 TEST(CordRepBtreeReaderTest, SeekBeyondLength) {
   CordRepBtree* tree = CordRepBtree::Create(MakeFlat("abc"));
   tree = CordRepBtree::Append(tree, MakeFlat("def"));

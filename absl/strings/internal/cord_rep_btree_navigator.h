@@ -182,13 +182,16 @@ inline CordRep* CordRepBtreeNavigator::Init(CordRepBtree* tree) {
   size_t index = tree->index(edge_type);
   node_[height] = tree;
   index_[height] = static_cast<uint8_t>(index);
+#ifdef __clang__
+#pragma unroll 1
+#endif
   while (--height >= 0) {
     tree = tree->Edge(index)->btree();
     node_[height] = tree;
     index = tree->index(edge_type);
     index_[height] = static_cast<uint8_t>(index);
   }
-  return node_[0]->Edge(index);
+  return tree->Edge(index);
 }
 
 inline CordRepBtreeNavigator::Position CordRepBtreeNavigator::Seek(
