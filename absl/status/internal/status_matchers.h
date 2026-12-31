@@ -244,8 +244,38 @@ class IsOkMatcher {
   }
 };
 
+template <typename T, typename = void>
+struct StatusOrHasOstream : std::false_type {};
+
+template <typename T>
+struct StatusOrHasOstream<
+    T, std::void_t<decltype(std::declval<std::ostream&>()
+                            << std::declval<const absl::StatusOr<T>&>())>>
+    : std::true_type {};
+
 }  // namespace status_internal
 ABSL_NAMESPACE_END
 }  // namespace absl_testing
+
+namespace absl {
+ABSL_NAMESPACE_BEGIN
+
+// Allows GoogleTest to print `absl::StatusOr<T>` values whose `StatusOr<T>`
+// does not provide `operator<<` (for example, `std::wstring` or containers) by
+// delegating to GoogleTest's own value printer.
+template <typename T,
+          std::enable_if_t<
+              !::absl_testing::status_internal::StatusOrHasOstream<T>::value,
+              int> = 0>
+void PrintTo(const StatusOr<T>& status_or, std::ostream* os) {
+  if (status_or.ok()) {
+    *os << ::testing::PrintToString(*status_or);
+  } else {
+    *os << StatusOr<int>(status_or.status());
+  }
+}
+
+ABSL_NAMESPACE_END
+}  // namespace absl
 
 #endif  // ABSL_STATUS_INTERNAL_STATUS_MATCHERS_H_
