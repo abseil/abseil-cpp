@@ -89,18 +89,6 @@ cc_library(
 
 ### tests
 
-filegroup(
-    name = "testdata",
-    srcs = glob(["testdata/zoneinfo/**"]),
-    visibility = ["//visibility:private"],
-)
-
-filegroup(
-    name = "zoneinfo",
-    srcs = glob(["testdata/zoneinfo/**"]),
-    visibility = ["//absl/time:__subpackages__"],
-)
-
 cc_library(
     name = "test_time_zone_names",
     testonly = True,
@@ -110,28 +98,6 @@ cc_library(
     linkopts = ABSL_DEFAULT_LINKOPTS,
     visibility = ["//visibility:private"],
     deps = ["//absl/base:config"],
-)
-
-cc_library(
-    name = "testdata_env",
-    testonly = True,
-    srcs = [
-        "src/testdata_env.cc",
-        "src/time_zone_if.h",
-        "src/time_zone_impl.h",
-        "src/time_zone_info.h",
-        "src/tzfile.h",
-    ],
-    copts = ABSL_DEFAULT_COPTS,
-    data = [":testdata"],
-    linkopts = ABSL_DEFAULT_LINKOPTS,
-    visibility = ["//visibility:private"],
-    deps = [
-        ":civil_time",
-        ":time_zone",
-        "//absl/base:config",
-    ],
-    alwayslink = True,
 )
 
 cc_test(
@@ -163,7 +129,6 @@ cc_test(
     ],
     deps = [
         ":civil_time",
-        ":testdata_env",
         ":time_zone",
         "//absl/base:config",
         "@googletest//:gtest",
@@ -191,7 +156,6 @@ cc_test(
     deps = [
         ":civil_time",
         ":test_time_zone_names",
-        ":testdata_env",
         ":time_zone",
         "//absl/base:config",
         "@googletest//:gtest",
@@ -252,7 +216,6 @@ cc_test(
     deps = [
         ":civil_time",
         ":test_time_zone_names",
-        ":testdata_env",
         ":time_zone",
         "//absl/base:config",
         "@google_benchmark//:benchmark_main",
@@ -262,3 +225,9 @@ cc_test(
 ### examples
 
 ### binaries
+
+filegroup(
+    name = "zoneinfo",
+    srcs = glob(["testdata/zoneinfo/**"]),
+    visibility = ["//absl/time:__subpackages__"],
+)
