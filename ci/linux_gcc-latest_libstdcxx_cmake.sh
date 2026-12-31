@@ -28,58 +28,48 @@ if [[ -r "${KOKORO_GFILE_DIR:-}/distdir/googletest-${ABSL_GOOGLETEST_VERSION}.ta
   DOCKER_EXTRA_ARGS="--mount type=bind,source=${KOKORO_GFILE_DIR}/distdir,target=/distdir,readonly ${DOCKER_EXTRA_ARGS:-}"
 fi
 
-if [[ -z ${STD:-} ]]; then
-  STD="17"
-fi
-
-if [[ -z ${ABSL_CMAKE_BUILD_TYPES:-} ]]; then
-  ABSL_CMAKE_BUILD_TYPES="Debug Release"
-fi
-
-if [[ -z ${ABSL_CMAKE_BUILD_SHARED:-} ]]; then
-  ABSL_CMAKE_BUILD_SHARED="OFF ON"
-fi
-
-if [[ -z ${ABSL_CMAKE_BUILD_MONOLITHIC_SHARED_LIBS:-} ]]; then
-  ABSL_CMAKE_BUILD_MONOLITHIC_SHARED_LIBS="OFF ON"
-fi
-
 source "${ABSEIL_ROOT}/ci/linux_docker_containers.sh"
 readonly DOCKER_CONTAINER=${LINUX_GCC_LATEST_CONTAINER}
 
-for std in ${STD}; do
-  for compilation_mode in ${ABSL_CMAKE_BUILD_TYPES}; do
-    for build_shared in ${ABSL_CMAKE_BUILD_SHARED}; do
-      if [[ $build_shared == "OFF" ]]; then
-        monolithic_shared_options="OFF"
-      else
-        monolithic_shared_options="$ABSL_CMAKE_BUILD_MONOLITHIC_SHARED_LIBS"
-      fi
+main() {
+  local std="$1"
+  local compilation_mode="$2"
+  local build_shared
+  local monolithic_shared
+  case "$3" in
+    static) build_shared=OFF && monolithic_shared=OFF;;
+    shared) build_shared=ON && monolithic_shared=OFF;;
+    monolithic_shared) build_shared=ON && monolithic_shared=ON;;
+    *) echo "Unknown build type: $3" >&2 && return 1;;
+  esac
 
-      for monolithic_shared in $monolithic_shared_options; do
-        time docker run \
-          --mount type=bind,source="${ABSEIL_ROOT}",target=/abseil-cpp,readonly \
-          --tmpfs=/buildfs:exec \
-          --workdir=/buildfs \
-          --cap-add=SYS_PTRACE \
-          --rm \
-          -e CFLAGS="-Werror" \
-          -e CXXFLAGS="-Werror" \
-          ${DOCKER_EXTRA_ARGS:-} \
-          "${DOCKER_CONTAINER}" \
-          /bin/sh -c "
-            cmake /abseil-cpp \
-              -DABSL_GOOGLETEST_DOWNLOAD_URL=\"${ABSL_GOOGLETEST_DOWNLOAD_URL}\" \
-              -DBUILD_SHARED_LIBS=\"${build_shared}\" \
-              -DABSL_BUILD_TESTING=ON \
-              -DCMAKE_BUILD_TYPE=\"${compilation_mode}\" \
-              -DCMAKE_CXX_STANDARD=\"${std}\" \
-              -DABSL_BUILD_MONOLITHIC_SHARED_LIBS=\"${monolithic_shared}\" \
-              -DCMAKE_MODULE_LINKER_FLAGS=\"-Wl,--no-undefined\" && \
-            make -j$(nproc) && \
-            TZDIR=/abseil-cpp/absl/time/internal/cctz/testdata/zoneinfo \
-            ctest -j$(nproc) --output-on-failure"
-        done
-    done
-  done
-done
+  time docker run \
+    --mount type=bind,source="${ABSEIL_ROOT}",target=/abseil-cpp,readonly \
+    --tmpfs=/buildfs:exec \
+    --workdir=/buildfs \
+    --cap-add=SYS_PTRACE \
+    --rm \
+    -e CFLAGS="-Werror" \
+    -e CXXFLAGS="-Werror" \
+    ${DOCKER_EXTRA_ARGS:-} \
+    "${DOCKER_CONTAINER}" \
+    /bin/sh -c "
+      cmake /abseil-cpp \
+        -DABSL_GOOGLETEST_DOWNLOAD_URL=\"${ABSL_GOOGLETEST_DOWNLOAD_URL}\" \
+        -DBUILD_SHARED_LIBS=\"${build_shared}\" \
+        -DABSL_BUILD_TESTING=ON \
+        -DCMAKE_BUILD_TYPE=\"${compilation_mode}\" \
+        -DCMAKE_CXX_STANDARD=\"${std}\" \
+        -DABSL_BUILD_MONOLITHIC_SHARED_LIBS=\"${monolithic_shared}\" \
+        -DCMAKE_MODULE_LINKER_FLAGS=\"-Wl,--no-undefined\" && \
+      make -j$(nproc) && \
+      TZDIR=/abseil-cpp/absl/time/internal/cctz/testdata/zoneinfo \
+      ctest -j$(nproc) --output-on-failure"
+}
+
+main 17 Debug static
+main 17 Debug shared
+main 17 Debug monolithic_shared
+main 17 Release static
+main 17 Release shared
+main 17 Release monolithic_shared
