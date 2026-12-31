@@ -76,8 +76,7 @@ class BigUnsigned {
         sv.empty()) {
       return;
     }
-    int exponent_adjust =
-        ReadDigits(sv.data(), sv.data() + sv.size(), Digits10() + 1);
+    int exponent_adjust = ReadDigits(sv, Digits10() + 1);
     if (exponent_adjust > 0) {
       MultiplyByTenToTheNth(exponent_adjust);
     }
@@ -110,17 +109,9 @@ class BigUnsigned {
       size_ = (std::min)(size_ + word_shift, max_words);
       count %= 32;
       if (count == 0) {
-// https://gcc.gnu.org/bugzilla/show_bug.cgi?id=warray-bounds
-// shows a lot of bogus -Warray-bounds warnings under GCC.
-// This is not the only one in Abseil.
-#if ABSL_INTERNAL_HAVE_MIN_GNUC_VERSION(14, 0)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Warray-bounds"
-#endif
-        std::copy_backward(words_, words_ + size_ - word_shift, words_ + size_);
-#if ABSL_INTERNAL_HAVE_MIN_GNUC_VERSION(14, 0)
-#pragma GCC diagnostic pop
-#endif
+        for (int i = size_ - 1; i >= word_shift; --i) {
+          words_[i] = words_[i - word_shift];
+        }
       } else {
         for (int i = (std::min)(size_, max_words - 1); i > word_shift; --i) {
           words_[i] = (words_[i - word_shift] << count) |
@@ -160,13 +151,12 @@ class BigUnsigned {
   }
 
   void MultiplyBy(uint64_t v) {
-    uint32_t words[2];
-    words[0] = static_cast<uint32_t>(v);
-    words[1] = static_cast<uint32_t>(v >> 32);
-    if (words[1] == 0) {
-      MultiplyBy(words[0]);
+    const uint32_t low = static_cast<uint32_t>(v);
+    const uint32_t high = static_cast<uint32_t>(v >> 32);
+    if (high == 0) {
+      MultiplyBy(low);
     } else {
-      MultiplyBy(2, words);
+      MultiplyByWords(2, [low, high](int i) { return i == 0 ? low : high; });
     }
   }
 
@@ -203,7 +193,7 @@ class BigUnsigned {
   // Multiplies by another BigUnsigned, in-place.
   template <int M>
   void MultiplyBy(const BigUnsigned<M>& other) {
-    MultiplyBy(other.size(), other.words());
+    MultiplyByWords(other.size(), [&other](int i) { return other.words_[i]; });
   }
 
   void SetToZero() {
@@ -225,13 +215,15 @@ class BigUnsigned {
   std::string ToString() const;
 
   int size() const { return size_; }
-  const uint32_t* words() const { return words_; }
 
  private:
-  // Reads the number between [begin, end), possibly containing a decimal point,
+  template <int>
+  friend class BigUnsigned;
+
+  // Reads the number in `digits`, possibly containing a decimal point,
   // into this BigUnsigned.
   //
-  // Callers are required to ensure [begin, end) contains a valid number, with
+  // Callers are required to ensure `digits` contains a valid number, with
   // one or more decimal digits and at most one decimal point.  This routine
   // will behave unpredictably if these preconditions are not met.
   //
@@ -244,7 +236,7 @@ class BigUnsigned {
   // account for the decimal point and for dropped significant digits.  After
   // this function returns,
   //   actual_value_of_parsed_string ~= *this * 10**exponent_adjustment.
-  int ReadDigits(const char* begin, const char* end, int significant_digits);
+  int ReadDigits(std::string_view digits, int significant_digits);
 
   // Performs a step of big integer multiplication.  This computes the full
   // (64-bit-wide) values that should be added at the given index (step), and
@@ -272,17 +264,37 @@ class BigUnsigned {
   // multiplication.
   //
   // `original_size` is the size_ of *this before the first call to
-  // MultiplyStep().  `other_words` and `other_size` are the contents of our
-  // operand.  `step` is the step to perform, as described above.
-  void MultiplyStep(int original_size, const uint32_t* other_words,
-                    int other_size, int step);
+  // MultiplyStep().  `other_size` and `get_other_word` provide the contents of
+  // our operand.  `step` is the step to perform, as described above.
+  template <typename GetWordFn>
+  void MultiplyStep(int original_size, int other_size, GetWordFn get_other_word,
+                    int step) {
+    int this_i = (std::min)(original_size - 1, step);
+    int other_i = step - this_i;
 
-  void MultiplyBy(int other_size, const uint32_t* other_words) {
+    uint64_t this_word = 0;
+    uint64_t carry = 0;
+    for (; this_i >= 0 && other_i < other_size; --this_i, ++other_i) {
+      uint64_t product = words_[this_i];
+      product *= get_other_word(other_i);
+      this_word += product;
+      carry += (this_word >> 32);
+      this_word &= 0xffffffff;
+    }
+    AddWithCarry(step + 1, carry);
+    words_[step] = static_cast<uint32_t>(this_word & 0xffffffff);
+    if (this_word > 0 && size_ <= step) {
+      size_ = step + 1;
+    }
+  }
+
+  template <typename GetWordFn>
+  void MultiplyByWords(int other_size, GetWordFn get_other_word) {
     const int original_size = size_;
     const int first_step =
         (std::min)(original_size + other_size - 2, max_words - 1);
     for (int step = first_step; step >= 0; --step) {
-      MultiplyStep(original_size, other_words, other_size, step);
+      MultiplyStep(original_size, other_size, get_other_word, step);
     }
   }
 

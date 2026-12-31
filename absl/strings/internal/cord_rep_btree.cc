@@ -15,6 +15,7 @@
 #include "absl/strings/internal/cord_rep_btree.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cstddef>
@@ -170,13 +171,20 @@ inline std::string_view Consume(std::string_view s, size_t n) {
 }
 
 template <EdgeType edge_type>
-inline std::string_view Consume(char* dst, std::string_view s, size_t n) {
+inline std::string_view Consume(CordRepFlat* flat, std::string_view s) {
+  assert(!s.empty());
+  const size_t n = (std::min)(s.size(), flat->Capacity());
+  flat->length = n;
   if (edge_type == kBack) {
-    memcpy(dst, s.data(), n);
+    // SAFETY: `n = min(s.size(), flat->Capacity())`, `s` is non-empty, and
+    // `flat` is a freshly allocated disjoint `CordRepFlat`.
+    ABSL_UNSAFE_BUFFERS(memcpy(flat->Data(), s.data(), n));
     return s.substr(n);
   } else {
     const size_t offset = s.size() - n;
-    memcpy(dst, s.data() + offset, n);
+    // SAFETY: `offset + n == s.size()`, `n <= flat->Capacity()`, `s` is
+    // non-empty, and `flat` is a freshly allocated disjoint `CordRepFlat`.
+    ABSL_UNSAFE_BUFFERS(memcpy(flat->Data(), s.data() + offset, n));
     return s.substr(0, offset);
   }
 }
@@ -539,10 +547,9 @@ CordRepBtree* CordRepBtree::NewLeaf<kBack>(std::string_view data,
   const size_t cap = leaf->capacity();
   while (!data.empty() && end != cap) {
     auto* flat = CordRepFlat::New(data.length() + extra);
-    flat->length = (std::min)(data.length(), flat->Capacity());
+    data = Consume<kBack>(flat, data);
     length += flat->length;
     leaf->edges_[end++] = flat;
-    data = Consume<kBack>(flat->Data(), data, flat->length);
   }
   leaf->length = length;
   leaf->set_end(end);
@@ -558,10 +565,9 @@ CordRepBtree* CordRepBtree::NewLeaf<kFront>(std::string_view data,
   leaf->set_end(leaf->capacity());
   while (!data.empty() && begin != 0) {
     auto* flat = CordRepFlat::New(data.length() + extra);
-    flat->length = (std::min)(data.length(), flat->Capacity());
+    data = Consume<kFront>(flat, data);
     length += flat->length;
     leaf->edges_[--begin] = flat;
-    data = Consume<kFront>(flat->Data(), data, flat->length);
   }
   leaf->length = length;
   leaf->set_begin(begin);
@@ -577,10 +583,8 @@ std::string_view CordRepBtree::AddData<kBack>(std::string_view data,
   const size_t cap = capacity();
   do {
     CordRepFlat* flat = CordRepFlat::New(data.length() + extra);
-    const size_t n = (std::min)(data.length(), flat->Capacity());
-    flat->length = n;
+    data = Consume<kBack>(flat, data);
     edges_[fetch_add_end(1)] = flat;
-    data = Consume<kBack>(flat->Data(), data, n);
   } while (!data.empty() && end() != cap);
   return data;
 }
@@ -593,10 +597,8 @@ std::string_view CordRepBtree::AddData<kFront>(std::string_view data,
   AlignEnd();
   do {
     CordRepFlat* flat = CordRepFlat::New(data.length() + extra);
-    const size_t n = (std::min)(data.length(), flat->Capacity());
-    flat->length = n;
+    data = Consume<kFront>(flat, data);
     edges_[sub_fetch_begin(1)] = flat;
-    data = Consume<kFront>(flat->Data(), data, n);
   } while (!data.empty() && begin() != 0);
   return data;
 }
@@ -1027,12 +1029,15 @@ Span<char> CordRepBtree::GetAppendBufferSlow(size_t size) {
   if (!edge->refcount.IsOne() || edge->tag < FLAT) return {};
 
   // Must have capacity.
-  const size_t avail = edge->flat()->Capacity() - edge->length;
-  if (avail == 0) return {};
+  const size_t capacity = edge->flat()->Capacity();
+  if (edge->length >= capacity) return {};
+  const size_t avail = capacity - edge->length;
 
   // Build span on remaining capacity.
-  size_t delta = (std::min)(size, avail);
-  Span<char> span = {edge->flat()->Data() + edge->length, delta};
+  const size_t delta = (std::min)(size, avail);
+  // SAFETY: `edge->length < capacity` and `edge->length + delta <= capacity`.
+  Span<char> span = ABSL_UNSAFE_BUFFERS(
+      Span<char>(edge->flat()->Data() + edge->length, delta));
   edge->length += delta;
   this->length += delta;
   for (int i = 0; i < depth; ++i) {
@@ -1102,8 +1107,8 @@ template CordRepBtree* CordRepBtree::AddData<kBack>(CordRepBtree* tree,
                                                     std::string_view data,
                                                     size_t extra);
 
-void CordRepBtree::Rebuild(CordRepBtree** stack, CordRepBtree* tree,
-                           bool consume) {
+void CordRepBtree::Rebuild(std::array<CordRepBtree*, kMaxDepth + 1>& stack,
+                           CordRepBtree* tree, bool consume) {
   bool owned = consume && tree->refcount.IsOne();
   if (tree->height() == 0) {
     for (CordRep* edge : tree->Edges()) {
@@ -1146,7 +1151,7 @@ void CordRepBtree::Rebuild(CordRepBtree** stack, CordRepBtree* tree,
 CordRepBtree* CordRepBtree::Rebuild(CordRepBtree* tree) {
   // Set up initial stack with empty leaf node.
   CordRepBtree* node = CordRepBtree::New();
-  CordRepBtree* stack[CordRepBtree::kMaxDepth + 1] = {node};
+  std::array<CordRepBtree*, CordRepBtree::kMaxDepth + 1> stack = {node};
 
   // Recursively build the tree, consuming the input tree.
   Rebuild(stack, tree, /* consume reference */ true);
