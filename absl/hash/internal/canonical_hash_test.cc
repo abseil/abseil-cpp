@@ -161,7 +161,12 @@ TEST(CanonicalHashKeyTest, PaddedAndPartiallyInitializedSmallKeys) {
   check(std::optional<int16_t>(std::nullopt));
   check(NonDefaultConstructibleSmallKey{123});
   // Fits in `sizeof(void*)` on 32-bit platforms and has a padding byte.
-  check(std::pair<int16_t, int8_t>{1, 2});
+  // libc++ on FreeBSD keeps the copy constructor of std::pair non-trivial, and
+  // such a key is not passed by value.
+  if constexpr (std::is_trivially_copy_constructible_v<
+                    std::pair<int16_t, int8_t>>) {
+    check(std::pair<int16_t, int8_t>{1, 2});
+  }
 }
 
 }  // namespace

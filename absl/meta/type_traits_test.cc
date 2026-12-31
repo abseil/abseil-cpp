@@ -496,6 +496,12 @@ struct TrivialCopyNoMove {
   TrivialCopyNoMove(TrivialCopyNoMove&&) = delete;
 };
 
+// std::pair has a trivial copy constructor and move constructor for trivial
+// members, except in libc++ on FreeBSD, which keeps them non-trivial for ABI
+// compatibility (_LIBCPP_DEPRECATED_ABI_DISABLE_PAIR_TRIVIAL_COPY_CTOR).
+constexpr bool kPairIsTrivial =
+    std::is_trivially_copy_constructible_v<std::pair<int, int>>;
+
 TEST(ShouldPreferPassByValueOverRRef, Basic) {
   static_assert(ShouldPreferPassByValueOverRRef<int>::value);
   static_assert(ShouldPreferPassByValueOverRRef<void*>::value);
@@ -503,8 +509,10 @@ TEST(ShouldPreferPassByValueOverRRef, Basic) {
   static_assert(ShouldPreferPassByValueOverRRef<ScopedEnum>::value);
   static_assert(ShouldPreferPassByValueOverRRef<TrivialUnion>::value);
   static_assert(ShouldPreferPassByValueOverRRef<std::string_view>::value);
-  static_assert(ShouldPreferPassByValueOverRRef<std::pair<int, int>>::value);
-  static_assert(ShouldPreferPassByValueOverRRef<std::pair<char, int>>::value);
+  static_assert(ShouldPreferPassByValueOverRRef<std::pair<int, int>>::value ==
+                kPairIsTrivial);
+  static_assert(ShouldPreferPassByValueOverRRef<std::pair<char, int>>::value ==
+                kPairIsTrivial);
   static_assert(
       ShouldPreferPassByValueOverRRef<TrivialMoveNonTrivialCopy>::value);
   static_assert(
@@ -525,9 +533,11 @@ TEST(ShouldPreferPassByValueOverConstRef, Basic) {
   static_assert(ShouldPreferPassByValueOverConstRef<TrivialUnion>::value);
   static_assert(ShouldPreferPassByValueOverConstRef<std::string_view>::value);
   static_assert(
-      ShouldPreferPassByValueOverConstRef<std::pair<int, int>>::value);
+      ShouldPreferPassByValueOverConstRef<std::pair<int, int>>::value ==
+      kPairIsTrivial);
   static_assert(
-      ShouldPreferPassByValueOverConstRef<std::pair<char, int>>::value);
+      ShouldPreferPassByValueOverConstRef<std::pair<char, int>>::value ==
+      kPairIsTrivial);
   static_assert(
       !ShouldPreferPassByValueOverConstRef<TrivialMoveNonTrivialCopy>::value);
   static_assert(
