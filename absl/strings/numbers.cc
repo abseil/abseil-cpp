@@ -1252,28 +1252,27 @@ inline bool safe_parse_sign_and_base(
     return false;
   }
 
-  const char* start = text->data();
-  const char* end = start + text->size();
+  std::string_view view = *text;
   int base = *base_ptr;
 
   // Consume whitespace.
-  while (start < end &&
-         absl::ascii_isspace(static_cast<unsigned char>(start[0]))) {
-    ++start;
+  while (!view.empty() &&
+         absl::ascii_isspace(static_cast<unsigned char>(view.front()))) {
+    view.remove_prefix(1);
   }
-  while (start < end &&
-         absl::ascii_isspace(static_cast<unsigned char>(end[-1]))) {
-    --end;
+  while (!view.empty() &&
+         absl::ascii_isspace(static_cast<unsigned char>(view.back()))) {
+    view.remove_suffix(1);
   }
-  if (start >= end) {
+  if (view.empty()) {
     return false;
   }
 
   // Consume sign.
-  *negative_ptr = (start[0] == '-');
-  if (*negative_ptr || start[0] == '+') {
-    ++start;
-    if (start >= end) {
+  *negative_ptr = (view.front() == '-');
+  if (*negative_ptr || view.front() == '+') {
+    view.remove_prefix(1);
+    if (view.empty()) {
       return false;
     }
   }
@@ -1283,25 +1282,25 @@ inline bool safe_parse_sign_and_base(
   //  base 16: "0x" -> base 16
   // Also validate the base.
   if (base == 0) {
-    if (end - start >= 2 && start[0] == '0' &&
-        (start[1] == 'x' || start[1] == 'X')) {
+    if (view.size() >= 2 && view[0] == '0' &&
+        (view[1] == 'x' || view[1] == 'X')) {
       base = 16;
-      start += 2;
-      if (start >= end) {
+      view.remove_prefix(2);
+      if (view.empty()) {
         // "0x" with no digits after is invalid.
         return false;
       }
-    } else if (end - start >= 1 && start[0] == '0') {
+    } else if (view.front() == '0') {
       base = 8;
-      start += 1;
+      view.remove_prefix(1);
     } else {
       base = 10;
     }
   } else if (base == 16) {
-    if (end - start >= 2 && start[0] == '0' &&
-        (start[1] == 'x' || start[1] == 'X')) {
-      start += 2;
-      if (start >= end) {
+    if (view.size() >= 2 && view[0] == '0' &&
+        (view[1] == 'x' || view[1] == 'X')) {
+      view.remove_prefix(2);
+      if (view.empty()) {
         // "0x" with no digits after is invalid.
         return false;
       }
@@ -1311,7 +1310,7 @@ inline bool safe_parse_sign_and_base(
   } else {
     return false;
   }
-  *text = std::string_view(start, static_cast<size_t>(end - start));
+  *text = view;
   *base_ptr = base;
   return true;
 }
@@ -1345,10 +1344,14 @@ inline bool safe_parse_sign_and_base(
 // TODO(junyer): Doing this per base instead (i.e. an array of structs, not a
 // struct of arrays) would probably be better in terms of d-cache for the most
 // commonly used bases.
+constexpr size_t kLookupTableSize = 37;
+
 template <typename IntType>
 struct LookupTables {
-  ABSL_CONST_INIT static const IntType kVmaxOverBase[];
-  ABSL_CONST_INIT static const IntType kVminOverBase[];
+  ABSL_CONST_INIT static const std::array<IntType, kLookupTableSize>
+      kVmaxOverBase;
+  ABSL_CONST_INIT static const std::array<IntType, kLookupTableSize>
+      kVminOverBase;
 };
 
 // An array initializer macro for X/base where base in [0, 36].
@@ -1375,7 +1378,8 @@ struct LookupTables {
 // uint128& operator/=(uint128) is not constexpr, so hardcode the resulting
 // array to avoid a static initializer.
 template <>
-ABSL_CONST_INIT const uint128 LookupTables<uint128>::kVmaxOverBase[] = {
+ABSL_CONST_INIT const std::array<uint128, kLookupTableSize>
+    LookupTables<uint128>::kVmaxOverBase = {
     0,
     0,
     MakeUint128(9223372036854775807u, 18446744073709551615u),
@@ -1427,7 +1431,8 @@ ABSL_CONST_INIT const uint128 LookupTables<uint128>::kVmaxOverBase[] = {
 // int128& operator/=(int128) is not constexpr, so hardcode the resulting array
 // to avoid a static initializer.
 template <>
-ABSL_CONST_INIT const int128 LookupTables<int128>::kVmaxOverBase[] = {
+ABSL_CONST_INIT const std::array<int128, kLookupTableSize>
+    LookupTables<int128>::kVmaxOverBase = {
     0,
     0,
     MakeInt128(4611686018427387903, 18446744073709551615u),
@@ -1480,7 +1485,8 @@ ABSL_CONST_INIT const int128 LookupTables<int128>::kVmaxOverBase[] = {
 // int128& operator/=(int128) is not constexpr, so hardcode the resulting array
 // to avoid a static initializer.
 template <>
-ABSL_CONST_INIT const int128 LookupTables<int128>::kVminOverBase[] = {
+ABSL_CONST_INIT const std::array<int128, kLookupTableSize>
+    LookupTables<int128>::kVminOverBase = {
     0,
     0,
     MakeInt128(-4611686018427387904, 0u),
@@ -1521,12 +1527,14 @@ ABSL_CONST_INIT const int128 LookupTables<int128>::kVminOverBase[] = {
 };
 
 template <typename IntType>
-ABSL_CONST_INIT const IntType LookupTables<IntType>::kVmaxOverBase[] =
-    X_OVER_BASE_INITIALIZER(std::numeric_limits<IntType>::max());
+ABSL_CONST_INIT const std::array<IntType, kLookupTableSize>
+    LookupTables<IntType>::kVmaxOverBase =
+        X_OVER_BASE_INITIALIZER(std::numeric_limits<IntType>::max());
 
 template <typename IntType>
-ABSL_CONST_INIT const IntType LookupTables<IntType>::kVminOverBase[] =
-    X_OVER_BASE_INITIALIZER(std::numeric_limits<IntType>::min());
+ABSL_CONST_INIT const std::array<IntType, kLookupTableSize>
+    LookupTables<IntType>::kVminOverBase =
+        X_OVER_BASE_INITIALIZER(std::numeric_limits<IntType>::min());
 
 #undef X_OVER_BASE_INITIALIZER
 
@@ -1539,14 +1547,13 @@ inline bool safe_parse_positive_int(std::string_view text, int base,
   assert(base >= 0);
   const IntType base_inttype = static_cast<IntType>(base);
   assert(vmax >= base_inttype);
-  const IntType vmax_over_base = LookupTables<IntType>::kVmaxOverBase[base];
+  const IntType vmax_over_base =
+      LookupTables<IntType>::kVmaxOverBase[static_cast<size_t>(base)];
   assert(base < 2 ||
          std::numeric_limits<IntType>::max() / base_inttype == vmax_over_base);
-  const char* start = text.data();
-  const char* end = start + text.size();
   // loop over digits
-  for (; start < end; ++start) {
-    unsigned char c = static_cast<unsigned char>(start[0]);
+  for (char ch : text) {
+    unsigned char c = static_cast<unsigned char>(ch);
     IntType digit = static_cast<IntType>(kAsciiToInt[c]);
     if (digit >= base_inttype) {
       *value_p = value;
@@ -1574,7 +1581,8 @@ inline bool safe_parse_negative_int(std::string_view text, int base,
   const IntType vmin = std::numeric_limits<IntType>::min();
   assert(vmin < 0);
   assert(vmin <= 0 - base);
-  IntType vmin_over_base = LookupTables<IntType>::kVminOverBase[base];
+  IntType vmin_over_base =
+      LookupTables<IntType>::kVminOverBase[static_cast<size_t>(base)];
   assert(base < 2 ||
          std::numeric_limits<IntType>::min() / base == vmin_over_base);
   // 2003 c++ standard [expr.mul]
@@ -1585,11 +1593,9 @@ inline bool safe_parse_negative_int(std::string_view text, int base,
   if (vmin % base > 0) {
     vmin_over_base += 1;
   }
-  const char* start = text.data();
-  const char* end = start + text.size();
   // loop over digits
-  for (; start < end; ++start) {
-    unsigned char c = static_cast<unsigned char>(start[0]);
+  for (char ch : text) {
+    unsigned char c = static_cast<unsigned char>(ch);
     int digit = kAsciiToInt[c];
     if (digit >= base) {
       *value_p = value;
