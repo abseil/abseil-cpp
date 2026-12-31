@@ -566,6 +566,15 @@ class ABSL_ATTRIBUTE_TRIVIAL_ABI InlineData {
     return rep_.as_chars();
   }
 
+  // Returns a read-only view of the inlined character data.
+  // Requires the current instance to hold inline data.
+  std::string_view as_string_view() const ABSL_ATTRIBUTE_LIFETIME_BOUND {
+    assert(!is_tree());
+    // SAFETY: `!is_tree()` guarantees `inline_size() <= kMaxInline`, and
+    // `rep_.as_chars()` points to `kMaxInline` bytes of inline storage.
+    return ABSL_UNSAFE_BUFFERS(std::string_view(rep_.as_chars(), inline_size()));
+  }
+
   // Returns a mutable pointer to the character data inside this instance.
   // Should be used for 'write only' operations setting an inlined value.
   // Applications can set the value of inlined data either before or after
