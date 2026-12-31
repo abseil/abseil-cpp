@@ -73,6 +73,7 @@ absl_cc_library(
   DEPS
     absl::algorithm_container
     absl::base
+    absl::base_cpu_detect
     absl::bits
     absl::charset
     absl::config

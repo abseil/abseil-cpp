@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -27,7 +28,9 @@
 #include <string_view>
 #include <utility>
 
+#include "absl/base/attributes.h"
 #include "absl/base/config.h"
+#include "absl/base/internal/cpu_detect.h"
 #include "absl/base/internal/endian.h"
 #include "absl/base/internal/raw_logging.h"
 #include "absl/base/internal/unaligned_access.h"
@@ -42,6 +45,70 @@
 #include "absl/strings/numbers.h"
 #include "absl/strings/resize_and_overwrite.h"
 #include "absl/strings/str_cat.h"
+
+// Architecture-specific SIMD backends for Base64 encoding and decoding,
+// selected via absl::base_internal::GetCpuFeatures():
+//   * x86: SSSE3 (12->16 / 16->12) and AVX2 (24->32 / 32->24), compiled with
+//     per-function target attributes on GCC/Clang so default baseline builds
+//     dispatch to AVX2/SSSE3 at run time.
+//   * Little-endian AArch64: baseline NEON (48->64 / 64->48).
+//   * All other targets: portable scalar loop.
+#if !defined(__CUDA_ARCH__)
+#if defined(ABSL_INTERNAL_CPU_DETECT_X86) && \
+    (defined(__GNUC__) || defined(__clang__))
+#define ABSL_STRINGS_INTERNAL_BASE64_X86 1
+#define ABSL_STRINGS_INTERNAL_BASE64_HAVE_SSSE3 1
+#define ABSL_STRINGS_INTERNAL_BASE64_HAVE_AVX2 1
+#if defined(__SSSE3__)
+#define ABSL_STRINGS_INTERNAL_BASE64_TARGET_SSSE3
+#else
+#define ABSL_STRINGS_INTERNAL_BASE64_TARGET_SSSE3 \
+  __attribute__((target("ssse3")))
+#endif
+#if defined(__AVX2__)
+#define ABSL_STRINGS_INTERNAL_BASE64_TARGET_AVX2
+#else
+#define ABSL_STRINGS_INTERNAL_BASE64_TARGET_AVX2 __attribute__((target("avx2")))
+#endif
+#elif defined(ABSL_INTERNAL_CPU_DETECT_X86) && defined(_MSC_VER)
+#define ABSL_STRINGS_INTERNAL_BASE64_X86 1
+#if defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#define ABSL_STRINGS_INTERNAL_BASE64_HAVE_SSSE3 1
+#define ABSL_STRINGS_INTERNAL_BASE64_TARGET_SSSE3
+#endif
+#if defined(__AVX2__)
+#define ABSL_STRINGS_INTERNAL_BASE64_HAVE_AVX2 1
+#define ABSL_STRINGS_INTERNAL_BASE64_TARGET_AVX2
+#endif
+#elif defined(ABSL_INTERNAL_CPU_DETECT_ARM) &&                                \
+    defined(ABSL_IS_LITTLE_ENDIAN) && !defined(_M_ARM64EC) &&                 \
+    !defined(__arm64ec__) &&                                                  \
+    (((defined(__aarch64__) || defined(__arm64__)) && defined(__ARM_NEON)) || \
+     (defined(_MSC_VER) && !defined(__clang__) && defined(_M_ARM64)))
+#define ABSL_STRINGS_INTERNAL_BASE64_HAVE_NEON 1
+#endif
+#endif  // !defined(__CUDA_ARCH__)
+
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_X86)
+#include <immintrin.h>
+#if defined(__clang__) && defined(_MSC_VER)
+// Clang < 19 skips sub-arch headers in <immintrin.h> when _MSC_VER is defined
+// unless enabled globally; include them in dependency order for per-function
+// target attributes.
+// clang-format off
+#include <emmintrin.h>
+#include <tmmintrin.h>
+#include <avxintrin.h>
+#include <avx2intrin.h>
+// clang-format on
+#endif
+#elif defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_NEON)
+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_ARM64)
+#include <arm64_neon.h>
+#else
+#include <arm_neon.h>
+#endif
+#endif
 
 namespace absl {
 ABSL_NAMESPACE_BEGIN
@@ -492,6 +559,444 @@ constexpr char kBase64Chars[] =
 constexpr char kWebSafeBase64Chars[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
+// Muła-Lemire SIMD Base64 block kernels.
+//
+// Encode offset LUTs (indexed by `saturating_sub(x, 51) + (x > 25 ? 1 : 0)` in
+// [0..13] for 6-bit index `x` in [0..63]):
+//   x in  0..25 -> idx 0:     +65 ('A'..'Z')
+//   x in 26..51 -> idx 1:     +71 ('a'..'z')
+//   x in 52..61 -> idx 2..11:  -4 ('0'..'9')
+//   x == 62     -> idx 12:    -19 ('+', std) or -17 ('-', web-safe)
+//   x == 63     -> idx 13:    -16 ('/', std) or +32 ('_', web-safe)
+//
+// Decode validation & offset LUTs (indexed by `lo = c & 0x0F`, `hi = c >> 4`):
+// Each high-nibble bucket carries a single bit in kDecHiLut; kDec{Std,Web}LoLut
+// sets the bit mask of *disallowed* high nibbles for each low nibble, so
+// `(lut_lo[lo] & lut_hi[hi]) == 0` holds if and only if `c` is in the 64-byte
+// RFC 4648 §4 (or §5) alphabet. Every valid byte except one special character
+// (`'/'` = 47 for standard, `'_'` = 95 for web-safe) maps to its 6-bit value by
+// adding `kDec{Std,Web}RollLut[hi]` mod 256; the single special character adds
+// `-3` (std) or `+33` (web-safe).
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_SSSE3) || \
+    defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_AVX2) ||  \
+    defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_NEON)
+
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_SSSE3) || \
+    defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_AVX2)
+alignas(16) constexpr int8_t kEncStdOffsetLut[16] = {
+    65, 71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 0, 0,
+};
+alignas(16) constexpr int8_t kEncWebOffsetLut[16] = {
+    65, 71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -17, 32, 0, 0,
+};
+#endif
+
+alignas(16) constexpr uint8_t kDecHiLut[16] = {
+    16, 16, 1, 2, 4, 8, 4, 32, 16, 16, 16, 16, 16, 16, 16, 16,
+};
+alignas(16) constexpr uint8_t kDecStdLoLut[16] = {
+    21, 17, 17, 17, 17, 17, 17, 17, 17, 17, 19, 58, 59, 59, 59, 58,
+};
+alignas(16) constexpr int8_t kDecStdRollLut[16] = {
+    0, 0, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+alignas(16) constexpr uint8_t kDecWebLoLut[16] = {
+    21, 17, 17, 17, 17, 17, 17, 17, 17, 17, 19, 59, 59, 58, 59, 51,
+};
+alignas(16) constexpr int8_t kDecWebRollLut[16] = {
+    0, 0, 17, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+
+#endif
+
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_SSSE3)
+
+ABSL_STRINGS_INTERNAL_BASE64_TARGET_SSSE3
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline void Base64EncodeChunkSsse3(
+    const unsigned char* src, char* dest, __m128i lut) {
+  // Shuffle 12 input bytes [b0,b1,b2,...] into four 32-bit groups [b1,b0,b2,b1]
+  // so 16-bit multiply-high/low extracts all 16 6-bit indices without variable
+  // byte shifts.
+  const __m128i shuf =
+      _mm_setr_epi8(1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10);
+  const __m128i in = _mm_shuffle_epi8(
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(src)), shuf);
+  const __m128i t0 = _mm_and_si128(in, _mm_set1_epi32(0x0fc0fc00));
+  const __m128i t1 = _mm_mulhi_epu16(t0, _mm_set1_epi32(0x04000040));
+  const __m128i t2 = _mm_and_si128(in, _mm_set1_epi32(0x003f03f0));
+  const __m128i t3 = _mm_mullo_epi16(t2, _mm_set1_epi32(0x01000010));
+  const __m128i indices = _mm_or_si128(t1, t3);
+
+  const __m128i sub51 = _mm_subs_epu8(indices, _mm_set1_epi8(51));
+  const __m128i gt25 = _mm_cmpgt_epi8(indices, _mm_set1_epi8(25));
+  const __m128i lut_idx = _mm_sub_epi8(sub51, gt25);
+  const __m128i out = _mm_add_epi8(indices, _mm_shuffle_epi8(lut, lut_idx));
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(dest), out);
+}
+
+ABSL_STRINGS_INTERNAL_BASE64_TARGET_SSSE3
+size_t Base64EncodeBlocksSsse3(const unsigned char* src, size_t szsrc,
+                               char* dest, bool web_safe) {
+  const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i*>(
+      web_safe ? kEncWebOffsetLut : kEncStdOffsetLut));
+  size_t consumed = 0;
+  // Each iteration reads 16 bytes (encoding 12) and writes 16 bytes.
+  while (consumed + 16 <= szsrc) {
+    Base64EncodeChunkSsse3(src + consumed, dest, lut);
+    consumed += 12;
+    dest += 16;
+  }
+  return consumed;
+}
+
+ABSL_STRINGS_INTERNAL_BASE64_TARGET_SSSE3
+size_t Base64DecodeBlocksSsse3(const unsigned char* src, size_t szsrc,
+                               char* dest, size_t szdest, bool web_safe) {
+  const __m128i lut_lo = _mm_load_si128(
+      reinterpret_cast<const __m128i*>(web_safe ? kDecWebLoLut : kDecStdLoLut));
+  const __m128i lut_hi =
+      _mm_load_si128(reinterpret_cast<const __m128i*>(kDecHiLut));
+  const __m128i lut_roll = _mm_load_si128(reinterpret_cast<const __m128i*>(
+      web_safe ? kDecWebRollLut : kDecStdRollLut));
+  const __m128i special_ch = _mm_set1_epi8(web_safe ? '_' : '/');
+  const __m128i special_delta = _mm_set1_epi8(web_safe ? 33 : -3);
+  const __m128i mask_0f = _mm_set1_epi8(0x0f);
+  const __m128i zero = _mm_setzero_si128();
+  const __m128i pack_shuf =
+      _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+
+  size_t consumed = 0;
+  size_t destidx = 0;
+  // Each iteration reads 16 chars and writes 16 bytes (12 decoded + 4 scratch).
+  while (consumed + 16 <= szsrc && destidx + 16 <= szdest) {
+    const __m128i in =
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + consumed));
+    const __m128i lo = _mm_and_si128(in, mask_0f);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi32(in, 4), mask_0f);
+    const __m128i err = _mm_and_si128(_mm_shuffle_epi8(lut_lo, lo),
+                                      _mm_shuffle_epi8(lut_hi, hi));
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(err, zero)) != 0xffff) {
+      break;
+    }
+    const __m128i off = _mm_shuffle_epi8(lut_roll, hi);
+    const __m128i adj =
+        _mm_and_si128(_mm_cmpeq_epi8(in, special_ch), special_delta);
+    const __m128i vals = _mm_add_epi8(_mm_add_epi8(in, off), adj);
+    const __m128i merge = _mm_maddubs_epi16(vals, _mm_set1_epi32(0x01400140));
+    const __m128i out32 = _mm_madd_epi16(merge, _mm_set1_epi32(0x00011000));
+    const __m128i packed = _mm_shuffle_epi8(out32, pack_shuf);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dest + destidx), packed);
+    consumed += 16;
+    destidx += 12;
+  }
+  return consumed;
+}
+
+#endif  // defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_SSSE3)
+
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_AVX2)
+
+ABSL_STRINGS_INTERNAL_BASE64_TARGET_AVX2
+size_t Base64EncodeBlocksAvx2(const unsigned char* src, size_t szsrc,
+                              char* dest, bool web_safe) {
+  const __m128i lut128 = _mm_load_si128(reinterpret_cast<const __m128i*>(
+      web_safe ? kEncWebOffsetLut : kEncStdOffsetLut));
+  size_t consumed = 0;
+
+  // Prime with one 12->16 SSSE3 chunk so the AVX2 loop can safely load
+  // `[src + consumed - 4 .. src + consumed + 27]` without reading before `src`
+  // or needing a cross-lane permutation.
+  if (szsrc >= 40) {
+    Base64EncodeChunkSsse3(src, dest, lut128);
+    consumed = 12;
+    dest += 16;
+
+    const __m256i lut = _mm256_broadcastsi128_si256(lut128);
+    const __m256i shuf =
+        _mm256_setr_epi8(5, 4, 6, 5, 8, 7, 9, 8, 11, 10, 12, 11, 14, 13, 15, 14,
+                         1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10);
+    const __m256i mask_ac = _mm256_set1_epi32(0x0fc0fc00);
+    const __m256i mul_ac = _mm256_set1_epi32(0x04000040);
+    const __m256i mask_bd = _mm256_set1_epi32(0x003f03f0);
+    const __m256i mul_bd = _mm256_set1_epi32(0x01000010);
+    const __m256i v51 = _mm256_set1_epi8(51);
+    const __m256i v25 = _mm256_set1_epi8(25);
+
+    while (consumed + 28 <= szsrc) {
+      const __m256i raw = _mm256_loadu_si256(
+          reinterpret_cast<const __m256i*>(src + consumed - 4));
+      const __m256i in = _mm256_shuffle_epi8(raw, shuf);
+      const __m256i t0 = _mm256_and_si256(in, mask_ac);
+      const __m256i t1 = _mm256_mulhi_epu16(t0, mul_ac);
+      const __m256i t2 = _mm256_and_si256(in, mask_bd);
+      const __m256i t3 = _mm256_mullo_epi16(t2, mul_bd);
+      const __m256i indices = _mm256_or_si256(t1, t3);
+
+      const __m256i sub51 = _mm256_subs_epu8(indices, v51);
+      const __m256i gt25 = _mm256_cmpgt_epi8(indices, v25);
+      const __m256i lut_idx = _mm256_sub_epi8(sub51, gt25);
+      const __m256i out =
+          _mm256_add_epi8(indices, _mm256_shuffle_epi8(lut, lut_idx));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dest), out);
+      consumed += 24;
+      dest += 32;
+    }
+  }
+
+  // Drain remaining 12-byte chunks with 128-bit SSSE3.
+  while (consumed + 16 <= szsrc) {
+    Base64EncodeChunkSsse3(src + consumed, dest, lut128);
+    consumed += 12;
+    dest += 16;
+  }
+  return consumed;
+}
+
+ABSL_STRINGS_INTERNAL_BASE64_TARGET_AVX2
+size_t Base64DecodeBlocksAvx2(const unsigned char* src, size_t szsrc,
+                              char* dest, size_t szdest, bool web_safe) {
+  const __m128i lut_lo128 = _mm_load_si128(
+      reinterpret_cast<const __m128i*>(web_safe ? kDecWebLoLut : kDecStdLoLut));
+  const __m128i lut_hi128 =
+      _mm_load_si128(reinterpret_cast<const __m128i*>(kDecHiLut));
+  const __m128i lut_roll128 = _mm_load_si128(reinterpret_cast<const __m128i*>(
+      web_safe ? kDecWebRollLut : kDecStdRollLut));
+
+  const __m256i lut_lo = _mm256_broadcastsi128_si256(lut_lo128);
+  const __m256i lut_hi = _mm256_broadcastsi128_si256(lut_hi128);
+  const __m256i lut_roll = _mm256_broadcastsi128_si256(lut_roll128);
+  const __m256i special_ch = _mm256_set1_epi8(web_safe ? '_' : '/');
+  const __m256i special_delta = _mm256_set1_epi8(web_safe ? 33 : -3);
+  const __m256i mask_0f = _mm256_set1_epi8(0x0f);
+  const __m256i pack_shuf =
+      _mm256_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1,
+                       2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+  const __m256i pack_perm = _mm256_setr_epi32(0, 1, 2, 4, 5, 6, 0, 0);
+
+  size_t consumed = 0;
+  size_t destidx = 0;
+  while (consumed + 32 <= szsrc && destidx + 32 <= szdest) {
+    const __m256i in =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + consumed));
+    const __m256i lo = _mm256_and_si256(in, mask_0f);
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi32(in, 4), mask_0f);
+    const __m256i err = _mm256_and_si256(_mm256_shuffle_epi8(lut_lo, lo),
+                                         _mm256_shuffle_epi8(lut_hi, hi));
+    if (!_mm256_testz_si256(err, err)) {
+      break;
+    }
+    const __m256i off = _mm256_shuffle_epi8(lut_roll, hi);
+    const __m256i adj =
+        _mm256_and_si256(_mm256_cmpeq_epi8(in, special_ch), special_delta);
+    const __m256i vals = _mm256_add_epi8(_mm256_add_epi8(in, off), adj);
+    const __m256i merge =
+        _mm256_maddubs_epi16(vals, _mm256_set1_epi32(0x01400140));
+    const __m256i out32 =
+        _mm256_madd_epi16(merge, _mm256_set1_epi32(0x00011000));
+    const __m256i packed = _mm256_permutevar8x32_epi32(
+        _mm256_shuffle_epi8(out32, pack_shuf), pack_perm);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dest + destidx), packed);
+    consumed += 32;
+    destidx += 24;
+  }
+
+  // Drain a remaining 16-char chunk with 128-bit SSSE3.
+  if (consumed + 16 <= szsrc && destidx + 16 <= szdest) {
+    consumed +=
+        Base64DecodeBlocksSsse3(src + consumed, szsrc - consumed,
+                                dest + destidx, szdest - destidx, web_safe);
+  }
+  return consumed;
+}
+
+#endif  // defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_AVX2)
+
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_NEON)
+
+size_t Base64EncodeBlocksNeon(const unsigned char* src, size_t szsrc,
+                              char* dest, bool web_safe) {
+  const uint8_t* alphabet = reinterpret_cast<const uint8_t*>(
+      web_safe ? kWebSafeBase64Chars : kBase64Chars);
+  const uint8x16x4_t tbl = {{vld1q_u8(alphabet), vld1q_u8(alphabet + 16),
+                             vld1q_u8(alphabet + 32), vld1q_u8(alphabet + 48)}};
+  const uint8x16_t mask6 = vdupq_n_u8(0x3f);
+
+  size_t consumed = 0;
+  // Exact 48->64 encoding via vld3q/vqtbl4q/vst4q with zero overread/overwrite.
+  while (consumed + 48 <= szsrc) {
+    const uint8x16x3_t in = vld3q_u8(src + consumed);
+    const uint8x16_t idx0 = vshrq_n_u8(in.val[0], 2);
+    const uint8x16_t idx1 =
+        vandq_u8(vsliq_n_u8(vshrq_n_u8(in.val[1], 4), in.val[0], 4), mask6);
+    const uint8x16_t idx2 =
+        vandq_u8(vsliq_n_u8(vshrq_n_u8(in.val[2], 6), in.val[1], 2), mask6);
+    const uint8x16_t idx3 = vandq_u8(in.val[2], mask6);
+    const uint8x16x4_t out = {{vqtbl4q_u8(tbl, idx0), vqtbl4q_u8(tbl, idx1),
+                               vqtbl4q_u8(tbl, idx2), vqtbl4q_u8(tbl, idx3)}};
+    vst4q_u8(reinterpret_cast<uint8_t*>(dest), out);
+    consumed += 48;
+    dest += 64;
+  }
+  return consumed;
+}
+
+ABSL_ATTRIBUTE_ALWAYS_INLINE inline uint8x16_t Base64DecMapNeon(
+    uint8x16_t in, uint8x16_t lut_lo, uint8x16_t lut_hi, uint8x16_t lut_roll,
+    uint8x16_t special_ch, uint8x16_t special_delta, uint8x16_t mask_0f,
+    uint8x16_t& err_acc) {
+  const uint8x16_t lo = vandq_u8(in, mask_0f);
+  const uint8x16_t hi = vshrq_n_u8(in, 4);
+  const uint8x16_t err =
+      vandq_u8(vqtbl1q_u8(lut_lo, lo), vqtbl1q_u8(lut_hi, hi));
+  err_acc = vorrq_u8(err_acc, err);
+  const uint8x16_t off = vqtbl1q_u8(lut_roll, hi);
+  const uint8x16_t adj = vandq_u8(vceqq_u8(in, special_ch), special_delta);
+  return vaddq_u8(vaddq_u8(in, off), adj);
+}
+
+size_t Base64DecodeBlocksNeon(const unsigned char* src, size_t szsrc,
+                              char* dest, size_t szdest, bool web_safe) {
+  const uint8x16_t lut_lo = vld1q_u8(web_safe ? kDecWebLoLut : kDecStdLoLut);
+  const uint8x16_t lut_hi = vld1q_u8(kDecHiLut);
+  const uint8x16_t lut_roll = vld1q_u8(reinterpret_cast<const uint8_t*>(
+      web_safe ? kDecWebRollLut : kDecStdRollLut));
+  const uint8x16_t special_ch = vdupq_n_u8(web_safe ? '_' : '/');
+  const uint8x16_t special_delta =
+      vdupq_n_u8(static_cast<uint8_t>(web_safe ? 33 : 253));
+  const uint8x16_t mask_0f = vdupq_n_u8(0x0f);
+
+  size_t consumed = 0;
+  size_t destidx = 0;
+  // Exact 64->48 decoding via vld4q/vst3q with zero overread/overwrite.
+  while (consumed + 64 <= szsrc && destidx + 48 <= szdest) {
+    const uint8x16x4_t in = vld4q_u8(src + consumed);
+    uint8x16_t err = vdupq_n_u8(0);
+    const uint8x16_t v0 =
+        Base64DecMapNeon(in.val[0], lut_lo, lut_hi, lut_roll, special_ch,
+                         special_delta, mask_0f, err);
+    const uint8x16_t v1 =
+        Base64DecMapNeon(in.val[1], lut_lo, lut_hi, lut_roll, special_ch,
+                         special_delta, mask_0f, err);
+    const uint8x16_t v2 =
+        Base64DecMapNeon(in.val[2], lut_lo, lut_hi, lut_roll, special_ch,
+                         special_delta, mask_0f, err);
+    const uint8x16_t v3 =
+        Base64DecMapNeon(in.val[3], lut_lo, lut_hi, lut_roll, special_ch,
+                         special_delta, mask_0f, err);
+    if (vmaxvq_u8(err) != 0) {
+      break;
+    }
+    const uint8x16x3_t out = {{
+        vorrq_u8(vshlq_n_u8(v0, 2), vshrq_n_u8(v1, 4)),
+        vorrq_u8(vshlq_n_u8(v1, 4), vshrq_n_u8(v2, 2)),
+        vorrq_u8(vshlq_n_u8(v2, 6), v3),
+    }};
+    vst3q_u8(reinterpret_cast<uint8_t*>(dest + destidx), out);
+    consumed += 64;
+    destidx += 48;
+  }
+  return consumed;
+}
+
+#endif  // defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_NEON)
+
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_SSSE3) || \
+    defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_AVX2) ||  \
+    defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_NEON)
+
+constexpr size_t kMinSimdBase64EncodeSrc =
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_NEON)
+    48;
+#else
+    16;
+#endif
+
+constexpr size_t kMinSimdBase64DecodeSrc =
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_NEON)
+    64;
+#else
+    16;
+#endif
+
+constexpr size_t kMinSimdBase64DecodeDst =
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_NEON)
+    48;
+#else
+    16;
+#endif
+
+using Base64EncodeBlocksFn = size_t (*)(const unsigned char*, size_t, char*,
+                                        bool);
+using Base64DecodeBlocksFn = size_t (*)(const unsigned char*, size_t, char*,
+                                        size_t, bool);
+
+size_t Base64EncodeBlocksNoop(const unsigned char*, size_t, char*, bool) {
+  return 0;
+}
+
+size_t Base64DecodeBlocksNoop(const unsigned char*, size_t, char*, size_t,
+                              bool) {
+  return 0;
+}
+
+size_t Base64EncodeBlocksInit(const unsigned char* src, size_t szsrc,
+                              char* dest, bool web_safe);
+size_t Base64DecodeBlocksInit(const unsigned char* src, size_t szsrc,
+                              char* dest, size_t szdest, bool web_safe);
+
+// Constant-initialized lock-free dispatch pointers. Steady-state calls compile
+// to a single relaxed atomic load and indirect call with no guard variable.
+ABSL_CONST_INIT std::atomic<Base64EncodeBlocksFn> g_base64_encode_blocks{
+    &Base64EncodeBlocksInit};
+ABSL_CONST_INIT std::atomic<Base64DecodeBlocksFn> g_base64_decode_blocks{
+    &Base64DecodeBlocksInit};
+
+size_t Base64EncodeBlocksInit(const unsigned char* src, size_t szsrc,
+                              char* dest, bool web_safe) {
+  const base_internal::CpuFeatures f = base_internal::GetCpuFeatures();
+  Base64EncodeBlocksFn fn = &Base64EncodeBlocksNoop;
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_AVX2)
+  if (f.has_ssse3 && f.has_avx2) {
+    fn = &Base64EncodeBlocksAvx2;
+  } else
+#endif
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_SSSE3)
+      if (f.has_ssse3) {
+    fn = &Base64EncodeBlocksSsse3;
+  }
+#elif defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_NEON)
+  if (f.has_neon) {
+    fn = &Base64EncodeBlocksNeon;
+  }
+#endif
+  g_base64_encode_blocks.store(fn, std::memory_order_relaxed);
+  return fn(src, szsrc, dest, web_safe);
+}
+
+size_t Base64DecodeBlocksInit(const unsigned char* src, size_t szsrc,
+                              char* dest, size_t szdest, bool web_safe) {
+  const base_internal::CpuFeatures f = base_internal::GetCpuFeatures();
+  Base64DecodeBlocksFn fn = &Base64DecodeBlocksNoop;
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_AVX2)
+  if (f.has_ssse3 && f.has_avx2) {
+    fn = &Base64DecodeBlocksAvx2;
+  } else
+#endif
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_SSSE3)
+      if (f.has_ssse3) {
+    fn = &Base64DecodeBlocksSsse3;
+  }
+#elif defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_NEON)
+  if (f.has_neon) {
+    fn = &Base64DecodeBlocksNeon;
+  }
+#endif
+  g_base64_decode_blocks.store(fn, std::memory_order_relaxed);
+  return fn(src, szsrc, dest, szdest, web_safe);
+}
+
+#endif  // SIMD Base64 backends
+
 // ----------------------------------------------------------------------
 //   Take the input in groups of 4 characters and turn each
 //   character into a code 0 to 63 thus:
@@ -533,6 +1038,18 @@ size_t Base64EscapeInternal(const unsigned char* src, size_t szsrc, char* dest,
 
   // Three bytes of data encodes to four characters of cyphertext.
   // So we can pump through three-byte chunks atomically.
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_SSSE3) || \
+    defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_AVX2) ||  \
+    defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_NEON)
+  if (szsrc >= kMinSimdBase64EncodeSrc &&
+      (base64 == kBase64Chars || base64 == kWebSafeBase64Chars)) {
+    const size_t consumed =
+        g_base64_encode_blocks.load(std::memory_order_relaxed)(
+            cur_src, szsrc, cur_dest, base64 == kWebSafeBase64Chars);
+    cur_src += consumed;
+    cur_dest += (consumed / 3) * 4;
+  }
+#endif
   if (szsrc >= 3) {                    // "limit_src - 3" is UB if szsrc < 3.
     while (cur_src < limit_src - 3) {  // While we have >= 32 bits.
       uint32_t in = absl::big_endian::Load32(cur_src) >> 8;
@@ -646,7 +1163,7 @@ std::string Base64EscapeToStringInternal(const unsigned char* src, size_t szsrc,
 bool Base64UnescapeInternal(const char* absl_nullable src_param, size_t szsrc,
                             char* absl_nullable dest, size_t szdest,
                             const std::array<signed char, 256>& unbase64,
-                            size_t* absl_nonnull len) {
+                            bool web_safe, size_t* absl_nonnull len) {
   static const char kPad64Equals = '=';
   static const char kPad64Dot = '.';
 
@@ -689,8 +1206,28 @@ bool Base64UnescapeInternal(const char* absl_nullable src_param, size_t szsrc,
     // data left in the string for a full iteration, so the loop may
     // break out in the middle; if so 'state' will be set to the
     // number of input bytes read.
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_SSSE3) || \
+    defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_AVX2) ||  \
+    defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_NEON)
+    bool try_simd = (szsrc >= kMinSimdBase64DecodeSrc);
+#endif
 
     while (szsrc >= 4) {
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_SSSE3) || \
+    defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_AVX2) ||  \
+    defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_NEON)
+      if (try_simd && szsrc >= kMinSimdBase64DecodeSrc &&
+          destidx + kMinSimdBase64DecodeDst <= szdest) {
+        const size_t consumed =
+            g_base64_decode_blocks.load(std::memory_order_relaxed)(
+                src, szsrc, dest + destidx, szdest - destidx, web_safe);
+        src += consumed;
+        szsrc -= consumed;
+        destidx += (consumed / 4) * 3;
+        try_simd = false;
+        if (szsrc < 4) break;
+      }
+#endif
       // We'll start by optimistically assuming that the next four
       // bytes of the string (src[0..3]) are four good data bytes
       // (that is, no nulls, whitespace, padding chars, or illegal
@@ -720,6 +1257,13 @@ bool Base64UnescapeInternal(const char* absl_nullable src_param, size_t szsrc,
         temp = (temp << 6) | static_cast<unsigned char>(decode);
         GET_INPUT(fourth, 1);
         temp = (temp << 6) | static_cast<unsigned char>(decode);
+#if defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_SSSE3) || \
+    defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_AVX2) ||  \
+    defined(ABSL_STRINGS_INTERNAL_BASE64_HAVE_NEON)
+        // Re-enable SIMD after crossing a whitespace boundary (e.g. MIME
+        // line breaks) so subsequent lines use the vector path.
+        try_simd = true;
+#endif
       } else {
         // We really did have four good data bytes, so advance four
         // characters in the string.
@@ -984,7 +1528,8 @@ constexpr std::array<signed char, 256> kUnWebSafeBase64 = {
 template <typename String>
 bool Base64UnescapeInternal(const char* absl_nullable src, size_t slen,
                             String* absl_nonnull dest,
-                            const std::array<signed char, 256>& unbase64) {
+                            const std::array<signed char, 256>& unbase64,
+                            bool web_safe) {
   ABSL_ASSERT(src != dest->data());
 
   // Determine the size of the output string.  Base64 encodes every 3 bytes into
@@ -993,9 +1538,11 @@ bool Base64UnescapeInternal(const char* absl_nullable src, size_t slen,
 
   bool ok;
   StringResizeAndOverwrite(
-      *dest, dest_len, [src, slen, unbase64, &ok](char* buf, size_t buf_size) {
+      *dest, dest_len,
+      [src, slen, &unbase64, web_safe, &ok](char* buf, size_t buf_size) {
         size_t len;
-        ok = Base64UnescapeInternal(src, slen, buf, buf_size, unbase64, &len);
+        ok = Base64UnescapeInternal(src, slen, buf, buf_size, unbase64,
+                                    web_safe, &len);
         if (!ok) {
           len = 0;
         }
@@ -1122,12 +1669,14 @@ std::string Utf8SafeCHexEscape(std::string_view src) {
 }
 
 bool Base64Unescape(std::string_view src, std::string* absl_nonnull dest) {
-  return Base64UnescapeInternal(src.data(), src.size(), dest, kUnBase64);
+  return Base64UnescapeInternal(src.data(), src.size(), dest, kUnBase64,
+                                /*web_safe=*/false);
 }
 
 bool WebSafeBase64Unescape(std::string_view src,
                            std::string* absl_nonnull dest) {
-  return Base64UnescapeInternal(src.data(), src.size(), dest, kUnWebSafeBase64);
+  return Base64UnescapeInternal(src.data(), src.size(), dest, kUnWebSafeBase64,
+                                /*web_safe=*/true);
 }
 
 std::string Base64Escape(std::string_view src) {
