@@ -233,4 +233,42 @@ void BM_ContainsIgnoreCase_Adversarial(benchmark::State& state) {
 }
 BENCHMARK(BM_ContainsIgnoreCase_Adversarial)->Range(16 << 10, 128 << 10);
 
+void BM_EqualsIgnoreCase(benchmark::State& state) {
+  const size_t size = static_cast<size_t>(state.range(0));
+  const std::string a(size, 'a');
+  const std::string b(size, 'A');
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(absl::EqualsIgnoreCase(a, b));
+  }
+  state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
+                          static_cast<int64_t>(size));
+}
+BENCHMARK(BM_EqualsIgnoreCase)->Arg(4)->Arg(64)->Arg(1024);
+
+void BM_FindLongestCommonPrefix(benchmark::State& state) {
+  const size_t size = static_cast<size_t>(state.range(0));
+  const std::string a(size, 'a');
+  std::string b(size, 'a');
+  b.back() = 'b';
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(absl::FindLongestCommonPrefix(a, b));
+  }
+  state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
+                          static_cast<int64_t>(size));
+}
+BENCHMARK(BM_FindLongestCommonPrefix)->Arg(4)->Arg(64)->Arg(1024);
+
+void BM_FindLongestCommonSuffix(benchmark::State& state) {
+  const size_t size = static_cast<size_t>(state.range(0));
+  const std::string a(size, 'a');
+  std::string b(size, 'a');
+  b.front() = 'b';
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(absl::FindLongestCommonSuffix(a, b));
+  }
+  state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
+                          static_cast<int64_t>(size));
+}
+BENCHMARK(BM_FindLongestCommonSuffix)->Arg(4)->Arg(64)->Arg(1024);
+
 }  // namespace
