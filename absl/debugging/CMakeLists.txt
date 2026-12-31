@@ -152,6 +152,7 @@ absl_cc_library(
     absl::base
     absl::config
     absl::core_headers
+    absl::errno_saver
     absl::examine_stack
     absl::raw_logging_internal
     absl::stacktrace

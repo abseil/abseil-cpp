@@ -272,6 +272,7 @@ absl_cc_library(
     absl::config
     absl::core_headers
     absl::dynamic_annotations
+    absl::errno_saver
     absl::raw_logging_internal
     Threads::Threads
 )

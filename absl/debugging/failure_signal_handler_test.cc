@@ -16,12 +16,17 @@
 
 #include "absl/debugging/failure_signal_handler.h"
 
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
+
+#ifdef __linux__
+#include <unistd.h>
+#endif
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -156,6 +161,25 @@ std::string SignalParamToString(const ::testing::TestParamInfo<int>& info) {
 INSTANTIATE_TEST_SUITE_P(AbslDeathTest, FailureSignalHandlerDeathTest,
                          ::testing::ValuesIn(kFailureSignals),
                          SignalParamToString);
+
+#ifdef __linux__
+// Naming the alternate signal stack with prctl() is best effort and may
+// fail on kernels without CONFIG_ANON_VMA_NAME.  That expected failure
+// must not overwrite the caller's errno.  Runs in a forked child so the
+// alternate stack setup happens there.  On kernels with the option the
+// call succeeds and this also passes, so the failing path is exercised
+// by running under strace fault injection:
+//   strace -e inject=prctl:error=EINVAL ./failure_signal_handler_test
+TEST(FailureSignalHandlerTest, InstallPreservesErrno) {
+  EXPECT_EXIT(
+      {
+        errno = EDOM;
+        absl::InstallFailureSignalHandler(absl::FailureSignalHandlerOptions());
+        _exit(errno == EDOM ? 0 : 1);
+      },
+      testing::ExitedWithCode(0), "");
+}
+#endif  // __linux__
 
 #endif  // GTEST_HAS_DEATH_TEST
 
