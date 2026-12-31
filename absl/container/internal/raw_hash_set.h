@@ -2430,14 +2430,12 @@ constexpr size_t MaxValidCapacity(size_t key_size, size_t slot_size) {
 // I.e. it allows inserting the second element at either index 0 or 2.
 constexpr size_t SooSlotIndex() { return 1; }
 
-// Type erased version of raw_hash_set::reserve. Requires:
-//   1. `new_size > policy.soo_capacity`.
-//   2. `new_size <= kMaxValidSize`.
+// Type erased version of raw_hash_set::reserve.
+// Requires: `new_size > policy.alloc_policy->soo_capacity()`.
 void ReserveTableToFitNewSize(CommonFields& common,
                               const PolicyFunctions& policy, size_t new_size);
 
 // Type erased version of raw_hash_set::rehash.
-// Requires: `n <= MaxValidCapacity()`.
 void Rehash(CommonFields& common, const PolicyFunctions& policy, size_t n);
 
 // Type erased version of GtlReclaimExcessCapacity.
@@ -3826,9 +3824,7 @@ class raw_hash_set : public raw_hash_set_base {
     }
   }
 
-  void rehash(size_t n) {
-    Rehash(common(), GetPolicyFunctions(), (std::min)(n, MaxValidCapacity()));
-  }
+  void rehash(size_t n) { Rehash(common(), GetPolicyFunctions(), n); }
 
   void reserve(size_t n) {
     if (ABSL_PREDICT_TRUE(n > DefaultCapacity())) {

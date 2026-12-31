@@ -72,11 +72,6 @@ void ValidateMaxSize([[maybe_unused]] size_t size,
                      [[maybe_unused]] size_t slot_size) {
   ABSL_SWISSTABLE_ASSERT(size <= MaxValidSize(key_size, slot_size));
 }
-void ValidateMaxCapacity(size_t capacity, [[maybe_unused]] size_t key_size,
-                         [[maybe_unused]] size_t slot_size) {
-  if (capacity <= 1) return;
-  ABSL_SWISSTABLE_ASSERT(capacity <= MaxValidCapacity(key_size, slot_size));
-}
 
 // Returns "random" seed.
 inline size_t RandomSeed() {
@@ -2379,34 +2374,17 @@ void* GrowSooTableToNextCapacityAndPrepareInsert(
 void Rehash(CommonFields& common, const PolicyFunctions& __restrict policy,
             size_t n) {
   common.AssertNotDebugCapacity();
-  const AllocPolicy& alloc_policy = *policy.alloc_policy;
-  // n == 0 unconditionally rehashes as per the standard.
   if (n == 0) {
-    common.clear_reservation();
     if (std::optional<size_t> target_cap =
-            FindCompactTargetCapacity(common, alloc_policy)) {
+            FindCompactTargetCapacity(common, *policy.alloc_policy)) {
       CompactToTargetCapacity(common, policy, *target_cap);
     }
-    return;
+  } else if (n > policy.alloc_policy->soo_capacity()) {
+    ReserveTableToFitNewSize(common, policy, n);
   }
-  const size_t cap = common.capacity();
-  const size_t new_capacity =
-      (std::max)(AlignCapacityUp(n), ReservedSizeToCapacity(common.size()));
-  ValidateMaxCapacity(new_capacity, alloc_policy.key_size, policy.slot_size);
-  if (new_capacity > cap) {
-    if (cap == alloc_policy.soo_capacity() && common.empty()) {
-      ResizeEmptyNonAllocatedTableImpl(common, alloc_policy, new_capacity,
-                                       /*force_infoz=*/false);
-    } else {
-      ResizeTableWithSeedChangeImpl(common, policy, new_capacity,
-                                    /*force_sample_soo=*/false);
-    }
-  }
-  // Report after resize so any new sampling has completed. Also record when
-  // `new_capacity <= cap` so sampled SOO tables report leaving SOO capacity.
-  if (common.has_infoz()) {
-    ReportReserveToInfoz(common, n);
-  }
+  // `rehash()` does not provide or preserve `reserve()`'s guarantee against
+  // subsequent rehashes.
+  common.clear_reservation();
 }
 
 void ReclaimExcessCapacityImpl(CommonFields& common,

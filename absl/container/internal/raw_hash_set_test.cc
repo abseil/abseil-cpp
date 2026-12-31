@@ -2046,7 +2046,7 @@ TEST(Table, ReservedTableRehashWithoutGrowthWorksWell) {
 // above the growth left threshold. Otherwise we may end up with zero empty
 // slots. That would cause hard to debug infinite loop in `find`.
 // This test do the following:
-// 1. Rehash a table to `kCapacity` slots.
+// 1. Reserve a table for `kReserveSize` elements via `rehash()`.
 // 2. Insert `Group::kWidth` elements to fill the first group (due to bad hash
 //    function all elements are inserted into the same group).
 // 3. Erase one element to create tombstone.
@@ -2062,14 +2062,14 @@ TEST(Table,
   }
   DisableSampling();
   constexpr int64_t kCoef = 17;
-  constexpr size_t kCapacity = 31;
+  constexpr size_t kReserveSize = 25;
 
-  BadTwoValuesHashTable t(
-      0,
-      // Negative number goes to the end of the table.
-      BadTwoValuesHash(FindBadTwoValuesOtherValue(kCapacity, kCapacity - 4)));
-  t.rehash(kCapacity);
+  size_t other_value = 0;
+  BadTwoValuesHashTable t(0, BadTwoValuesHash(&other_value));
+  t.rehash(kReserveSize);
   const size_t actual_cap = t.capacity();
+  // Negative number goes to the end of the table.
+  other_value = FindBadTwoValuesOtherValue(actual_cap, actual_cap - 4);
   const size_t growth_limit = CapacityToGrowth(actual_cap);
   // Remove seed to make table layout deterministic.
   RawHashSetTestOnlyAccess::GetCommon(t).set_no_seed_for_testing();
@@ -2614,6 +2614,21 @@ TYPED_TEST(SooTest, Rehash) {
   EXPECT_EQ(2, t.size());
   EXPECT_THAT(*t.find(0), 0);
   EXPECT_THAT(*t.find(1), 1);
+  // Non-zero rehash(n) sizes capacity like reserve(n): inserting up to 128
+  // total elements does not grow capacity, and rehash(capacity()) grows to fit
+  // capacity() elements without further capacity growth.
+  const size_t cap = t.capacity();
+  for (int i = 2; i < 128; ++i) {
+    t.emplace(i);
+  }
+  EXPECT_EQ(t.capacity(), cap);
+  t.rehash(cap);
+  const size_t grown_cap = t.capacity();
+  EXPECT_GT(grown_cap, cap);
+  for (int i = 128; i < static_cast<int>(cap); ++i) {
+    t.emplace(i);
+  }
+  EXPECT_EQ(t.capacity(), grown_cap);
 }
 
 TYPED_TEST(SooTest, RehashDoesNotRehashWhenNotNecessary) {
@@ -6702,6 +6717,12 @@ TEST(Table, RehashZeroClearsStaleReservation) {
   auto it = t.begin();
   t.insert(3);
   EXPECT_DEATH_IF_SUPPORTED((void)*it, InvalidIteratorMatcher());
+
+  // Non-zero rehash(n) also does not establish a guaranteed reservation.
+  t.rehash(50);
+  auto it2 = t.begin();
+  t.insert(4);
+  EXPECT_DEATH_IF_SUPPORTED((void)*it2, InvalidIteratorMatcher());
 }
 
 TEST(Table, GtlReclaimExcessCapacityEmptySoo) {
@@ -7092,7 +7113,7 @@ TEST(Table, ReservedNonPowerOfTwoCapacityAndGrowth) {
     ASSERT_EQ(t.capacity(), ReservedSizeToCapacity(size));
     ASSERT_LT(t.capacity(), grown_cap);
     t.rehash(300);
-    ASSERT_EQ(t.capacity(), AlignCapacityUp(300));
+    ASSERT_EQ(t.capacity(), ReservedSizeToCapacity(300));
     for (size_t i = 0; i < size; ++i) {
       ASSERT_TRUE(t.contains(static_cast<int64_t>(i))) << i;
     }
@@ -7138,25 +7159,33 @@ TEST(Table, NonPowerOfTwoCollisionAndTombstoneProbing) {
 }
 
 TEST(Table, ArbitrarySmallAndMediumCapacities) {
-  // Exercise distinct valid capacities from 2 through 80 plus the
+  // Exercise distinct reachable capacities from 2 through ~80 plus the
   // `kMinCapacityWithSizeHi` (256) boundary via rehash() (custom allocator
   // disables __size_returning_new so aligned capacities are guaranteed) across
   // lookup, insert, erase, ForEach, EraseIf, copy, clear, and growth.
   using ExactTable = raw_hash_set<StringPolicy, hash_default_hash<std::string>,
                                   hash_default_eq<std::string>,
                                   CountingAllocator<std::string>>;
-  std::vector<size_t> target_caps;
-  for (size_t cap = 2; cap <= 80; cap = AlignCapacityUp(cap) + 1) {
-    target_caps.push_back(cap);
+  std::vector<size_t> target_sizes;
+  size_t last_cap = 0;
+  for (size_t n = 2; n <= 70; ++n) {
+    const size_t cap = ReservedSizeToCapacity(n);
+    if (cap != last_cap) {
+      target_sizes.push_back(n);
+      last_cap = cap;
+    }
   }
-  target_caps.push_back(kMinCapacityWithSizeHi - 1);
-  target_caps.push_back(kMinCapacityWithSizeHi);
+  // 215 -> capacity 255 (below kMinCapacityWithSizeHi), 216 -> >= 256.
+  ASSERT_EQ(ReservedSizeToCapacity(215), kMinCapacityWithSizeHi - 1);
+  ASSERT_GE(ReservedSizeToCapacity(216), kMinCapacityWithSizeHi);
+  target_sizes.push_back(215);
+  target_sizes.push_back(216);
 
-  for (size_t target_cap : target_caps) {
-    SCOPED_TRACE(target_cap);
+  for (size_t target_size : target_sizes) {
+    SCOPED_TRACE(target_size);
     ExactTable t;
-    t.rehash(target_cap);
-    const size_t expected_cap = AlignCapacityUp(target_cap);
+    t.rehash(target_size);
+    const size_t expected_cap = ReservedSizeToCapacity(target_size);
     ASSERT_EQ(t.capacity(), expected_cap);
     const size_t limit = CapacityToGrowth(expected_cap);
     for (size_t i = 0; i < limit; ++i) {

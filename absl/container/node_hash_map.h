@@ -456,13 +456,16 @@ class ABSL_ATTRIBUTE_OWNER node_hash_map
 
   // node_hash_map::rehash(count)
   //
-  // Rehashes the `node_hash_map`, setting the number of slots to be at least
-  // the passed value. If the new number of slots increases the load factor more
-  // than the current maximum load factor
-  // (`count` < `size()` / `max_load_factor()`), then the new number of slots
-  // will be at least `size()` / `max_load_factor()`.
+  // For `count > 0`, sets the number of slots in the `node_hash_map` to
+  // accommodate at least `count` total elements (matching `reserve(count)`
+  // capacity sizing and ensuring `bucket_count() >= count`), without
+  // providing or preserving `reserve()`'s guarantee against subsequent
+  // rehashes. Unlike `std::unordered_map`, passing `bucket_count()` or
+  // `capacity()` back to `rehash()` can grow the table on every call instead
+  // of remaining a no-op; pass an element count such as `size()` to
+  // `reserve()` instead.
   //
-  // To force a rehash, pass rehash(0).
+  // To force a rehash and shrink excess capacity, pass `rehash(0)`.
   using Base::rehash;
 
   // node_hash_map::reserve(count)

@@ -72,9 +72,9 @@ struct FlatHashMapPolicy;
 // * Contains a `capacity()` member function indicating the number of element
 //   slots (open, deleted, and empty) within the hash map.
 // * Returns `void` from the `erase(iterator)` overload.
-// * Constructors accept reservation size as an optional argument instead of
-//   bucket count. Reservation size is the number of elements that fits in the
-//   map before rehash.
+// * Constructors and `rehash()` accept a reservation size (element count)
+//   instead of a bucket count. Reservation size is the number of elements that
+//   fits in the map before rehash.
 // * insert/emplace and other modification functions return special iterator
 //   that doesn't support iteration. std::next(it) for such iterators would
 //   always point to the end().
@@ -467,13 +467,16 @@ class ABSL_ATTRIBUTE_OWNER flat_hash_map
 
   // flat_hash_map::rehash(count)
   //
-  // Rehashes the `flat_hash_map`, setting the number of slots to be at least
-  // the passed value. If the new number of slots increases the load factor more
-  // than the current maximum load factor
-  // (`count` < `size()` / `max_load_factor()`), then the new number of slots
-  // will be at least `size()` / `max_load_factor()`.
+  // For `count > 0`, sets the number of slots in the `flat_hash_map` to
+  // accommodate at least `count` total elements (matching `reserve(count)`
+  // capacity sizing and ensuring `bucket_count() >= count`), without
+  // providing or preserving `reserve()`'s guarantee against subsequent
+  // rehashes. Unlike `std::unordered_map`, passing `bucket_count()` or
+  // `capacity()` back to `rehash()` can grow the table on every call instead
+  // of remaining a no-op; pass an element count such as `size()` to
+  // `reserve()` instead.
   //
-  // To force a rehash, pass rehash(0).
+  // To force a rehash and shrink excess capacity, pass `rehash(0)`.
   //
   // NOTE: unlike behavior in `std::unordered_map`, references are also
   // invalidated upon a `rehash()`.
