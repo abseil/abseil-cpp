@@ -131,6 +131,14 @@ absl_cc_test(
     GTest::gmock_main
 )
 
+# Windows has no system zoneinfo directory. Use the same data as Windows
+# CI for local CTest runs unless the caller configured a time zone database.
+if(WIN32 AND TEST absl_time_test AND NOT DEFINED ENV{TZDIR})
+  set_property(TEST absl_time_test APPEND PROPERTY ENVIRONMENT
+    "TZDIR=${CMAKE_CURRENT_SOURCE_DIR}/internal/cctz/testdata/zoneinfo"
+  )
+endif()
+
 absl_cc_library(
   NAME
     clock_interface
