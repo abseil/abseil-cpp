@@ -524,6 +524,18 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "preprocessor_test",
+    srcs = ["internal/preprocessor_test.cc"],
+    copts = ABSL_TEST_COPTS,
+    linkopts = ABSL_DEFAULT_LINKOPTS,
+    deps = [
+        ":preprocessor",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "pretty_function",
     hdrs = ["internal/pretty_function.h"],
