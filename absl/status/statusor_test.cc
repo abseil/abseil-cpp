@@ -25,6 +25,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -37,7 +38,6 @@
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/string_view.h"
 #include "absl/types/source_location.h"
 
 namespace {
@@ -1898,8 +1898,8 @@ void CheckSourceLocation(
   ASSERT_EQ(status_or.GetSourceLocations().size(), lines.size())
       << "Size check failed at " << loc.line();
   for (size_t i = 0; i < lines.size(); ++i) {
-    EXPECT_EQ(absl::string_view(status_or.GetSourceLocations()[i].file_name()),
-              absl::string_view(loc.file_name()))
+    EXPECT_EQ(std::string_view(status_or.GetSourceLocations()[i].file_name()),
+              std::string_view(loc.file_name()))
         << "File name check failed at " << loc.line();
     EXPECT_EQ(status_or.GetSourceLocations()[i].line(), lines[i])
         << "Line check failed at " << loc.line();
@@ -2016,9 +2016,8 @@ TEST(StatusOr, SupportReferenceValueConstructor) {
   EXPECT_FALSE((std::is_constructible_v<absl::StatusOr<const int&>, double>));
   EXPECT_FALSE(
       (std::is_constructible_v<absl::StatusOr<const int&>, const double&>));
-  EXPECT_FALSE(
-      (std::is_constructible_v<absl::StatusOr<const absl::string_view&>,
-                               std::string>));
+  EXPECT_FALSE((std::is_constructible_v<absl::StatusOr<const std::string_view&>,
+                                        std::string>));
 
   // We disallow constructions with wrong reference.
   EXPECT_FALSE((std::is_constructible_v<absl::StatusOr<int&>, int&&>));
@@ -2054,9 +2053,8 @@ TEST(StatusOr, SupportReferenceConvertingConstructor) {
                                         absl::StatusOr<const double&>>));
   EXPECT_FALSE((std::is_constructible_v<absl::StatusOr<const double&>,
                                         absl::StatusOr<const int&>>));
-  EXPECT_FALSE(
-      (std::is_constructible_v<absl::StatusOr<const absl::string_view&>,
-                               absl::StatusOr<std::string>>));
+  EXPECT_FALSE((std::is_constructible_v<absl::StatusOr<const std::string_view&>,
+                                        absl::StatusOr<std::string>>));
 
   // We disallow constructions with wrong reference.
   EXPECT_FALSE((std::is_constructible_v<absl::StatusOr<int&>,
@@ -2083,7 +2081,7 @@ TEST(StatusOr, SupportReferenceValueAssignment) {
   EXPECT_FALSE((std::is_assignable_v<absl::StatusOr<const int&>, double>));
   EXPECT_FALSE(
       (std::is_assignable_v<absl::StatusOr<const int&>, const double&>));
-  EXPECT_FALSE((std::is_assignable_v<absl::StatusOr<const absl::string_view&>,
+  EXPECT_FALSE((std::is_assignable_v<absl::StatusOr<const std::string_view&>,
                                      std::string>));
 
   // We disallow constructions with wrong reference.
@@ -2119,7 +2117,7 @@ TEST(StatusOr, SupportReferenceConvertingAssignment) {
                                      absl::StatusOr<const double&>>));
   EXPECT_FALSE((std::is_assignable_v<absl::StatusOr<const int&>,
                                      absl::StatusOr<double>>));
-  EXPECT_FALSE((std::is_assignable_v<absl::StatusOr<const absl::string_view&>,
+  EXPECT_FALSE((std::is_assignable_v<absl::StatusOr<const std::string_view&>,
                                      absl::StatusOr<std::string>>));
 
   // We disallow constructions with wrong reference.
@@ -2150,22 +2148,22 @@ TEST(StatusOr, SupportReferenceToNonReferenceConversions) {
   sos = absl::StatusOr<std::string&>(str);
   EXPECT_THAT(sos, IsOkAndHolds("str2"));
 
-  absl::StatusOr<absl::string_view> sosv = absl::StatusOr<std::string&>(str);
+  absl::StatusOr<std::string_view> sosv = absl::StatusOr<std::string&>(str);
   EXPECT_THAT(sosv, IsOkAndHolds("str2"));
   str = "str3";
   sosv = absl::StatusOr<std::string&>(str);
   EXPECT_THAT(sosv, IsOkAndHolds("str3"));
 
-  absl::string_view view = "view";
+  std::string_view view = "view";
   // This way it is constructible, but not convertible because
   // string_view->string is explicit
   EXPECT_THAT(
-      absl::StatusOr<std::string>(absl::StatusOr<absl::string_view&>(view)),
+      absl::StatusOr<std::string>(absl::StatusOr<std::string_view&>(view)),
       IsOkAndHolds("view"));
-  sos = absl::StatusOr<absl::string_view&>(view);
+  sos = absl::StatusOr<std::string_view&>(view);
   EXPECT_THAT(sos, IsOkAndHolds("view"));
 
-  EXPECT_FALSE((std::is_convertible_v<absl::StatusOr<absl::string_view&>,
+  EXPECT_FALSE((std::is_convertible_v<absl::StatusOr<std::string_view&>,
                                       absl::StatusOr<std::string>>));
 }
 

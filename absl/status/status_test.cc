@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -28,12 +29,11 @@
 #include "absl/strings/cord.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
-#include "absl/strings/string_view.h"
 #include "absl/types/source_location.h"
 
 class absl::status_internal::StatusPrivateAccessor {
  public:
-  static absl::Status MakeNonOkStatusWithOkCode(absl::string_view message) {
+  static absl::Status MakeNonOkStatusWithOkCode(std::string_view message) {
     return absl::Status::MakeNonOkStatusWithOkCode(message);
   }
 };
@@ -57,7 +57,7 @@ TEST(StatusCode, InsertionOperator) {
 // its creator, its rvalue creator, and its classifier.
 struct ErrorTest {
   absl::StatusCode code;
-  using Creator = absl::Status (*)(absl::string_view, absl::SourceLocation);
+  using Creator = absl::Status (*)(std::string_view, absl::SourceLocation);
   Creator creator;
   using CreatorRValue = absl::Status (*)(std::string&&, absl::SourceLocation);
   CreatorRValue creator_rvalue;
@@ -168,8 +168,8 @@ TEST(Status, CreateAndClassify) {
 }
 
 // Test that status convenience functions can be called with a string literal.
-// Doing so to make sure it's not ambiguous between the string_view and string&&
-// overloads.
+// Doing so to make sure it's not ambiguous between the std::string_view and
+// string&& overloads.
 TEST(Status, StringLiteralCreation) {
   EXPECT_EQ(absl::AbortedError("msg").code(), absl::StatusCode::kAborted);
   EXPECT_EQ(absl::AlreadyExistsError("msg").code(),
@@ -366,15 +366,15 @@ TEST(Status, ErasePayloadOnNonOkStatusWithOkCodeAndEmptyMessage) {
       absl::status_internal::StatusPrivateAccessor::MakeNonOkStatusWithOkCode(
           ""));
   ASSERT_EQ(status.GetSourceLocations().size(), 1);
-  EXPECT_EQ(absl::string_view(status.GetSourceLocations()[0].file_name()),
-            absl::string_view(loc.file_name()));
+  EXPECT_EQ(std::string_view(status.GetSourceLocations()[0].file_name()),
+            std::string_view(loc.file_name()));
   EXPECT_EQ(status.GetSourceLocations()[0].line(), loc.line());
 }
 
 PayloadsVec AllVisitedPayloads(const absl::Status& s) {
   PayloadsVec result;
 
-  s.ForEachPayload([&](absl::string_view type_url, const absl::Cord& payload) {
+  s.ForEachPayload([&](std::string_view type_url, const absl::Cord& payload) {
     result.push_back(std::make_pair(std::string(type_url), payload));
   });
 
@@ -390,7 +390,7 @@ TEST(Status, TestForEachPayload) {
   int count = 0;
 
   bad_status.ForEachPayload(
-      [&count](absl::string_view, const absl::Cord&) { ++count; });
+      [&count](std::string_view, const absl::Cord&) { ++count; });
 
   EXPECT_EQ(count, 3);
 
@@ -712,8 +712,8 @@ void CheckSourceLocation(
   ASSERT_EQ(status.GetSourceLocations().size(), lines.size())
       << "Size check failed at " << loc.line();
   for (size_t i = 0; i < lines.size(); ++i) {
-    EXPECT_EQ(absl::string_view(status.GetSourceLocations()[i].file_name()),
-              absl::string_view(loc.file_name()))
+    EXPECT_EQ(std::string_view(status.GetSourceLocations()[i].file_name()),
+              std::string_view(loc.file_name()))
         << "File name check failed at " << loc.line();
     EXPECT_EQ(status.GetSourceLocations()[i].line(), lines[i])
         << "Line check failed at " << loc.line();
@@ -1109,7 +1109,7 @@ TEST(Status, StackTracePayloadOverflow) {
 
   absl::Status status = absl::CancelledError();
   status.SetPayload("AbslStatusStackTracePayload",
-                    absl::Cord(absl::string_view(
+                    absl::Cord(std::string_view(
                         reinterpret_cast<const char*>(&stack), sizeof(stack))));
 
   // An unchecked overflow should be detected by ASAN/MSAN on the next line.

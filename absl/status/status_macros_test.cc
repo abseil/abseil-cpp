@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -27,7 +28,6 @@
 #include "absl/status/status.h"
 #include "absl/status/status_builder.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/string_view.h"
 #include "absl/types/source_location.h"
 
 namespace {
@@ -51,17 +51,17 @@ absl::StatusBuilder ReturnOkBuilder() {
   return absl::StatusBuilder(absl::OkStatus());
 }
 
-absl::Status ReturnError(absl::string_view msg) {
+absl::Status ReturnError(std::string_view msg) {
   return absl::Status(absl::StatusCode::kUnknown, msg);
 }
 
-absl::StatusBuilder ReturnErrorBuilder(absl::string_view msg) {
+absl::StatusBuilder ReturnErrorBuilder(std::string_view msg) {
   return absl::StatusBuilder(absl::Status(absl::StatusCode::kUnknown, msg));
 }
 
 absl::StatusOr<int> ReturnStatusOrValue(int v) { return v; }
 
-absl::StatusOr<int> ReturnStatusOrError(absl::string_view msg) {
+absl::StatusOr<int> ReturnStatusOrError(std::string_view msg) {
   return absl::Status(absl::StatusCode::kUnknown, msg);
 }
 
@@ -72,7 +72,7 @@ absl::StatusOr<std::tuple<Args...>> ReturnStatusOrTupleValue(Args&&... v) {
 
 template <class... Args>
 absl::StatusOr<std::tuple<Args...>> ReturnStatusOrTupleError(
-    absl::string_view msg) {
+    std::string_view msg) {
   return absl::Status(absl::StatusCode::kUnknown, msg);
 }
 
@@ -87,8 +87,8 @@ void CheckSourceLocation(
   ASSERT_EQ(status.GetSourceLocations().size(), lines.size())
       << "Size check failed at " << loc.line();
   for (size_t i = 0; i < lines.size(); ++i) {
-    EXPECT_EQ(absl::string_view(status.GetSourceLocations()[i].file_name()),
-              absl::string_view(loc.file_name()))
+    EXPECT_EQ(std::string_view(status.GetSourceLocations()[i].file_name()),
+              std::string_view(loc.file_name()))
         << "File name check failed at " << loc.line();
     EXPECT_EQ(status.GetSourceLocations()[i].line(), lines[i])
         << "Line check failed at " << loc.line();
@@ -260,7 +260,7 @@ TEST(AssignOrReturn, WorksWithThirdArgumentAndCommas) {
 }
 
 TEST(AssignOrReturn, WorksWithAppendIncludingLocals) {
-  auto func = [&](absl::string_view str) -> absl::Status {
+  auto func = [&](std::string_view str) -> absl::Status {
     int value [[maybe_unused]];
     ABSL_ASSIGN_OR_RETURN(value, ReturnStatusOrError("EXPECTED A"), _ << str);
     return ReturnOk();
@@ -419,7 +419,7 @@ TEST(AssignOrReturn, DestroysValueOnlyOnOkAtScopeExit) {
     // Both `c` and the moved-from value in the macro's hidden `StatusOr` stay
     // alive until scope exit (so views like `view` below remain valid).
     EXPECT_EQ(live, 2);
-    ABSL_ASSIGN_OR_RETURN(absl::string_view view,
+    ABSL_ASSIGN_OR_RETURN(std::string_view view,
                           absl::StatusOr<std::string>(kLong));
     EXPECT_EQ(view, kLong);
     ABSL_ASSIGN_OR_RETURN(std::string const_str,

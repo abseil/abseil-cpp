@@ -424,7 +424,7 @@ class Splitter {
       struct raw_view {
         const char* data;
         size_t size;
-        operator absl::string_view() const {  // NOLINT(runtime/explicit)
+        operator std::string_view() const {  // NOLINT(runtime/explicit)
           return {data, size};
         }
       };
