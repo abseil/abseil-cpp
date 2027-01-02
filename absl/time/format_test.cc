@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <string_view>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -449,6 +450,99 @@ TEST(FormatParse, RoundTripDistantPast) {
   EXPECT_TRUE(absl::ParseTime(absl::RFC3339_full, s, &out, &err))
       << s << ": " << err;
   EXPECT_EQ(in, out);
+}
+
+TEST(ParseTime, Rfc3339SecCanonicalUtcAndOffsets) {
+  const absl::TimeZone lax =
+      absl::time_internal::LoadTimeZone("America/Los_Angeles");
+  const std::string copied_format(absl::RFC3339_sec);
+  struct Case {
+    std::string_view input;
+    int64_t expected_seconds;
+  };
+  const Case kCases[] = {
+      {"1970-01-01T00:00:00Z", 0},
+      {"1970-01-01t00:00:00z", 0},
+      {"1969-12-31T23:59:59Z", -1},
+      {"0000-01-01T00:00:00Z", -62167219200},
+      {"0000-02-29T00:00:00Z", -62162121600},
+      {"9999-12-31T23:59:59Z", 253402300799},
+      {"2024-05-06T07:08:09+00:00", 1714979289},
+      {"2024-05-06T07:08:09-00:00", 1714979289},
+      {"1977-06-28T09:08:07-07:00", 236362087},
+      {"2024-05-06T07:08:09+05:30", 1714959489},
+      {"0000-01-01T00:00:00+23:59", -62167305540},
+      {"9999-12-31T23:59:59-23:59", 253402387139},
+  };
+  for (const Case& c : kCases) {
+    for (const std::string_view fmt : {std::string_view(absl::RFC3339_sec),
+                                       std::string_view(copied_format)}) {
+      absl::Time t;
+      std::string err = "unchanged";
+      EXPECT_TRUE(absl::ParseTime(fmt, c.input, lax, &t, &err))
+          << c.input << ": " << err;
+      EXPECT_EQ(t, absl::FromUnixSeconds(c.expected_seconds)) << c.input;
+      EXPECT_EQ(err, "unchanged") << c.input;
+    }
+  }
+}
+
+TEST(ParseTime, Rfc3339SecWhitespace) {
+  absl::Time t;
+  std::string err;
+  EXPECT_TRUE(absl::ParseTime(absl::RFC3339_sec, "  \t1970-01-01T00:00:00Z\n ",
+                              &t, &err));
+  EXPECT_EQ(t, absl::FromUnixSeconds(0));
+  EXPECT_TRUE(absl::ParseTime(absl::RFC3339_sec, " 1970-01-01T01:00:00+01:00\r",
+                              &t, &err));
+  EXPECT_EQ(t, absl::FromUnixSeconds(0));
+}
+
+TEST(ParseTime, Rfc3339SecMatchesSlowPathOnEdgeCases) {
+  // Trailing whitespace in the format is equivalent in cctz::detail::parse()
+  // while bypassing the RFC3339_sec fast path.
+  const std::string slow_format = std::string(absl::RFC3339_sec) + " ";
+  const absl::Time sentinel = absl::FromUnixSeconds(123456789);
+  const std::string_view kInputs[] = {
+      "2000-02-29T00:00:00Z",
+      "1900-02-29T00:00:00Z",
+      "2023-02-29T00:00:00Z",
+      "2024-04-31T00:00:00Z",
+      "2024-00-01T00:00:00Z",
+      "2024-13-01T00:00:00Z",
+      "2024-05-06T24:00:00Z",
+      "2016-12-31T23:59:60Z",
+      "2024-05-06T07:08:09+0530",
+      "2024-05-06T07:08:09+02",
+      "2024-05-06T07:08:09+01:02:03",
+      "2024-05-06T07:08:09+24:00",
+      "2024-05-06T07:08:09.5Z",
+      "999-01-01T00:00:00Z",
+      "-2024-01-01T00:00:00Z",
+      "2024-1-2T3:4:5Z",
+      "infinite-future",
+      "  infinite-past  ",
+      "2024-05-06T07:08:09Z extra",
+      "2024-05-06T07:08:09Z\xa0",
+      "",
+      std::string_view(),
+      std::string_view("2024-05-06T07:08:09Z\0", 21),
+  };
+  for (const std::string_view input : kInputs) {
+    absl::Time expected_t = sentinel;
+    std::string expected_err = "unchanged";
+    const bool expected_ok =
+        absl::ParseTime(slow_format, input, &expected_t, &expected_err);
+
+    absl::Time actual_t = sentinel;
+    std::string actual_err = "unchanged";
+    const bool actual_ok =
+        absl::ParseTime(absl::RFC3339_sec, input, &actual_t, &actual_err);
+
+    EXPECT_EQ(actual_ok, expected_ok) << testing::PrintToString(input);
+    EXPECT_EQ(actual_t, expected_t) << testing::PrintToString(input);
+    EXPECT_EQ(actual_err, expected_err) << testing::PrintToString(input);
+  }
 }
 
 }  // namespace
